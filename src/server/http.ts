@@ -1,0 +1,473 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import type { KitchenService } from '../services/kitchenService.ts';
+import type { PurchasingService } from '../services/purchasingService.ts';
+import type { FinanceService } from '../services/financeService.ts';
+import type { AdvisorService } from '../services/advisorService.ts';
+import { REPORT_IDS, type ReportsService } from '../services/reportsService.ts';
+import { reportToCsv } from '../services/reportCsv.ts';
+import type { ServiceResult } from '../services/result.ts';
+import type { AuthContext, AuthService } from '../services/authService.ts';
+import type { AuditService } from '../services/auditService.ts';
+import type { SettingsService } from '../services/settingsService.ts';
+import type { BackupService } from '../services/backupService.ts';
+import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
+import { hasRole, isReadOnlyPost, requiredRole } from './permissions.ts';
+import { describeRequest } from './auditLabels.ts';
+
+/** Servicios de cuentas y administración (Fase 7). Si no se pasan, la API funciona sin autenticación (solo pruebas). */
+export interface AdminServices {
+  auth: AuthService;
+  settings: SettingsService;
+  audit: AuditService;
+  backup: BackupService;
+}
+
+const COOKIE = 'brandium_session';
+
+const MAX_BODY_BYTES = 256 * 1024;
+const ID_PATTERN = /^[0-9a-f-]{36}$/;
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+  const payload = status === 204 ? '' : JSON.stringify(body);
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    ...extra,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function sendResult<T>(res: ServerResponse, result: ServiceResult<T>, successStatus = 200): void {
+  if (result.ok) {
+    if (successStatus === 204) return sendJson(res, 204, null);
+    return sendJson(res, successStatus, result.value);
+  }
+  sendJson(res, result.status, { error: result.error, errors: result.errors, recipes: result.recipes, items: result.items });
+}
+
+async function readJson(req: IncomingMessage, optional = false): Promise<unknown> {
+  const type = req.headers['content-type'] ?? '';
+  if (optional && !type && (req.headers['content-length'] ?? '0') === '0') return undefined; // cuerpo vacío permitido
+  if (!type.toLowerCase().startsWith('application/json')) throw new HttpError(415, 'Se esperaba Content-Type: application/json');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'Cuerpo de la petición demasiado grande');
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'JSON no válido');
+  }
+}
+
+async function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {
+  const type = (req.headers['content-type'] ?? '').toLowerCase();
+  if (!type.startsWith('application/octet-stream')) throw new HttpError(415, 'Se esperaba Content-Type: application/octet-stream');
+  const declared = Number(req.headers['content-length'] ?? '0');
+  if (declared > max) throw new HttpError(413, 'Fichero demasiado grande');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new HttpError(413, 'Fichero demasiado grande');
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+function readCookie(req: IncomingMessage, name: string): string | null {
+  for (const part of (req.headers.cookie ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return null;
+}
+
+const isSecure = (req: IncomingMessage): boolean =>
+  Boolean((req.socket as { encrypted?: boolean }).encrypted) || req.headers['x-forwarded-proto'] === 'https';
+
+function sessionCookie(req: IncomingMessage, token: string, maxAgeSec: number): string {
+  return `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${isSecure(req) ? '; Secure' : ''}`;
+}
+const clearCookie = (req: IncomingMessage): string => `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isSecure(req) ? '; Secure' : ''}`;
+
+/** Rechaza peticiones que modifican datos desde otro origen (defensa básica frente a CSRF). */
+function assertSameOrigin(req: IncomingMessage): void {
+  const origin = req.headers.origin;
+  if (origin && new URL(origin).host !== req.headers.host) throw new HttpError(403, 'Origen no permitido');
+}
+
+interface Ctx {
+  req: IncomingMessage;
+  res: ServerResponse;
+  id: string;
+  query: URLSearchParams;
+  /** Usuario autenticado (solo si la aplicación tiene cuentas activadas). */
+  auth: AuthContext | null;
+  token: string | null;
+  ip: string;
+}
+
+type Handler = (ctx: Ctx) => Promise<void>;
+
+interface Route {
+  method: string;
+  segments: string[];
+  handler: Handler;
+}
+
+interface Services {
+  kitchen: KitchenService;
+  purchasing: PurchasingService;
+  finance?: FinanceService | undefined;
+  reports?: ReportsService | undefined;
+  advisor?: AdvisorService | undefined;
+  admin?: AdminServices | undefined;
+}
+
+/** Tabla de rutas. `:id` se valida como UUID. Cualquier ruta que exista con otro método responde 405. */
+function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: Services): Route[] {
+  const routes: Route[] = [];
+  const add = (method: string, path: string, handler: Handler): void => {
+    routes.push({ method, segments: path.split('/').filter(Boolean), handler });
+  };
+  const json = (ctx: Ctx, status: number, body: unknown) => sendJson(ctx.res, status, body);
+
+  add('GET', '/api/health', async (c) => json(c, 200, { status: 'ok' }));
+  add('GET', '/api/dashboard', async (c) =>
+    json(c, 200, { ...(await kitchen.dashboard()), ...(await purchasing.dashboardExtras()) }),
+  );
+  add('POST', '/api/demo', async (c) => sendResult(c.res, await kitchen.loadDemoData(), 201));
+  add('DELETE', '/api/demo', async (c) => sendResult(c.res, await kitchen.deleteDemoData()));
+
+  // Cocina
+  add('GET', '/api/ingredients', async (c) => json(c, 200, await kitchen.listIngredients()));
+  add('POST', '/api/ingredients', async (c) => sendResult(c.res, await kitchen.createIngredient(await readJson(c.req)), 201));
+  add('PUT', '/api/ingredients/:id', async (c) => sendResult(c.res, await kitchen.updateIngredient(c.id, await readJson(c.req))));
+  add('DELETE', '/api/ingredients/:id', async (c) => sendResult(c.res, await kitchen.deleteIngredient(c.id), 204));
+  add('GET', '/api/ingredients/:id/history', async (c) => sendResult(c.res, await kitchen.priceHistory(c.id)));
+  add('GET', '/api/recipes', async (c) => json(c, 200, await kitchen.listRecipes()));
+  add('GET', '/api/recipes/:id', async (c) => sendResult(c.res, await kitchen.getRecipe(c.id)));
+  add('POST', '/api/recipes', async (c) => sendResult(c.res, await kitchen.createRecipe(await readJson(c.req)), 201));
+  add('PUT', '/api/recipes/:id', async (c) => sendResult(c.res, await kitchen.updateRecipe(c.id, await readJson(c.req))));
+  add('DELETE', '/api/recipes/:id', async (c) => sendResult(c.res, await kitchen.deleteRecipe(c.id), 204));
+
+
+  if (admin) {
+    const { auth, settings, audit, backup } = admin;
+    const who = (c: Ctx) => c.auth?.user ?? null;
+    const sessionResult = async (c: Ctx, result: Awaited<ReturnType<AuthService['login']>>, action: string, status: number) => {
+      if (!result.ok) return sendResult(c.res, result);
+      await audit.record({ user: result.value.user, action });
+      sendJson(c.res, status, { user: result.value.user }, { 'Set-Cookie': sessionCookie(c.req, result.value.token, result.value.maxAgeSec) });
+    };
+
+    add('GET', '/api/auth/status', async (c) => {
+      json(c, 200, { authEnabled: true, setupRequired: await auth.setupRequired(), user: c.auth?.user ?? null });
+    });
+    add('POST', '/api/auth/setup', async (c) => sessionResult(c, await auth.setup(await readJson(c.req), c.ip), 'Alta del propietario', 201));
+    add('POST', '/api/auth/login', async (c) => {
+      const body = await readJson(c.req);
+      const result = await auth.login(body, c.ip);
+      if (!result.ok && result.status === 401) {
+        const email = typeof (body as { email?: unknown } | null)?.email === 'string' ? ((body as { email: string }).email).slice(0, 80) : '';
+        await audit.record({ user: null, userName: 'Sin identificar', action: 'Intento de acceso fallido', detail: email });
+      }
+      return sessionResult(c, result, 'Inicio de sesión', 200);
+    });
+    add('POST', '/api/auth/logout', async (c) => {
+      await auth.logout(c.token);
+      await audit.record({ user: who(c), action: 'Cierre de sesión' });
+      sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': clearCookie(c.req) });
+    });
+    add('POST', '/api/auth/password', async (c) => {
+      const result = await auth.changeOwnPassword(c.auth as AuthContext, await readJson(c.req));
+      sendResult(c.res, result);
+    });
+
+    add('GET', '/api/settings', async (c) => json(c, 200, await settings.get()));
+    add('PUT', '/api/settings', async (c) => sendResult(c.res, await settings.update(await readJson(c.req))));
+
+    add('GET', '/api/users', async (c) => json(c, 200, await auth.listUsers()));
+    add('POST', '/api/users', async (c) => sendResult(c.res, await auth.createUser(await readJson(c.req)), 201));
+    add('PUT', '/api/users/:id', async (c) => sendResult(c.res, await auth.updateUser(c.id, await readJson(c.req), c.auth!.user.id)));
+    add('POST', '/api/users/:id/password', async (c) => sendResult(c.res, await auth.resetPassword(c.id, await readJson(c.req))));
+
+    add('GET', '/api/audit', async (c) => {
+      const q = c.query;
+      const before = q.get('before');
+      const limit = q.get('limit');
+      const userId = q.get('userId');
+      if (userId && !ID_PATTERN.test(userId)) throw new HttpError(400, 'Usuario no válido');
+      if ((before && !/^\d{1,12}$/.test(before)) || (limit && !/^\d{1,4}$/.test(limit))) throw new HttpError(400, 'Parámetros no válidos');
+      json(c, 200, await audit.list({
+        ...(limit ? { limit: Number(limit) } : {}), ...(before ? { beforeId: Number(before) } : {}),
+        ...(userId ? { userId } : {}), ...(q.get('q') ? { q: q.get('q') as string } : {}),
+      }));
+    });
+
+    add('GET', '/api/backup/status', async (c) => json(c, 200, backup.status()));
+    add('GET', '/api/backup', async (c) => {
+      const file = await backup.createBackup();
+      await audit.record({ user: who(c), action: 'Descargar copia de seguridad', entity: 'copia de seguridad', detail: file.filename });
+      c.res.writeHead(200, {
+        ...SECURITY_HEADERS, 'Content-Type': 'application/octet-stream', 'Content-Length': String(file.data.length),
+        'Content-Disposition': `attachment; filename="${file.filename}"`, 'Cache-Control': 'no-store',
+      });
+      c.res.end(file.data);
+    });
+    add('POST', '/api/restore', async (c) => sendResult(c.res, await backup.stageRestore(await readRaw(c.req, MAX_RESTORE_BYTES)), 202));
+    add('DELETE', '/api/restore', async (c) => sendResult(c.res, backup.cancelRestore()));
+  }
+
+  // Inventario
+  if (finance) {
+    add('GET', '/api/finance/summary', async (c) => {
+      const q = c.query;
+      const months = q.get('months');
+      sendResult(c.res, await finance.summary({ ...(q.get('month') ? { month: q.get('month') as string } : {}), ...(months ? { months: Number(months) } : {}) }));
+    });
+    add('GET', '/api/finance/entries', async (c) => {
+      const q = c.query;
+      const kind = q.get('kind');
+      if (kind && kind !== 'income' && kind !== 'expense') throw new HttpError(400, 'Tipo no válido');
+      sendResult(
+        c.res,
+        await finance.listEntries({
+          ...(kind ? { kind: kind as 'income' | 'expense' } : {}),
+          ...(q.get('category') ? { category: q.get('category') as string } : {}),
+          ...(q.get('from') ? { from: q.get('from') as string } : {}),
+          ...(q.get('to') ? { to: q.get('to') as string } : {}),
+          ...(q.get('q') ? { q: q.get('q') as string } : {}),
+        }),
+      );
+    });
+    add('POST', '/api/finance/entries', async (c) => sendResult(c.res, await finance.createEntry(await readJson(c.req)), 201));
+    add('PUT', '/api/finance/entries/:id', async (c) => sendResult(c.res, await finance.updateEntry(c.id, await readJson(c.req))));
+    add('DELETE', '/api/finance/entries/:id', async (c) => sendResult(c.res, await finance.deleteEntry(c.id), 204));
+  }
+
+  if (advisor) {
+    add('GET', '/api/ai/insights', async (c) => sendResult(c.res, await advisor.insights()));
+    add('POST', '/api/ai/ask', async (c) => sendResult(c.res, await advisor.ask(await readJson(c.req))));
+    add('POST', '/api/ai/scenario', async (c) => sendResult(c.res, await advisor.scenario(await readJson(c.req))));
+  }
+
+  if (reports) {
+    add('GET', '/api/reports', async (c) => json(c, 200, reports.catalog()));
+    // Una ruta por informe: los identificadores son palabras, no UUID.
+    for (const rid of REPORT_IDS) {
+      add('GET', `/api/reports/${rid}`, async (c) => {
+        const q = c.query;
+        const format = q.get('format');
+        if (format && format !== 'json' && format !== 'csv') throw new HttpError(400, 'Formato no válido (json o csv)');
+        const months = q.get('months');
+        const result = await reports.build(rid, {
+          ...(q.get('from') ? { from: q.get('from') as string } : {}),
+          ...(q.get('to') ? { to: q.get('to') as string } : {}),
+          ...(q.get('month') ? { month: q.get('month') as string } : {}),
+          ...(months ? { months: Number(months) } : {}),
+        });
+        if (!result.ok || format !== 'csv') return sendResult(c.res, result);
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="brandium-${rid}-${result.value.generatedAt.slice(0, 10)}.csv"`,
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(reportToCsv(result.value));
+      });
+    }
+  }
+
+  add('GET', '/api/inventory', async (c) => json(c, 200, await purchasing.inventory()));
+  add('GET', '/api/inventory/movements', async (c) => json(c, 200, await purchasing.recentMovements()));
+  add('GET', '/api/ingredients/:id/movements', async (c) => sendResult(c.res, await purchasing.listMovements(c.id)));
+  add('POST', '/api/ingredients/:id/movements', async (c) => {
+    const result = await purchasing.registerMovement(c.id, await readJson(c.req));
+    sendResult(c.res, result, result.ok && result.value.duplicate ? 200 : 201);
+  });
+  add('PUT', '/api/ingredients/:id/min-stock', async (c) => sendResult(c.res, await purchasing.setMinStock(c.id, await readJson(c.req))));
+
+  // Proveedores
+  add('GET', '/api/suppliers', async (c) => json(c, 200, await purchasing.listSuppliers()));
+  add('POST', '/api/suppliers', async (c) => sendResult(c.res, await purchasing.createSupplier(await readJson(c.req)), 201));
+  add('GET', '/api/suppliers/:id', async (c) => sendResult(c.res, await purchasing.supplierDetail(c.id)));
+  add('PUT', '/api/suppliers/:id', async (c) => sendResult(c.res, await purchasing.updateSupplier(c.id, await readJson(c.req))));
+  add('DELETE', '/api/suppliers/:id', async (c) => sendResult(c.res, await purchasing.deleteSupplier(c.id), 204));
+
+  // Compras
+  add('GET', '/api/purchases', async (c) => {
+    const q = c.query;
+    const status = q.get('status');
+    if (status && !['pending', 'received', 'voided'].includes(status)) throw new HttpError(400, 'Estado no válido');
+    const supplierId = q.get('supplierId');
+    if (supplierId && !ID_PATTERN.test(supplierId)) throw new HttpError(400, 'Proveedor no válido');
+    sendResult(
+      c.res,
+      await purchasing.listPurchases({
+        ...(supplierId ? { supplierId } : {}),
+        ...(status ? { status: status as 'pending' | 'received' | 'voided' } : {}),
+        ...(q.get('from') ? { from: q.get('from') as string } : {}),
+        ...(q.get('to') ? { to: q.get('to') as string } : {}),
+        ...(q.get('q') ? { q: q.get('q') as string } : {}),
+        ...(q.get('minTotal') ? { minTotal: q.get('minTotal') as string } : {}),
+        ...(q.get('maxTotal') ? { maxTotal: q.get('maxTotal') as string } : {}),
+      }),
+    );
+  });
+  add('POST', '/api/purchases', async (c) => {
+    const result = await purchasing.createPurchase(await readJson(c.req));
+    sendResult(c.res, result, result.ok && result.value.duplicate ? 200 : 201);
+  });
+  add('GET', '/api/purchases/:id', async (c) => sendResult(c.res, await purchasing.getPurchase(c.id)));
+  add('PUT', '/api/purchases/:id', async (c) => sendResult(c.res, await purchasing.updatePurchase(c.id, await readJson(c.req))));
+  add('DELETE', '/api/purchases/:id', async (c) => sendResult(c.res, await purchasing.deletePurchase(c.id), 204));
+  add('POST', '/api/purchases/:id/receive', async (c) => sendResult(c.res, await purchasing.receivePurchase(c.id, await readJson(c.req, true))));
+  add('POST', '/api/purchases/:id/void', async (c) => sendResult(c.res, await purchasing.voidPurchase(c.id, await readJson(c.req))));
+
+  // Comparador
+  add('GET', '/api/ingredients/:id/compare', async (c) => sendResult(c.res, await purchasing.compareSuppliers(c.id)));
+  add('POST', '/api/compare', async (c) => sendResult(c.res, purchasing.compareFreeOffers(await readJson(c.req))));
+
+  return routes;
+}
+
+function matchSegments(pattern: string[], parts: string[]): { id: string } | null {
+  if (pattern.length !== parts.length) return null;
+  let id = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const p = pattern[i] as string;
+    const v = parts[i] as string;
+    if (p === ':id') {
+      if (!ID_PATTERN.test(v)) return null;
+      id = v;
+    } else if (p !== v) return null;
+  }
+  return { id };
+}
+
+async function handleApi(routes: Route[], req: IncomingMessage, res: ServerResponse, url: URL, admin?: AdminServices): Promise<void> {
+  const method = req.method === 'HEAD' ? 'GET' : (req.method ?? 'GET');
+  if (method !== 'GET') assertSameOrigin(req);
+  const parts = url.pathname.split('/').filter(Boolean);
+  const ip = req.socket.remoteAddress ?? '';
+  const token = readCookie(req, COOKIE);
+
+  // Identidad y permisos: se deciden antes de buscar la ruta, para que nada quede abierto por olvido.
+  let authCtx: AuthContext | null = null;
+  if (admin) {
+    authCtx = await admin.auth.authenticate(token);
+    const needed = requiredRole(method, url.pathname);
+    if (needed !== 'public') {
+      if (!authCtx) {
+        if (await admin.auth.setupRequired()) return sendJson(res, 401, { error: 'Falta crear el usuario propietario', code: 'setup_required' });
+        return sendJson(res, 401, { error: 'Inicia sesión para continuar', code: 'auth_required' });
+      }
+      if (!hasRole(authCtx.user.role, needed)) return sendJson(res, 403, { error: 'Tu rol no permite esta acción', code: 'forbidden' });
+    }
+  }
+
+  let pathExists = false;
+  for (const route of routes) {
+    const m = matchSegments(route.segments, parts);
+    if (!m) continue;
+    pathExists = true;
+    if (route.method !== method) continue;
+    await route.handler({ req, res, id: m.id, query: url.searchParams, auth: authCtx, token, ip });
+    // Registro de actividad: solo operaciones que cambian datos y han salido bien. No se guarda el cuerpo.
+    if (admin && authCtx && method !== 'GET' && res.statusCode < 400 && !isReadOnlyPost(method, url.pathname) && !url.pathname.startsWith('/api/auth/')) {
+      const d = describeRequest(method, route.segments);
+      await admin.audit.record({ user: authCtx.user, action: d.action, entity: d.entity, entityId: m.id || null });
+    }
+    return;
+  }
+  throw new HttpError(pathExists ? 405 : 404, pathExists ? 'Método no permitido' : 'Ruta no encontrada');
+}
+
+async function serveStatic(webRoot: string, req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Método no permitido');
+  let relative: string;
+  try {
+    relative = normalize(decodeURIComponent(path));
+  } catch {
+    throw new HttpError(400, 'Ruta no válida');
+  }
+  if (relative.includes('\0')) throw new HttpError(400, 'Ruta no válida');
+  // Rutas sin extensión (p. ej. /kitchen) son de la SPA → index.html
+  if (extname(relative) === '') relative = '/index.html';
+  const root = resolve(webRoot);
+  const file = resolve(join(root, relative));
+  if (file !== root && !file.startsWith(root + sep)) throw new HttpError(403, 'Acceso denegado');
+  try {
+    const info = await stat(file);
+    if (!info.isFile()) throw new Error('not a file');
+    const body = await readFile(file);
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'Content-Type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+  } catch {
+    throw new HttpError(404, 'No encontrado');
+  }
+}
+
+export function createApp(kitchen: KitchenService, webRoot: string, purchasing: PurchasingService, finance?: FinanceService, reports?: ReportsService, advisor?: AdvisorService, admin?: AdminServices): Server {
+  const routes = buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin });
+  return createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
+        await handleApi(routes, req, res, url, admin);
+      } else {
+        await serveStatic(webRoot, req, res, url.pathname);
+      }
+    } catch (err) {
+      if (err instanceof HttpError) {
+        if (res.headersSent) return void res.end();
+        return sendJson(res, err.status, { error: err.message });
+      }
+      console.error('[error]', err instanceof Error ? err.stack : err);
+      if (!res.headersSent) sendJson(res, 500, { error: 'Error interno del servidor' });
+      else res.end();
+    }
+  });
+}

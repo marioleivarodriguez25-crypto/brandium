@@ -1,0 +1,15 @@
+{
+  "name": "brandium",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Brandium — inteligencia financiera para hostelería. Fase 1: MVP vertical (Brandium Kitchen).",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test --no-warnings=ExperimentalWarning \"tests/**/*.test.ts\"",
+    "start": "npm run build && node --no-warnings=ExperimentalWarning src/server/main.ts",
+    "dev": "node --watch --no-warnings=ExperimentalWarning src/server/main.ts"
+  }
+}

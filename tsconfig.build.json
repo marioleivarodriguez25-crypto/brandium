@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src/shared",
+    "outDir": "web/shared",
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "types": [],
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": ["src/shared/**/*.ts"]
+}

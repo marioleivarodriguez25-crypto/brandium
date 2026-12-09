@@ -1,0 +1,137 @@
+// Cliente de la API. Los errores de validación (400) llegan como ApiError con .fields.
+
+export class ApiError extends Error {
+  constructor(status, message, extra = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.fields = extra.errors ?? {};
+    this.recipes = extra.recipes ?? [];
+    this.items = extra.items ?? [];
+  }
+}
+
+async function request(method, path, body) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, 'No se pudo conectar con el servidor. Comprueba que Brandium sigue en marcha.');
+  }
+  if (res.status === 204) return null;
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    /* respuesta sin cuerpo JSON */
+  }
+  if (!res.ok) {
+    // Sesión caducada o sin iniciar: la aplicación vuelve a la pantalla de acceso.
+    if (res.status === 401 && data?.code) window.dispatchEvent(new CustomEvent('brandium:auth', { detail: { code: data.code } }));
+    throw new ApiError(res.status, data?.error ?? `Error ${res.status}`, data ?? {});
+  }
+  return data;
+}
+
+/** Sube un fichero binario (restauración de copia de seguridad). */
+async function upload(path, file) {
+  let res;
+  try {
+    res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+  } catch {
+    throw new ApiError(0, 'No se pudo conectar con el servidor.');
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* sin cuerpo */ }
+  if (!res.ok) throw new ApiError(res.status, data?.error ?? `Error ${res.status}`, data ?? {});
+  return data;
+}
+
+export const api = {
+  dashboard: () => request('GET', '/api/dashboard'),
+  ingredients: () => request('GET', '/api/ingredients'),
+  createIngredient: (body) => request('POST', '/api/ingredients', body),
+  priceHistory: (id) => request('GET', `/api/ingredients/${id}/history`),
+  updateIngredient: (id, body) => request('PUT', `/api/ingredients/${id}`, body),
+  deleteIngredient: (id) => request('DELETE', `/api/ingredients/${id}`),
+  recipes: () => request('GET', '/api/recipes'),
+  recipe: (id) => request('GET', `/api/recipes/${id}`),
+  createRecipe: (body) => request('POST', '/api/recipes', body),
+  updateRecipe: (id, body) => request('PUT', `/api/recipes/${id}`, body),
+  deleteRecipe: (id) => request('DELETE', `/api/recipes/${id}`),
+  // Inventario
+  inventory: () => request('GET', '/api/inventory'),
+  recentMovements: () => request('GET', '/api/inventory/movements'),
+  movements: (ingredientId) => request('GET', `/api/ingredients/${ingredientId}/movements`),
+  registerMovement: (ingredientId, body) => request('POST', `/api/ingredients/${ingredientId}/movements`, body),
+  setMinStock: (ingredientId, body) => request('PUT', `/api/ingredients/${ingredientId}/min-stock`, body),
+  // Brandium AI
+  aiInsights: () => request('GET', '/api/ai/insights'),
+  aiAsk: (question) => request('POST', '/api/ai/ask', { question }),
+  aiScenario: (body) => request('POST', '/api/ai/scenario', body),
+  // Informes
+  reportsCatalog: () => request('GET', '/api/reports'),
+  report: (id, params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/reports/${id}${q.size ? `?${q}` : ''}`);
+  },
+  // Finanzas
+  financeSummary: (month, months) => {
+    const q = new URLSearchParams();
+    if (month) q.set('month', month);
+    if (months) q.set('months', String(months));
+    return request('GET', `/api/finance/summary${q.size ? `?${q}` : ''}`);
+  },
+  financeEntries: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/finance/entries${q.size ? `?${q}` : ''}`);
+  },
+  createFinanceEntry: (body) => request('POST', '/api/finance/entries', body),
+  updateFinanceEntry: (id, body) => request('PUT', `/api/finance/entries/${id}`, body),
+  deleteFinanceEntry: (id) => request('DELETE', `/api/finance/entries/${id}`),
+  // Proveedores
+  suppliers: () => request('GET', '/api/suppliers'),
+  supplier: (id) => request('GET', `/api/suppliers/${id}`),
+  createSupplier: (body) => request('POST', '/api/suppliers', body),
+  updateSupplier: (id, body) => request('PUT', `/api/suppliers/${id}`, body),
+  deleteSupplier: (id) => request('DELETE', `/api/suppliers/${id}`),
+  // Compras
+  purchases: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/purchases${q.size ? `?${q}` : ''}`);
+  },
+  purchase: (id) => request('GET', `/api/purchases/${id}`),
+  createPurchase: (body) => request('POST', '/api/purchases', body),
+  updatePurchase: (id, body) => request('PUT', `/api/purchases/${id}`, body),
+  deletePurchase: (id) => request('DELETE', `/api/purchases/${id}`),
+  receivePurchase: (id) => request('POST', `/api/purchases/${id}/receive`, {}),
+  voidPurchase: (id, body) => request('POST', `/api/purchases/${id}/void`, body),
+  // Comparador
+  compareIngredient: (id) => request('GET', `/api/ingredients/${id}/compare`),
+  compareOffers: (offers) => request('POST', '/api/compare', { offers }),
+  // Cuentas y administración
+  authStatus: () => request('GET', '/api/auth/status'),
+  login: (body) => request('POST', '/api/auth/login', body),
+  setup: (body) => request('POST', '/api/auth/setup', body),
+  logout: () => request('POST', '/api/auth/logout', {}),
+  changePassword: (body) => request('POST', '/api/auth/password', body),
+  settings: () => request('GET', '/api/settings'),
+  saveSettings: (body) => request('PUT', '/api/settings', body),
+  users: () => request('GET', '/api/users'),
+  createUser: (body) => request('POST', '/api/users', body),
+  updateUser: (id, body) => request('PUT', `/api/users/${id}`, body),
+  resetUserPassword: (id, body) => request('POST', `/api/users/${id}/password`, body),
+  audit: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/audit${q.size ? `?${q}` : ''}`);
+  },
+  backupStatus: () => request('GET', '/api/backup/status'),
+  stageRestore: (file) => upload('/api/restore', file),
+  cancelRestore: () => request('DELETE', '/api/restore'),
+  loadDemo: () => request('POST', '/api/demo'),
+  deleteDemo: () => request('DELETE', '/api/demo'),
+};

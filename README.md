@@ -1,0 +1,176 @@
+# Brandium · Fases 1 a 3 (Kitchen, histórico de costes, inventario y compras)
+
+Calcula el coste real de un plato (ingredientes, mermas, unidades), su Food Cost, margen bruto y precio recomendado, y permite simular precios. Desde la Fase 3 controla existencias, compras y proveedores, y conecta las compras recibidas con los costes de cocina.
+
+## Ejecutar
+
+Requiere Node ≥ 22.13. No hay dependencias que instalar.
+
+```bash
+npm run build    # compila el motor compartido para el navegador (web/shared)
+npm start        # http://127.0.0.1:3000  (BD en data/brandium.db)
+npm test         # tests del motor, validación y API
+npm run typecheck
+```
+
+Variables: `PORT`, `HOST` (por defecto `127.0.0.1`), `DB_PATH` (`:memory:` para pruebas).
+
+## Arquitectura y decisiones
+
+| Capa | Ubicación | Notas |
+|---|---|---|
+| Motor financiero | `src/shared/engine/` | Funciones puras, sin UI ni BD. Se ejecuta igual en servidor y navegador. |
+| Validación | `src/shared/validation.ts` | Misma validación en cliente (feedback) y servidor (autoritativa). |
+| Datos | `src/data/` | Interfaz `Repository`; implementación SQLite. Esquema PostgreSQL en `db/schema.postgres.sql`. |
+| Servicio | `src/services/` | Casos de uso; calcula las vistas. |
+| API / estáticos | `src/server/` | HTTP nativo, CSP estricta, comprobación de origen en escrituras. |
+| Interfaz | `web/` | JS modular sin framework; Inter incluida localmente. |
+
+- **Sin dependencias.** Se usa `node:sqlite`, `node:http` y TypeScript con eliminación de tipos. El entorno de desarrollo no permitía instalar paquetes, y para esta fase no hacían falta. **Se eligió así por restricción del entorno, no por convicción**: al pasar a producción conviene migrar a Next.js + PostgreSQL (el esquema y la interfaz `Repository` ya están preparados) y reutilizar `src/shared/` tal cual.
+- **Decimales exactos.** `Decimal` usa BigInt escalado a 12 decimales; nunca `float`. Importes en BD como texto decimal (SQLite) o `NUMERIC` (PostgreSQL). Solo se redondea al mostrar.
+- **IVA.** Costes y compras sin IVA. El PVP se introduce con IVA y el motor extrae el neto; Food Cost y márgenes se calculan siempre sobre el neto.
+- **Conversión de unidades** solo dentro de la misma dimensión (peso, volumen, conteo). No se convierte peso↔volumen porque requeriría la densidad de cada producto.
+
+## Fórmulas (verificadas en `tests/`)
+
+- Cantidad útil = cantidad comprada (en unidad de consumo) × (1 − merma/100)
+- Coste de ingrediente = precio de compra ÷ cantidad útil
+- Coste de receta = Σ (cantidad × coste unitario); por ración = coste ÷ raciones
+- Food Cost % = coste por ración ÷ precio sin IVA × 100
+- Margen bruto = precio sin IVA − coste por ración; margen % = margen ÷ precio sin IVA × 100
+- Precio recomendado (sin IVA) = coste por ración ÷ Food Cost objetivo; con IVA = × (1 + IVA)
+- Markup (no se muestra, solo en tests para contrastar): (precio − coste) ÷ coste
+
+## Fase 2: histórico de costes y alertas de subida
+
+- Cada alta de ingrediente, y cada cambio de **precio, cantidad o unidad de compra**, guarda una foto de sus condiciones (`ingredient_price_history`). Editar nombre, categoría, proveedor o merma no genera registro.
+- **Variación (%)** = (coste nuevo − coste anterior) ÷ coste anterior × 100, sobre el coste por unidad *base* (g, ml, ud). Así un cambio de formato (12 € por 5 kg → 24 € por 10 kg) se registra pero no cuenta como subida.
+- **Alerta** (Dashboard): última variación ≥ 5 % y registrada en los últimos 30 días (`PRICE_ALERT_MIN_PCT`, `PRICE_ALERT_WINDOW_DAYS` en `kitchenService.ts`). Solo cuenta el último cambio: si después baja, la alerta desaparece.
+- **Impacto en recetas:** aumento por ración = coste de la línea ahora × c ÷ (100 + c) ÷ raciones, donde c es la variación en %.
+- **Migración:** las bases de datos de la Fase 1 reciben al abrirse un único registro por ingrediente con su precio actual y su fecha de actualización. No se inventa pasado.
+- API nueva: `GET /api/ingredients/:id/history`. El Dashboard devuelve `priceAlerts`.
+
+## Fase 3: inventario, compras y proveedores
+
+### Cómo se conectan compras, inventario y Kitchen
+
+```
+Compra PENDIENTE ──(editar / borrar / anular libremente: no toca nada)
+       │ Recibir (transacción atómica)
+       ▼
+ Movimiento "entrada por compra" ──► existencias del ingrediente (+)
+       │
+       └─ ¿precio efectivo distinto del coste actual?
+            sí ► nuevo coste del ingrediente (último precio de compra)
+                 + registro en ingredient_price_history (source = purchase, purchase_id)
+                 + cálculo del impacto en recetas (antes/después), SIN modificar recetas ni PVP
+            no ► solo existencias
+Compra RECIBIDA ──(Anular)──► movimientos compensatorios (void_reversal) + coste anterior restaurado si nadie lo cambió después
+```
+
+- **Criterio de valoración: último precio de compra.** El coste de un ingrediente es el de la compra recibida más reciente *por fecha de compra*. Una factura antigua recibida tarde suma existencias pero **no** pisa un coste más reciente (se avisa en pantalla). Precio efectivo = precio × (1 − descuento), sin IVA, expresado en el formato de compra del ingrediente (p. ej. 2,50 €/kg con formato "5 kg" → 12,50 € por 5 kg).
+- **Existencias** en unidad base (g, ml, ud) como decimales exactos; se muestran en la unidad de compra del ingrediente. **Valor** = existencias × precio de compra por unidad base (negativas valen 0).
+- **Estado:** *Sin existencias* (≤ 0) · *Stock bajo* (mínimo definido > 0 y existencias ≤ mínimo) · *Stock correcto*.
+- **Movimientos** (`inventory_movements`): entrada por compra, salida manual, merma, ajuste (± con motivo), corrección (recuento real; la variación se calcula) y anulación de compra. Es un libro **inmutable** (triggers en BD): una equivocación se corrige con un movimiento nuevo. Guarda existencias antes/después, motivo, compra de origen y, cuando exista autenticación (Fase 8), el usuario (`actor`).
+- **Existencias negativas:** bloqueadas (409) salvo autorización explícita **y** explicación, que se guardan en el movimiento.
+- **Sin duplicados:** clave de idempotencia por operación (formulario) en movimientos y compras; las entradas/anulaciones derivadas de una compra llevan clave propia (`receive:<compra>:<ingrediente>`) con índice único en BD; recibir dos veces o dos recepciones simultáneas aplican una sola vez; el mismo nº de factura de un proveedor no puede estar dos veces activo.
+- **Compras recibidas** solo permiten editar nº de documento y observaciones; para cambiar líneas, precios, fecha o proveedor se **anula** (historial íntegro) y se registra de nuevo. Las compras recibidas y anuladas no se borran; las pendientes sí.
+- **Proveedores:** solo el nombre es obligatorio; CIF/NIF opcional y sin validar contra ninguna fuente (no se inventan datos). No se borran si tienen compras o ingredientes; se marcan inactivos. El texto libre "proveedor" de las fases 1-2 se convirtió en proveedores reales con la migración (solo con el nombre que ya existía).
+- **Comparador:** coste por kg / l / ud tras descuento y sin IVA (12 € por 5 kg = 2,40 €/kg frente a 26,40 € por 10 kg = 2,64 €/kg). Nunca compara precio de envase. Peso y volumen no se comparan (haría falta la densidad); se avisa. Por ingrediente usa la última compra *recibida* de cada proveedor; el simulador acepta ofertas escritas a mano.
+- **Atomicidad:** `repo.transaction()` es re-entrante y serializa las transacciones de nivel superior; recibir/anular/mover stock es todo-o-nada (probado forzando un fallo a mitad de la recepción).
+
+### Migración v1 (SQLite, `PRAGMA user_version`)
+
+Se aplica sola al abrir la base de datos y es idempotente. Antes de tocar una base con datos hace una copia consistente (`VACUUM INTO`) en `<db>.pre-v1-<fecha>.bak`. Añade `suppliers`, `purchases`, `purchase_lines`, `inventory_movements`; columnas `ingredients.supplier_id / stock_base / min_stock_base` e `ingredient_price_history.source / purchase_id`; y enlaza los proveedores escritos a mano (sin distinguir mayúsculas; el nombre de la primera aparición es el canónico). Existencias iniciales: 0 (no se inventa inventario). `db/schema.postgres.sql` incluye el equivalente y se validó en PostgreSQL 16, incluidas las restricciones de integridad.
+
+### API nueva
+
+`GET /api/inventory`, `GET /api/inventory/movements`, `GET|POST /api/ingredients/:id/movements`, `PUT /api/ingredients/:id/min-stock`, `GET|POST /api/suppliers`, `GET|PUT|DELETE /api/suppliers/:id`, `GET|POST /api/purchases` (filtros `supplierId, status, from, to, q, minTotal, maxTotal`), `GET|PUT|DELETE /api/purchases/:id`, `POST /api/purchases/:id/receive`, `POST /api/purchases/:id/void`, `GET /api/ingredients/:id/compare`, `POST /api/compare`. El Dashboard añade `inventory` y `purchasing`.
+
+### Riesgos identificados y cómo se cubren
+
+| Riesgo | Mitigación |
+|---|---|
+| Perder datos al migrar | Copia previa + migración transaccional + test sobre BD real de la Fase 2 |
+| Doble entrada (doble clic, reabrir, concurrencia) | Idempotencia + índices únicos + estado de la compra + serialización de transacciones |
+| Stock negativo accidental | 409 sin autorización; CHECK en PostgreSQL |
+| Cambiar la unidad de un ingrediente con stock | Bloqueado si cambia el tipo de unidad |
+| Borrar historia | FK `RESTRICT`, triggers de inmutabilidad, borrados protegidos |
+| Cambiar precios de venta por sorpresa | Nunca se modifican; solo se muestra el impacto y el precio recomendado |
+
+## Fase 4: finanzas
+
+- **Qué es**: registro manual de ingresos y gastos (sin IVA, con IVA y total calculados) y resultado mensual.
+- **Materia prima**: no se apunta a mano. Sale de las compras en estado *recibida*, por fecha de compra (pendientes y anuladas no cuentan, y anular una compra recibida cambia el resumen al instante). Es una aproximación del coste de ventas: no corrige la variación de existencias.
+- **Resultado** = ingresos − materia prima − gastos. Margen y food cost real = % sobre ingresos (no se calcula, `null`, si el mes no tiene ingresos).
+- **Categorías cerradas** (`src/shared/engine/finance.ts`) para que los informes sean comparables; el método de pago es opcional.
+- **Migración v2**: tabla `finance_entries` con restricciones en la propia BD; copia de seguridad previa (`.pre-v2-*.bak`) si había datos.
+- **API**: `GET /api/finance/summary?month=AAAA-MM&months=6`, `GET|POST /api/finance/entries` (filtros kind, category, from, to, q), `PUT|DELETE /api/finance/entries/:id`.
+- **Límites**: sin cobros/pagos pendientes ni previsión, sin conciliación bancaria, sin cálculo de liquidación de IVA, sin `actor` hasta la autenticación (Fase 8).
+
+## Fase 5: informes
+
+- **Cinco informes de solo lectura** (`src/services/reportsService.ts`): costes y rentabilidad de platos, inventario valorado, compras (por periodo), ingresos y gastos (por periodo) y resultado mensual. Cada uno es una tabla con columnas tipadas, así que pantalla, impresión y CSV usan exactamente los mismos datos.
+- **CSV para Excel en español**: separador `;`, decimales con coma, BOM UTF-8, CRLF y unidades en la cabecera (`(€)`, `(%)`). Los textos que empiezan por `= + - @` se neutralizan para evitar inyección de fórmulas; los números negativos no.
+- **PDF**: no hay librerías instalables, así que se usa la impresión del navegador (botón "Imprimir / Guardar PDF") con una hoja de estilos de impresión (sin menú, fondo blanco, cabecera con fecha de generación).
+- **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months` y `format=csv`.
+- **Límites**: no hay informes programados ni envío por correo, ni exportación a .xlsx real; el PDF depende del navegador.
+
+## Fase 6: Brandium AI
+
+- **No es un modelo de lenguaje**: es un analista basado en reglas (`src/shared/engine/advisor.ts`, funciones puras y testeadas). No necesita claves ni red, da siempre la misma respuesta con los mismos datos y **nunca modifica nada** (hay una prueba que compara los datos antes y después).
+- **Cada cifra declara su origen**: *dato real* (registrado o calculado exactamente), *estimación* (p. ej. materia prima = compras recibidas) o *falta dato*. Cuando algo falta lo dice en vez de inventarlo; por ejemplo, un ingrediente sin movimientos tiene stock *desconocido*, no "agotado".
+- **Detecciones**: platos sobre su food cost objetivo, platos sin precio, subidas de coste, stock agotado/bajo/sin registrar, compras pendientes olvidadas (≥7 días), diferencia entre proveedores (≥5 %), pérdidas del último mes completo, food cost real alto (objetivo medio + 5 puntos), caída de ingresos (≥15 %), saltos de gasto por categoría (≥30 % y ≥100 €) y mes en curso negativo (como aviso, porque no ha terminado). Los umbrales están en `THRESHOLDS`.
+- **Preguntas**: siete tipos (qué revisar, cómo voy, platos menos rentables, subidas de precio, qué reponer, proveedores, gastos), detectadas por palabras clave sin importar tildes ni mayúsculas. Lo que no entiende lo dice y propone qué preguntar.
+- **Simulador** (no guarda nada): cambio de precio de un ingrediente → efecto en el coste y food cost de cada plato y cuáles superarían su objetivo; cambio del PVP de un plato → nuevo food cost y margen. No estima ventas ni beneficio total porque no conoce las unidades vendidas.
+- **API**: `GET /api/ai/insights`, `POST /api/ai/ask {question}`, `POST /api/ai/scenario {type: ingredient_price|dish_price, ingredientId|recipeId, changePct}` (variación entre -90 % y 500 %).
+- **Límites**: sin memoria de conversación ni lenguaje libre; sin previsión de ventas; las comparaciones entre meses usan solo meses completos.
+
+## Fase 7: configuración, usuarios y copias de seguridad
+
+Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde esta fase **la API exige iniciar sesión**.
+
+- **Primer arranque**: sin usuarios, la aplicación pide crear la cuenta del propietario. Después no se puede repetir.
+- **Contraseñas**: scrypt con sal propia; mínimo 10 caracteres. Las respuestas de la API nunca incluyen el hash.
+- **Sesiones**: cookie `brandium_session` (HttpOnly, SameSite=Strict, `Secure` si llega por HTTPS). En BD solo se guarda el SHA-256 del token. Caduca a las 12 h sin actividad y a los 7 días como máximo. Cambiar el rol, desactivar o restablecer la contraseña de un usuario cierra sus sesiones.
+- **Intentos de acceso**: 5 fallos por correo+IP (o 20 por IP) bloquean 15 minutos. El mensaje de error es el mismo exista o no la cuenta. El contador vive en memoria: se reinicia con el servidor.
+- **Roles** (`src/server/permissions.ts`, una sola tabla): *propietario* (todo), *gestor* (crea/edita/borra datos de cocina, inventario, compras y finanzas), *solo lectura* (consulta, Brandium AI, comparador e informes). Lo que no está listado y modifica datos exige "gestor". Siempre queda al menos un propietario activo.
+- **Actividad**: cada cambio hecho con éxito, cada acceso y cada intento fallido se anota con usuario, fecha y acción. No se guarda el contenido enviado ni las lecturas. La tabla está protegida con disparadores contra UPDATE/DELETE.
+- **Negocio y objetivos**: nombre, datos fiscales, IVA y Food Cost por defecto (se proponen en formularios nuevos, no reescriben datos) y objetivo de ingresos mensuales (se muestra en Finanzas).
+- **Copia de seguridad**: descarga una copia consistente (`VACUUM INTO`) con todo, incluidos usuarios. **Restaurar** valida el fichero (cabecera, integridad, tablas de Brandium, versión no más nueva) y lo deja preparado; se aplica **al reiniciar el servidor**, guardando antes la base actual como `*.pre-restore-*.bak` y cerrando todas las sesiones.
+- Pruebas en `tests/accounts.test.ts`.
+
+## Límites conocidos
+
+Fase 7:
+- **Sin HTTPS propio**: el login protege el acceso, pero la contraseña viaja en claro si se sirve por HTTP. Para exponerlo fuera de tu red, ponlo detrás de un proxy con TLS (la cookie pasa a `Secure` con `X-Forwarded-Proto: https`) y no cambies `HOST` sin eso.
+- El límite de intentos es en memoria (se reinicia con el servidor) y usa la IP del socket: detrás de un proxy, todos comparten IP. No hay doble factor ni recuperación de contraseña por correo: la restablece el propietario.
+- La restauración exige **reiniciar el servidor**; no se hace en caliente. Los usuarios y el registro vuelven al estado de la copia.
+- Los movimientos de inventario siguen sin guardar el usuario en su campo `actor`: quién los hizo consta en el registro de actividad, no en el libro.
+- Para el rol "solo lectura" la interfaz oculta los botones de edición, pero la garantía real es el servidor (responde 403).
+- No hay categorías personalizadas, suscripción, notificaciones ni inicio de sesión con terceros: no hay servicios externos que los respalden.
+- El registro de actividad no tiene purga ni exportación.
+
+Fase 3:
+- Sin usuarios: `actor` de los movimientos queda vacío hasta la autenticación (Fase 8). Sin permisos para autorizar negativos.
+- Coste por *último* precio de compra (no media ponderada ni FIFO): refleja el precio más reciente, no el de la mercancía que queda en cámara. Otros criterios se podrían añadir sin tocar el libro de movimientos.
+- Las compras en moneda distinta del euro, portes, recargos de equivalencia y descuentos globales de factura no están modelados (solo descuento e IVA por línea).
+- El inventario no descuenta solo por ventas ni por recetas (no hay ventas todavía): las salidas se registran a mano.
+- Un ingrediente = un formato de compra; comparar formatos distintos se hace en €/kg, €/l o €/ud. Peso↔volumen no se convierte.
+- El inventario inicial hay que introducirlo con una *corrección* (recuento) o con una compra recibida.
+- Las listas se cargan completas (sin paginación): adecuado para un negocio, no para miles de compras.
+- Anular una compra restaura el coste anterior solo si ningún cambio posterior lo modificó.
+
+Fase 2:
+- El histórico es **por ingrediente**. Aún no hay histórico del coste de cada *receta* en el tiempo (se podría reconstruir a partir de estos registros, pero con las cantidades actuales de la receta, no con las de entonces).
+- El histórico del diálogo de edición queda debajo del formulario; hay que desplazarse para verlo.
+- Los precios se actualizan a mano: la actualización automática desde facturas llegará con Compras y proveedores.
+
+Fase 1:
+
+- Un solo negocio (desde la Fase 7 con login, pero sin HTTPS propio: ver límites de la Fase 7).
+- El margen es **bruto sobre ingredientes**; no incluye personal ni otros gastos.
+- Las medias del Dashboard son simples (sin ponderar por ventas, que no existen todavía).
+- Análisis de popularidad (ingeniería de menú): el cálculo está implementado y probado (`classifyMenu`), pero la interfaz lo declara no disponible porque no hay datos de ventas.
+- Sin exportación de datos (pendiente).
+- Los datos de demostración llevan la etiqueta "Demo" y precios ilustrativos; se borran desde la aplicación.
