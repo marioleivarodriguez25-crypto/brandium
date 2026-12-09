@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, build y pruebas
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13'
+      - name: Instalar dependencias de desarrollo
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build comprueba que web/shared esta al dia
+        run: npm run check:generated
+      - name: Build (compilar el motor para el navegador)
+        run: npm run build
+      - name: Pruebas
+        run: npm test
+
+  demo:
+    name: La demo se construye
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13'
+      - name: Instalar dependencias de desarrollo
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+      # demo/build.mjs importa esbuild desde /opt/npm-tools (ruta del entorno de desarrollo original).
+      # Se enlaza ahi en lugar de modificar la demo; ver docs/DECISIONS.md (ADR-004).
+      - name: Enlazar esbuild donde espera demo/build.mjs
+        run: |
+          sudo mkdir -p /opt/npm-tools
+          sudo ln -s "$PWD/node_modules" /opt/npm-tools/node_modules
+      - name: Construir la demo
+        run: |
+          node demo/build.mjs "$RUNNER_TEMP/demo"
+          test -s "$RUNNER_TEMP/demo/server.js"
+          test -s "$RUNNER_TEMP/demo/index.html" || test -s "$RUNNER_TEMP/demo/page.html"
+
+  security:
+    name: Dependencias y secretos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13'
+      - name: Escaneo de secretos
+        run: npm run scan:secrets
+      - name: Auditoria de dependencias (solo desarrollo; el servidor no tiene dependencias de ejecucion)
+        run: |
+          if [ -f package-lock.json ]; then npm audit --audit-level=high; else echo "Sin package-lock.json: auditoria omitida (ver docs/DEVELOPMENT.md)"; fi
+
+  dependency-review:
+    name: Revision de dependencias nuevas
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high

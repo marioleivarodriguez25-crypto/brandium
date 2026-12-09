@@ -16,7 +16,7 @@
     "check:generated": "node scripts/check-generated.mjs",
     "scan:secrets": "node scripts/scan-secrets.mjs",
     "demo:build": "node demo/build.mjs demo/dist",
-    "ci": "npm run typecheck && npm run build && npm run check:generated && npm test && npm run scan:secrets"
+    "ci": "npm run typecheck && npm run check:generated && npm test && npm run scan:secrets"
   },
   "devDependencies": {
     "@types/node": "26.6.3",
