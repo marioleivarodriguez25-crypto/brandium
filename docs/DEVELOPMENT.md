@@ -49,9 +49,7 @@ Variables de entorno del servidor: `PORT` (3000), `HOST` (127.0.0.1), `DB_PATH` 
 (por ejemplo `ESBUILD_PATH=/ruta/esbuild/lib/main.js npm run demo:build`). Ver ADR-004.
 
 ## Protección de la rama principal
-No se pudo aplicar en S0 (sin repositorio remoto ni GitHub conectado). Cuando exista el repositorio y la CI se haya
-ejecutado una vez: `scripts/protect-main.sh <propietario>/<repositorio>` (exige PR, 1 aprobación y las tres comprobaciones
-de la CI). Alternativa manual: Settings → Branches → Branch protection rules → `main`.
+Ver `docs/GITHUB_SETUP.md`: pasos exactos, consecuencias y por qué se usan 0 aprobaciones obligatorias con un único desarrollador.
 
 ## Escaneos
 - `scan-secrets.mjs`: patrones de claves privadas, AWS, Stripe, GitHub, Slack, Google, cadenas de conexión y asignaciones
