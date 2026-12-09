@@ -8,8 +8,12 @@ Node ≥ 22.13 (probado con 22.23). El servidor no tiene dependencias de ejecuci
 npm install
 ```
 
-> `package-lock.json` aún no existe porque S0 se preparó sin acceso a la red. Ejecuta `npm install` una vez y versiona el
-> archivo generado; la CI usará `npm ci` automáticamente cuando exista, y entonces también ejecutará `npm audit`.
+> **`package-lock.json` aún no está en el repositorio** (la sesión donde se preparó S0 no tenía red para instalar). La CI
+> usa `npm ci`, que exige ese archivo, así que hasta versionarlo la CI fallará. Dos formas de generarlo:
+> 1. En tu máquina: `npm install` y versiona `package-lock.json`.
+> 2. En GitHub: Actions → «Generar package-lock» → Run workflow; descarga el artefacto `package-lock` y versiónalo.
+>
+> Después, comprueba en limpio con `rm -rf node_modules && npm ci && npm run ci`.
 
 ## Comandos
 
@@ -41,9 +45,8 @@ Variables de entorno del servidor: `PORT` (3000), `HOST` (127.0.0.1), `DB_PATH` 
 - CSP estricta: sin scripts ni estilos en línea.
 
 ## Demo
-`demo/build.mjs` importa `esbuild` desde `/opt/npm-tools/node_modules` (ruta del entorno original). En local, enlázalo:
-`sudo mkdir -p /opt/npm-tools && sudo ln -s "$PWD/node_modules" /opt/npm-tools/node_modules`. La CI hace lo mismo.
-Ver ADR-004.
+`demo/build.mjs` usa el `esbuild` instalado con `npm ci`. Si lo tienes en otra ruta, define `ESBUILD_PATH`
+(por ejemplo `ESBUILD_PATH=/ruta/esbuild/lib/main.js npm run demo:build`). Ver ADR-004.
 
 ## Protección de la rama principal
 No se pudo aplicar en S0 (sin repositorio remoto ni GitHub conectado). Cuando exista el repositorio y la CI se haya

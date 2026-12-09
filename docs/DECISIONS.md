@@ -19,14 +19,17 @@ repositorio) y un primer commit idéntico al original en `main`, con la etiqueta
 los archivos originales usan simples. **Consecuencias:** `npm run build` con TS 6 produce un diff solo de comillas.
 Pendiente (S5): empaquetar el frontend con esbuild y dejar de versionar el generado.
 
-## ADR-004 · Demo: no se modifica; la CI enlaza esbuild (S0)
-**Contexto:** `demo/build.mjs` importa esbuild desde `/opt/npm-tools/...`. **Decisión:** no tocar la demo (requisito de S0)
-y enlazar esa ruta en la CI. **Consecuencias:** funciona, pero es un apaño; se corregirá al mover la demo a `apps/demo`.
+## ADR-004 · Demo: esbuild como dependencia normal (S0, revisada)
+**Contexto:** `demo/build.mjs` importaba esbuild desde `/opt/npm-tools/...`, una ruta del entorno de desarrollo original.
+Primero se enlazó esa ruta desde la CI; después se sustituyó por `await import(process.env.ESBUILD_PATH ?? 'esbuild')`.
+**Decisión:** esbuild se resuelve como paquete npm (devDependency) y `ESBUILD_PATH` permite otra ubicación.
+**Consecuencias:** el único cambio en `demo/` es esa línea de herramientas de construcción; el resultado del build es
+byte a byte idéntico al original (comprobado con `diff -r`). La CI ya no depende de rutas de la máquina.
 
 ## ADR-005 · Dependencias de desarrollo con versión exacta (S0)
 **Decisión:** `typescript 6.0.3`, `@types/node 26.6.3`, `esbuild 0.28.2`, las versiones con las que se verificó el proyecto.
 Nota: `@types/node` 26 describe una versión de Node más nueva que la mínima soportada (22.13); es lo que se ha verificado.
-**Pendiente:** generar y versionar `package-lock.json`.
+**Pendiente:** generar y versionar `package-lock.json` (la CI usa `npm ci`, que lo exige).
 
 ## ADR-006 · Escaneo de secretos propio y mínimo (S0)
 **Decisión:** script sin dependencias que revisa `git ls-files`, más Dependabot y *dependency review*. **Consecuencias:** no

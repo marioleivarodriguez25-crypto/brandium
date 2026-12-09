@@ -1,8 +1,10 @@
 // Construye la demo en ./dist: servidor empaquetado + interfaz real (con rutas relativas) + página.
-import { build } from '/opt/npm-tools/node_modules/esbuild/lib/main.js';
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// esbuild es una devDependency del proyecto (npm ci). ESBUILD_PATH permite apuntar a otra instalacion.
+const { build } = await import(process.env.ESBUILD_PATH ?? 'esbuild');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
