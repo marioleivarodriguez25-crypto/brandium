@@ -1,0 +1,14 @@
+node_modules/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.restore-pending
+*.bak
+demo/dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
