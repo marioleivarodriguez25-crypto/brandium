@@ -55,7 +55,11 @@ export class MemoryRepository implements Repository, AccountsStore {
   // ───── Ingredientes ─────
   async listIngredients() { return clone([...this.s.ingredients].sort((a, b) => nocase(a.name, b.name))); }
   async getIngredient(id: string) { const i = this.s.ingredients.find((x) => x.id === id); return i ? clone(i) : null; }
-  async createIngredient(i: Ingredient) { this.s.ingredients.push(clone(i)); }
+  private requireIngredient(id: string): void { if (!this.s.ingredients.some((x) => x.id === id)) throw new Error('FOREIGN KEY constraint failed'); }
+  async createIngredient(i: Ingredient) {
+    if (i.supplierId && !this.s.suppliers.some((x) => x.id === i.supplierId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.ingredients.push(clone(i));
+  }
   async updateIngredient(i: Ingredient) {
     const idx = this.s.ingredients.findIndex((x) => x.id === i.id);
     if (idx < 0) return false;
@@ -78,16 +82,17 @@ export class MemoryRepository implements Repository, AccountsStore {
   async listAllPriceHistory() {
     return clone([...this.s.history].sort((a, b) => a.ingredientId.localeCompare(b.ingredientId) || a.recordedAt.localeCompare(b.recordedAt)));
   }
-  async addPriceHistory(e: PriceHistoryEntry) { this.s.history.push(clone(e)); }
+  async addPriceHistory(e: PriceHistoryEntry) { this.requireIngredient(e.ingredientId); this.s.history.push(clone(e)); }
 
   // ───── Recetas ─────
   async listRecipes() { return clone([...this.s.recipes].sort((a, b) => nocase(a.name, b.name))); }
   async getRecipe(id: string) { const r = this.s.recipes.find((x) => x.id === id); return r ? clone(r) : null; }
   async recipesUsingIngredient(id: string) { return clone(this.s.recipes.filter((r) => r.lines.some((l) => l.ingredientId === id)).sort((a, b) => nocase(a.name, b.name))); }
-  async createRecipe(r: Recipe) { this.s.recipes.push(clone(r)); }
+  async createRecipe(r: Recipe) { for (const l of r.lines) this.requireIngredient(l.ingredientId); this.s.recipes.push(clone(r)); }
   async updateRecipe(r: Recipe) {
     const idx = this.s.recipes.findIndex((x) => x.id === r.id);
     if (idx < 0) return false;
+    for (const l of r.lines) this.requireIngredient(l.ingredientId);
     this.s.recipes[idx] = clone(r);
     return true;
   }
@@ -124,10 +129,9 @@ export class MemoryRepository implements Repository, AccountsStore {
     return true;
   }
   async deleteSupplier(id: string) {
-    if (this.s.purchases.some((p) => p.supplierId === id)) throw new Error('FOREIGN KEY constraint failed');
+    if (this.s.purchases.some((p) => p.supplierId === id) || this.s.ingredients.some((i) => i.supplierId === id)) throw new Error('FOREIGN KEY constraint failed'); // RESTRICT, igual que SQLite
     const n = this.s.suppliers.length;
     this.s.suppliers = this.s.suppliers.filter((x) => x.id !== id);
-    for (const i of this.s.ingredients) if (i.supplierId === id) i.supplierId = null; // ON DELETE SET NULL
     return this.s.suppliers.length < n;
   }
   async supplierDependencies(id: string) {
@@ -136,6 +140,7 @@ export class MemoryRepository implements Repository, AccountsStore {
 
   // ───── Movimientos (libro inmutable) ─────
   async addMovement(m: InventoryMovement) {
+    this.requireIngredient(m.ingredientId);
     if (m.idempotencyKey && this.s.movements.some((x) => x.idempotencyKey === m.idempotencyKey)) throw new Error('UNIQUE constraint failed: inventory_movements.idempotency_key');
     this.s.movements.push(clone(m));
   }
@@ -233,7 +238,10 @@ export class MemoryRepository implements Repository, AccountsStore {
   }
   async updateUser(u: UserRecord) { const i = this.s.users.findIndex((x) => x.id === u.id); if (i < 0) return false; this.s.users[i] = clone(u); return true; }
   async countActiveOwners() { return this.s.users.filter((u) => u.role === 'owner' && u.active).length; }
-  async createSession(x: SessionRecord) { this.s.sessions.push(clone(x)); }
+  async createSession(x: SessionRecord) {
+    if (!this.s.users.some((u) => u.id === x.userId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.sessions.push(clone(x));
+  }
   async getSession(id: string) { const x = this.s.sessions.find((s) => s.id === id); return x ? clone(x) : null; }
   async touchSession(id: string, lastSeenAt: string, expiresAt: string) { const x = this.s.sessions.find((s) => s.id === id); if (x) { x.lastSeenAt = lastSeenAt; x.expiresAt = expiresAt; } }
   async deleteSession(id: string) { this.s.sessions = this.s.sessions.filter((x) => x.id !== id); }
