@@ -37,6 +37,54 @@ jobs:
       - name: Pruebas
         run: npm test
 
+  postgres:
+    name: PostgreSQL real (contrato, migraciones, equivalencia)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Credenciales efimeras del servicio de CI (no son secretos).
+      BRANDIUM_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+      PGPASSWORD: postgres
+      BRANDIUM_TEST_TRANSPORT: pg
+      REQUIRE_POSTGRES: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13'
+          cache: npm
+      - name: Instalar dependencias (reproducible)
+        run: npm ci --no-audit --no-fund
+      - name: Pruebas contra PostgreSQL real con el controlador pg
+        run: node --test --no-warnings=ExperimentalWarning tests/contract/*.contract.test.ts tests/postgres.test.ts tests/equivalence.test.ts
+      - name: Migrar y arrancar el servidor contra PostgreSQL
+        env:
+          DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+          BRANDIUM_DB: postgres
+          PORT: '3917'
+        run: |
+          psql "$DATABASE_URL" -c "CREATE DATABASE brandium_smoke"
+          export DATABASE_URL=postgresql://postgres@localhost:5432/brandium_smoke
+          npm run db:migrate
+          npm run db:status
+          node --no-warnings=ExperimentalWarning src/server/main.ts &
+          pid=$!
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:3917/api/health && break; sleep 1; done
+          curl -fs http://127.0.0.1:3917/api/health
+          kill $pid
+
   demo:
     name: La demo se construye
     runs-on: ubuntu-latest
