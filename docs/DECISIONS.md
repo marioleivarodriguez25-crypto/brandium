@@ -37,3 +37,29 @@ detecta secretos en el historial ni formatos no cubiertos; se sustituirá o comp
 
 ## ADR-007 · No hay reorganización en monorepo ni extracción de paquetes (S0)
 Ninguna extracción es imprescindible para CI y documentación. Se pospone a las fases siguientes según la auditoría.
+
+## ADR-008 · PostgreSQL con la misma interfaz Repository (S1)
+**Decisión:** `PostgresRepository` implementa `Repository` + `AccountsStore` sin cambiar los servicios. El contrato pasa de
+`close(): void` a `void | Promise<void>`. **Alternativas descartadas:** ORM (oculta el SQL y la precisión); reescribir servicios.
+
+## ADR-009 · NUMERIC sin escala y lectura como texto (S1)
+**Contexto:** `db/schema.postgres.sql` usaba NUMERIC(14,4)/(18,6), que redondea y rellena en silencio. **Decisión:** `NUMERIC` sin
+escala + CHECKs, lectura `::text`. El motor de decimales no cambia. **Consecuencia:** el dato que sale es el que entró.
+
+## ADR-010 · Migraciones propias, solo hacia delante (S1)
+**Decisión:** ejecutor mínimo (SQL numerado, suma de control, candado asesor, una transacción por migración) en vez de una
+herramienta externa; sin `down`. El servidor no migra al arrancar. **Motivo:** no añadir dependencias, control total del orden
+y de la seguridad; revertir datos reales automáticamente es más peligroso que restaurar una copia.
+
+## ADR-011 · Transacciones serializadas con candado asesor (S1)
+**Decisión:** `pg_advisory_xact_lock` al inicio de cada transacción de nivel superior, para conservar la semántica de SQLite
+(`BEGIN IMMEDIATE`) que los servicios asumen. **Consecuencia:** menor concurrencia de escritura que el máximo posible en PostgreSQL;
+en S2 la clave será por empresa. Optimizarlo exige revisar los servicios, no se hace en S1.
+
+## ADR-012 · Selección explícita del almacenamiento y copias gestionadas (S1)
+**Decisión:** `BRANDIUM_DB`, obligatorio en producción. Con PostgreSQL las copias son de infraestructura. La demo sigue con memoria.
+
+## ADR-013 · Contrato común y equivalencia (S1)
+**Decisión:** una batería (`tests/contract`) para Memoria, SQLite y PostgreSQL, y una prueba de equivalencia de servicios.
+Las restricciones `CHECK` a nivel de base solo existen en PostgreSQL (SQLite/Memoria las dejan a la validación); se prueban aparte.
+`MemoryRepository` (demo) se alineó con SQLite en claves ajenas (proveedor con ingredientes, líneas, histórico, movimientos, sesiones).

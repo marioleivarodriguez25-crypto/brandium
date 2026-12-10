@@ -31,7 +31,9 @@ Navegador (web/)  ──HTTP/JSON──▶  src/server (rutas, permisos, auditor
 | Permisos | `src/server/permissions.ts` | `requiredRole(método, ruta)`: owner / manager / viewer. |
 | Frontend | `web/` | `h()` construye el DOM; enrutado por hash; CSP estricta. `web/shared/` es JS **generado** desde `src/shared`. |
 | Demo | `demo/` | Bundle esbuild de los servicios reales con un repositorio en memoria y `fetch` sustituido. Ver `demo/build.mjs`. |
-| Esquema PostgreSQL | `db/schema.postgres.sql` | Solo referencia (13 tablas, sin `tenant_id` ni RLS). Ningún código lo usa todavía. |
+| Esquema PostgreSQL | `src/data/postgres/migrations/` | Migraciones versionadas (S1). `db/schema.postgres.sql` es el borrador antiguo, sin uso. |
+| Repositorio PostgreSQL | `src/data/postgres/` | `PostgresRepository`, pool, migraciones y configuración. Ver `docs/POSTGRES.md`. Sin `tenant_id` ni RLS (S2). |
+| Selección de almacenamiento | `src/data/factory.ts` | `BRANDIUM_DB=sqlite\|postgres`; explícito en producción. |
 
 ## Seguridad existente
 
