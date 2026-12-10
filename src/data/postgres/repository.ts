@@ -1,0 +1,661 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type {
+  FinanceEntry, Ingredient, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
+  Recipe, RecipeLine, Supplier,
+} from '../../shared/types.ts';
+import type { UnitCode } from '../../shared/engine/units.ts';
+import type { AuditEntry, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
+import type { Repository } from '../repository.ts';
+import type { AccountsStore } from '../accountsStore.ts';
+import type { PgClient, PgErrorLike, PgPool } from './types.ts';
+
+/**
+ * Implementación PostgreSQL del contrato Repository + AccountsStore.
+ *
+ *  · Todas las consultas son parametrizadas ($1, $2…): ningún valor se concatena en el SQL.
+ *  · Importes, cantidades y porcentajes son NUMERIC sin escala y se leen siempre como texto (::text): el texto que
+ *    entra es el que sale, sin pasar por `number`. Fechas y horas también se leen como texto (UTC, ms).
+ *  · Las lecturas no dependen de conversores de tipos del controlador (funciona igual con `pg` que con otro transporte).
+ *  · Transacción: una conexión dedicada (AsyncLocalStorage) y un candado asesor de transacción que reproduce la
+ *    garantía de SQLite («las transacciones de nivel superior se ejecutan de una en una», también entre procesos).
+ *    En S2 la clave del candado pasará a ser por empresa.
+ */
+
+/** Clave del candado asesor de transacciones (fija y arbitraria de Brandium; distinta a la de migraciones). */
+const TX_LOCK_KEY = 7_265_002;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
+
+const TS = (c: string): string => `to_char(${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const DT = (c: string): string => `to_char(${c}, 'YYYY-MM-DD')`;
+
+const ING_COLS = `id::text AS id, name, category, supplier, supplier_id::text AS supplier_id, purchase_price::text AS purchase_price,
+  purchase_quantity::text AS purchase_quantity, purchase_unit, consumption_unit, waste_pct::text AS waste_pct,
+  ${TS('price_updated_at')} AS price_updated_at, stock_base::text AS stock_base, min_stock_base::text AS min_stock_base,
+  is_demo::int AS is_demo, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+const REC_COLS = `id::text AS id, name, description, category, servings::int AS servings, vat_rate_pct::text AS vat_rate_pct,
+  selling_price_gross::text AS selling_price_gross, target_food_cost_pct::text AS target_food_cost_pct, is_demo::int AS is_demo,
+  ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+const HIST_COLS = `id::text AS id, ingredient_id::text AS ingredient_id, purchase_price::text AS purchase_price,
+  purchase_quantity::text AS purchase_quantity, purchase_unit, waste_pct::text AS waste_pct, consumption_unit,
+  ${TS('recorded_at')} AS recorded_at, source, purchase_id::text AS purchase_id`;
+const SUP_COLS = `id::text AS id, name, tax_id, contact_name, phone, email, address, notes, active::int AS active,
+  ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+const MOV_COLS = `id::text AS id, ingredient_id::text AS ingredient_id, type, quantity_base::text AS quantity_base,
+  quantity::text AS quantity, unit, stock_before_base::text AS stock_before_base, stock_after_base::text AS stock_after_base,
+  reason, purchase_id::text AS purchase_id, idempotency_key, negative_authorized::int AS negative_authorized, negative_reason,
+  actor, ${TS('created_at')} AS created_at`;
+const PUR_COLS = `id::text AS id, supplier_id::text AS supplier_id, ${DT('date')} AS date, document_number, notes, status,
+  ${TS('received_at')} AS received_at, ${TS('voided_at')} AS voided_at, void_reason, idempotency_key,
+  ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+const FIN_COLS = `id::text AS id, kind, ${DT('date')} AS date, category, description, net::text AS net, vat_pct::text AS vat_pct,
+  payment_method, notes, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+const USER_COLS = `id::text AS id, email, name, role, password_hash, active::int AS active, ${TS('created_at')} AS created_at,
+  ${TS('updated_at')} AS updated_at, ${TS('last_login_at')} AS last_login_at`;
+
+type Row = Record<string, unknown>;
+const s = (v: unknown): string => String(v);
+const sn = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+const b = (v: unknown): boolean => Number(v) === 1;
+const n = (v: unknown): number => Number(v);
+
+/** Error de base de datos con mensajes equivalentes a los de SQLite (los consumidores solo comparan el tipo). */
+export class DatabaseError extends Error {
+  readonly code: string | undefined;
+  readonly constraint: string | undefined;
+  constructor(message: string, source: PgErrorLike) {
+    super(message, { cause: source });
+    this.name = 'DatabaseError';
+    this.code = source.code;
+    this.constraint = source.constraint;
+  }
+}
+
+export function translateError(err: unknown): unknown {
+  const e = err as PgErrorLike;
+  if (!e || typeof e !== 'object' || typeof e.code !== 'string') return err;
+  switch (e.code) {
+    case '23505': return new DatabaseError(`UNIQUE constraint failed: ${e.constraint ?? e.message}`, e);
+    case '23503': return new DatabaseError(`FOREIGN KEY constraint failed${e.constraint ? ` (${e.constraint})` : ''}`, e);
+    case '23514': return new DatabaseError(`CHECK constraint failed: ${e.constraint ?? e.message}`, e);
+    case '23502': return new DatabaseError(`NOT NULL constraint failed: ${e.message}`, e);
+    case '22P02': case '22007': case '22008': case '22003': case '22001': return new DatabaseError(`Valor no válido: ${e.message}`, e);
+    case 'P0001': return new DatabaseError(e.message, e); // triggers de inmutabilidad: mensaje propio en español
+    default: return err;
+  }
+}
+
+export class PostgresRepository implements Repository, AccountsStore {
+  private readonly pool: PgPool;
+  private readonly ctx = new AsyncLocalStorage<PgClient>();
+  private version = 0;
+
+  constructor(pool: PgPool) {
+    this.pool = pool;
+  }
+
+  /** Versión del esquema que verificó el arranque (las migraciones las gestiona migrate()). */
+  setSchemaVersion(v: number): void {
+    this.version = v;
+  }
+  schemaVersion(): number {
+    return this.version;
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+
+  private async q(text: string, params: unknown[] = []): Promise<Row[]> {
+    try {
+      const client = this.ctx.getStore();
+      const r = await (client ?? this.pool).query(text, params);
+      return r.rows;
+    } catch (err) {
+      throw translateError(err);
+    }
+  }
+
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.ctx.getStore()) return fn(); // re-entrante: se une a la transacción en curso
+    const client = await this.pool.connect();
+    let destroy = false;
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [TX_LOCK_KEY]);
+      const result = await this.ctx.run(client, fn);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { destroy = true; }
+      throw translateError(err);
+    } finally {
+      client.release(destroy);
+    }
+  }
+
+  // ───── Ingredientes ─────
+
+  private static toIngredient(r: Row): Ingredient {
+    return {
+      id: s(r.id), name: s(r.name), category: s(r.category), supplier: sn(r.supplier), supplierId: sn(r.supplier_id),
+      purchasePrice: s(r.purchase_price), purchaseQuantity: s(r.purchase_quantity), purchaseUnit: s(r.purchase_unit) as UnitCode,
+      consumptionUnit: s(r.consumption_unit) as UnitCode, wastePct: s(r.waste_pct), priceUpdatedAt: s(r.price_updated_at),
+      stockBase: s(r.stock_base), minStockBase: s(r.min_stock_base), isDemo: b(r.is_demo), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+
+  async listIngredients(): Promise<Ingredient[]> {
+    return (await this.q(`SELECT ${ING_COLS} FROM ingredients ORDER BY lower(name), name, id`)).map(PostgresRepository.toIngredient);
+  }
+
+  async getIngredient(id: string): Promise<Ingredient | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(`SELECT ${ING_COLS} FROM ingredients WHERE id = $1::uuid`, [id]);
+    return r[0] ? PostgresRepository.toIngredient(r[0]) : null;
+  }
+
+  async createIngredient(i: Ingredient): Promise<void> {
+    await this.q(
+      `INSERT INTO ingredients (id, name, category, supplier, supplier_id, purchase_price, purchase_quantity, purchase_unit,
+         consumption_unit, waste_pct, price_updated_at, stock_base, min_stock_base, is_demo, created_at, updated_at)
+       VALUES ($1::uuid,$2,$3,$4,$5::uuid,$6::numeric,$7::numeric,$8,$9,$10::numeric,$11::timestamptz,$12::numeric,$13::numeric,$14::boolean,$15::timestamptz,$16::timestamptz)`,
+      [i.id, i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit, i.consumptionUnit,
+        i.wastePct, i.priceUpdatedAt, i.stockBase, i.minStockBase, i.isDemo, i.createdAt, i.updatedAt],
+    );
+  }
+
+  async updateIngredient(i: Ingredient): Promise<boolean> {
+    if (!isUuid(i.id)) return false;
+    const r = await this.q(
+      `UPDATE ingredients SET name=$1, category=$2, supplier=$3, supplier_id=$4::uuid, purchase_price=$5::numeric,
+         purchase_quantity=$6::numeric, purchase_unit=$7, consumption_unit=$8, waste_pct=$9::numeric,
+         price_updated_at=$10::timestamptz, min_stock_base=$11::numeric, is_demo=$12::boolean, updated_at=$13::timestamptz
+       WHERE id=$14::uuid RETURNING id`,
+      [i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit, i.consumptionUnit,
+        i.wastePct, i.priceUpdatedAt, i.minStockBase, i.isDemo, i.updatedAt, i.id],
+    );
+    return r.length > 0;
+  }
+
+  async deleteIngredient(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('DELETE FROM ingredients WHERE id = $1::uuid RETURNING id', [id])).length > 0;
+  }
+
+  // ───── Histórico de precios ─────
+
+  private static toEntry(r: Row): PriceHistoryEntry {
+    return {
+      id: s(r.id), ingredientId: s(r.ingredient_id), purchasePrice: s(r.purchase_price), purchaseQuantity: s(r.purchase_quantity),
+      purchaseUnit: s(r.purchase_unit) as UnitCode, wastePct: s(r.waste_pct), consumptionUnit: s(r.consumption_unit) as UnitCode,
+      recordedAt: s(r.recorded_at), source: s(r.source) as PriceHistoryEntry['source'], purchaseId: sn(r.purchase_id),
+    };
+  }
+
+  async listPriceHistory(ingredientId: string): Promise<PriceHistoryEntry[]> {
+    if (!isUuid(ingredientId)) return [];
+    return (await this.q(`SELECT ${HIST_COLS} FROM ingredient_price_history WHERE ingredient_id = $1::uuid ORDER BY recorded_at, seq`, [ingredientId]))
+      .map(PostgresRepository.toEntry);
+  }
+
+  async listAllPriceHistory(): Promise<PriceHistoryEntry[]> {
+    return (await this.q(`SELECT ${HIST_COLS} FROM ingredient_price_history ORDER BY ingredient_id, recorded_at, seq`)).map(PostgresRepository.toEntry);
+  }
+
+  async addPriceHistory(e: PriceHistoryEntry): Promise<void> {
+    await this.q(
+      `INSERT INTO ingredient_price_history (id, ingredient_id, purchase_price, purchase_quantity, purchase_unit, waste_pct,
+         consumption_unit, recorded_at, source, purchase_id)
+       VALUES ($1::uuid,$2::uuid,$3::numeric,$4::numeric,$5,$6::numeric,$7,$8::timestamptz,$9,$10::uuid)`,
+      [e.id, e.ingredientId, e.purchasePrice, e.purchaseQuantity, e.purchaseUnit, e.wastePct, e.consumptionUnit, e.recordedAt, e.source, e.purchaseId],
+    );
+  }
+
+  // ───── Recetas ─────
+
+  private static toRecipe(r: Row, lines: RecipeLine[]): Recipe {
+    return {
+      id: s(r.id), name: s(r.name), description: s(r.description), category: s(r.category), servings: n(r.servings),
+      vatRatePct: s(r.vat_rate_pct), sellingPriceGross: sn(r.selling_price_gross), targetFoodCostPct: s(r.target_food_cost_pct),
+      lines, isDemo: b(r.is_demo), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+
+  private async withLines(rows: Row[]): Promise<Recipe[]> {
+    if (rows.length === 0) return [];
+    const lines = await this.q(
+      `SELECT recipe_id::text AS recipe_id, ingredient_id::text AS ingredient_id, quantity::text AS quantity, unit
+         FROM recipe_lines WHERE recipe_id = ANY($1::uuid[]) ORDER BY recipe_id, position`,
+      [`{${rows.map((r) => s(r.id)).join(',')}}`],
+    );
+    const by = new Map<string, RecipeLine[]>();
+    for (const l of lines) {
+      const list = by.get(s(l.recipe_id)) ?? [];
+      list.push({ ingredientId: s(l.ingredient_id), quantity: s(l.quantity), unit: s(l.unit) as UnitCode });
+      by.set(s(l.recipe_id), list);
+    }
+    return rows.map((r) => PostgresRepository.toRecipe(r, by.get(s(r.id)) ?? []));
+  }
+
+  async listRecipes(): Promise<Recipe[]> {
+    return this.withLines(await this.q(`SELECT ${REC_COLS} FROM recipes ORDER BY lower(name), name, id`));
+  }
+
+  async getRecipe(id: string): Promise<Recipe | null> {
+    if (!isUuid(id)) return null;
+    return (await this.withLines(await this.q(`SELECT ${REC_COLS} FROM recipes WHERE id = $1::uuid`, [id])))[0] ?? null;
+  }
+
+  async recipesUsingIngredient(ingredientId: string): Promise<Recipe[]> {
+    if (!isUuid(ingredientId)) return [];
+    return this.withLines(await this.q(
+      `SELECT ${REC_COLS} FROM recipes WHERE id IN (SELECT recipe_id FROM recipe_lines WHERE ingredient_id = $1::uuid)
+       ORDER BY lower(name), name, id`, [ingredientId]));
+  }
+
+  private async writeLines(r: Recipe): Promise<void> {
+    await this.q('DELETE FROM recipe_lines WHERE recipe_id = $1::uuid', [r.id]);
+    if (r.lines.length === 0) return;
+    const payload = JSON.stringify(r.lines.map((l, position) => ({ position, ingredient_id: l.ingredientId, quantity: l.quantity, unit: l.unit })));
+    await this.q(
+      `INSERT INTO recipe_lines (recipe_id, position, ingredient_id, quantity, unit)
+       SELECT $1::uuid, x.position, x.ingredient_id, x.quantity, x.unit
+         FROM jsonb_to_recordset($2::jsonb) AS x(position int, ingredient_id uuid, quantity numeric, unit text)`,
+      [r.id, payload],
+    );
+  }
+
+  async createRecipe(r: Recipe): Promise<void> {
+    await this.transaction(async () => {
+      await this.q(
+        `INSERT INTO recipes (id, name, description, category, servings, vat_rate_pct, selling_price_gross, target_food_cost_pct,
+           is_demo, created_at, updated_at)
+         VALUES ($1::uuid,$2,$3,$4,$5::int,$6::numeric,$7::numeric,$8::numeric,$9::boolean,$10::timestamptz,$11::timestamptz)`,
+        [r.id, r.name, r.description, r.category, r.servings, r.vatRatePct, r.sellingPriceGross, r.targetFoodCostPct, r.isDemo, r.createdAt, r.updatedAt],
+      );
+      await this.writeLines(r);
+    });
+  }
+
+  async updateRecipe(r: Recipe): Promise<boolean> {
+    if (!isUuid(r.id)) return false;
+    return this.transaction(async () => {
+      const done = await this.q(
+        `UPDATE recipes SET name=$1, description=$2, category=$3, servings=$4::int, vat_rate_pct=$5::numeric,
+           selling_price_gross=$6::numeric, target_food_cost_pct=$7::numeric, is_demo=$8::boolean, updated_at=$9::timestamptz
+         WHERE id=$10::uuid RETURNING id`,
+        [r.name, r.description, r.category, r.servings, r.vatRatePct, r.sellingPriceGross, r.targetFoodCostPct, r.isDemo, r.updatedAt, r.id],
+      );
+      if (done.length === 0) return false;
+      await this.writeLines(r);
+      return true;
+    });
+  }
+
+  async deleteRecipe(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('DELETE FROM recipes WHERE id = $1::uuid RETURNING id', [id])).length > 0;
+  }
+
+  // ───── Existencias ─────
+
+  async setIngredientStock(id: string, stockBase: string, updatedAt: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('UPDATE ingredients SET stock_base = $1::numeric, updated_at = $2::timestamptz WHERE id = $3::uuid RETURNING id', [stockBase, updatedAt, id])).length > 0;
+  }
+
+  async ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }> {
+    if (!isUuid(id)) return { purchaseLines: 0, movements: 0 };
+    const r = (await this.q(
+      `SELECT (SELECT count(*) FROM purchase_lines WHERE ingredient_id = $1::uuid)::int AS pl,
+              (SELECT count(*) FROM inventory_movements WHERE ingredient_id = $1::uuid)::int AS mv`, [id]))[0]!;
+    return { purchaseLines: n(r.pl), movements: n(r.mv) };
+  }
+
+  // ───── Proveedores ─────
+
+  private static toSupplier(r: Row): Supplier {
+    return {
+      id: s(r.id), name: s(r.name), taxId: sn(r.tax_id), contactName: sn(r.contact_name), phone: sn(r.phone), email: sn(r.email),
+      address: sn(r.address), notes: s(r.notes), active: b(r.active), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+
+  async listSuppliers(): Promise<Supplier[]> {
+    return (await this.q(`SELECT ${SUP_COLS} FROM suppliers ORDER BY lower(name), name, id`)).map(PostgresRepository.toSupplier);
+  }
+  async getSupplier(id: string): Promise<Supplier | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(`SELECT ${SUP_COLS} FROM suppliers WHERE id = $1::uuid`, [id]);
+    return r[0] ? PostgresRepository.toSupplier(r[0]) : null;
+  }
+  async findSupplierByName(name: string): Promise<Supplier | null> {
+    const r = await this.q(`SELECT ${SUP_COLS} FROM suppliers WHERE lower(name) = lower($1) LIMIT 1`, [name]);
+    return r[0] ? PostgresRepository.toSupplier(r[0]) : null;
+  }
+  async createSupplier(x: Supplier): Promise<void> {
+    await this.q(
+      `INSERT INTO suppliers (id, name, tax_id, contact_name, phone, email, address, notes, active, created_at, updated_at)
+       VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9::boolean,$10::timestamptz,$11::timestamptz)`,
+      [x.id, x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.createdAt, x.updatedAt],
+    );
+  }
+  async updateSupplier(x: Supplier): Promise<boolean> {
+    if (!isUuid(x.id)) return false;
+    const r = await this.q(
+      `UPDATE suppliers SET name=$1, tax_id=$2, contact_name=$3, phone=$4, email=$5, address=$6, notes=$7, active=$8::boolean,
+         updated_at=$9::timestamptz WHERE id=$10::uuid RETURNING id`,
+      [x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.updatedAt, x.id],
+    );
+    return r.length > 0;
+  }
+  async deleteSupplier(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('DELETE FROM suppliers WHERE id = $1::uuid RETURNING id', [id])).length > 0;
+  }
+  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
+    if (!isUuid(id)) return { ingredients: 0, purchases: 0 };
+    const r = (await this.q(
+      `SELECT (SELECT count(*) FROM ingredients WHERE supplier_id = $1::uuid)::int AS i,
+              (SELECT count(*) FROM purchases WHERE supplier_id = $1::uuid)::int AS p`, [id]))[0]!;
+    return { ingredients: n(r.i), purchases: n(r.p) };
+  }
+
+  // ───── Movimientos (libro inmutable) ─────
+
+  private static toMovement(r: Row): InventoryMovement {
+    return {
+      id: s(r.id), ingredientId: s(r.ingredient_id), type: s(r.type) as MovementType, quantityBase: s(r.quantity_base),
+      quantity: s(r.quantity), unit: s(r.unit) as UnitCode, stockBeforeBase: s(r.stock_before_base), stockAfterBase: s(r.stock_after_base),
+      reason: sn(r.reason), purchaseId: sn(r.purchase_id), idempotencyKey: sn(r.idempotency_key), negativeAuthorized: b(r.negative_authorized),
+      negativeReason: sn(r.negative_reason), actor: sn(r.actor), createdAt: s(r.created_at),
+    };
+  }
+
+  async addMovement(m: InventoryMovement): Promise<void> {
+    await this.q(
+      `INSERT INTO inventory_movements (id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base, stock_after_base,
+         reason, purchase_id, idempotency_key, negative_authorized, negative_reason, actor, created_at)
+       VALUES ($1::uuid,$2::uuid,$3,$4::numeric,$5::numeric,$6,$7::numeric,$8::numeric,$9,$10::uuid,$11,$12::boolean,$13,$14,$15::timestamptz)`,
+      [m.id, m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase, m.reason, m.purchaseId,
+        m.idempotencyKey, m.negativeAuthorized, m.negativeReason, m.actor, m.createdAt],
+    );
+  }
+
+  async listMovements(filter: { ingredientId?: string; purchaseId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
+    if (filter.ingredientId) { if (!isUuid(filter.ingredientId)) return []; where.push(`ingredient_id = ${arg(filter.ingredientId, 'uuid')}`); }
+    if (filter.purchaseId) { if (!isUuid(filter.purchaseId)) return []; where.push(`purchase_id = ${arg(filter.purchaseId, 'uuid')}`); }
+    let sql = `SELECT ${MOV_COLS} FROM inventory_movements`;
+    if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
+    sql += ' ORDER BY created_at DESC, seq DESC';
+    if (filter.limit) sql += ` LIMIT ${arg(filter.limit, 'int')}`;
+    return (await this.q(sql, args)).map(PostgresRepository.toMovement);
+  }
+
+  async findMovementByKey(key: string): Promise<InventoryMovement | null> {
+    const r = await this.q(`SELECT ${MOV_COLS} FROM inventory_movements WHERE idempotency_key = $1`, [key]);
+    return r[0] ? PostgresRepository.toMovement(r[0]) : null;
+  }
+
+  // ───── Compras ─────
+
+  private async purchasesWithLines(rows: Row[]): Promise<Purchase[]> {
+    if (rows.length === 0) return [];
+    const lines = await this.q(
+      `SELECT purchase_id::text AS purchase_id, ingredient_id::text AS ingredient_id, quantity::text AS quantity, unit,
+              unit_price::text AS unit_price, discount_pct::text AS discount_pct, vat_pct::text AS vat_pct
+         FROM purchase_lines WHERE purchase_id = ANY($1::uuid[]) ORDER BY purchase_id, position`,
+      [`{${rows.map((r) => s(r.id)).join(',')}}`],
+    );
+    const by = new Map<string, PurchaseLineInput[]>();
+    for (const l of lines) {
+      const list = by.get(s(l.purchase_id)) ?? [];
+      list.push({ ingredientId: s(l.ingredient_id), quantity: s(l.quantity), unit: s(l.unit) as UnitCode, unitPrice: s(l.unit_price), discountPct: s(l.discount_pct), vatPct: s(l.vat_pct) });
+      by.set(s(l.purchase_id), list);
+    }
+    return rows.map((r) => ({
+      id: s(r.id), supplierId: s(r.supplier_id), date: s(r.date), documentNumber: sn(r.document_number), notes: s(r.notes),
+      lines: by.get(s(r.id)) ?? [], status: s(r.status) as PurchaseStatus, receivedAt: sn(r.received_at), voidedAt: sn(r.voided_at),
+      voidReason: sn(r.void_reason), idempotencyKey: sn(r.idempotency_key), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    }));
+  }
+
+  async listPurchases(): Promise<Purchase[]> {
+    return this.purchasesWithLines(await this.q(`SELECT ${PUR_COLS} FROM purchases ORDER BY date DESC, created_at DESC, seq DESC`));
+  }
+  async getPurchase(id: string): Promise<Purchase | null> {
+    if (!isUuid(id)) return null;
+    return (await this.purchasesWithLines(await this.q(`SELECT ${PUR_COLS} FROM purchases WHERE id = $1::uuid`, [id])))[0] ?? null;
+  }
+  async findPurchaseByKey(key: string): Promise<Purchase | null> {
+    return (await this.purchasesWithLines(await this.q(`SELECT ${PUR_COLS} FROM purchases WHERE idempotency_key = $1`, [key])))[0] ?? null;
+  }
+  async findPurchaseByDocument(supplierId: string, documentNumber: string, excludeId?: string): Promise<Purchase | null> {
+    if (!isUuid(supplierId)) return null;
+    const exclude = excludeId && isUuid(excludeId) ? excludeId : null;
+    return (await this.purchasesWithLines(await this.q(
+      `SELECT ${PUR_COLS} FROM purchases WHERE supplier_id = $1::uuid AND lower(document_number) = lower($2)
+         AND status <> 'voided' AND ($3::uuid IS NULL OR id <> $3::uuid) LIMIT 1`,
+      [supplierId, documentNumber, exclude],
+    )))[0] ?? null;
+  }
+
+  private async writePurchaseLines(p: Purchase): Promise<void> {
+    await this.q('DELETE FROM purchase_lines WHERE purchase_id = $1::uuid', [p.id]);
+    if (p.lines.length === 0) return;
+    const payload = JSON.stringify(p.lines.map((l, position) => ({
+      position, ingredient_id: l.ingredientId, quantity: l.quantity, unit: l.unit, unit_price: l.unitPrice, discount_pct: l.discountPct, vat_pct: l.vatPct,
+    })));
+    await this.q(
+      `INSERT INTO purchase_lines (purchase_id, position, ingredient_id, quantity, unit, unit_price, discount_pct, vat_pct)
+       SELECT $1::uuid, x.position, x.ingredient_id, x.quantity, x.unit, x.unit_price, x.discount_pct, x.vat_pct
+         FROM jsonb_to_recordset($2::jsonb) AS x(position int, ingredient_id uuid, quantity numeric, unit text, unit_price numeric, discount_pct numeric, vat_pct numeric)`,
+      [p.id, payload],
+    );
+  }
+
+  async createPurchase(p: Purchase): Promise<void> {
+    await this.transaction(async () => {
+      await this.q(
+        `INSERT INTO purchases (id, supplier_id, date, document_number, notes, status, received_at, voided_at, void_reason,
+           idempotency_key, created_at, updated_at)
+         VALUES ($1::uuid,$2::uuid,$3::date,$4,$5,$6,$7::timestamptz,$8::timestamptz,$9,$10,$11::timestamptz,$12::timestamptz)`,
+        [p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.idempotencyKey, p.createdAt, p.updatedAt],
+      );
+      await this.writePurchaseLines(p);
+    });
+  }
+
+  async updatePurchase(p: Purchase): Promise<boolean> {
+    if (!isUuid(p.id)) return false;
+    return this.transaction(async () => {
+      const done = await this.q(
+        `UPDATE purchases SET supplier_id=$1::uuid, date=$2::date, document_number=$3, notes=$4, status=$5,
+           received_at=$6::timestamptz, voided_at=$7::timestamptz, void_reason=$8, updated_at=$9::timestamptz
+         WHERE id=$10::uuid RETURNING id`,
+        [p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id],
+      );
+      if (done.length === 0) return false;
+      await this.writePurchaseLines(p);
+      return true;
+    });
+  }
+
+  async deletePurchase(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('DELETE FROM purchases WHERE id = $1::uuid RETURNING id', [id])).length > 0;
+  }
+
+  // ───── Finanzas ─────
+
+  private static toFinance(r: Row): FinanceEntry {
+    return {
+      id: s(r.id), kind: s(r.kind) as FinanceEntry['kind'], date: s(r.date), category: s(r.category), description: s(r.description),
+      net: s(r.net), vatPct: s(r.vat_pct), paymentMethod: sn(r.payment_method) as FinanceEntry['paymentMethod'], notes: s(r.notes),
+      createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+  async listFinanceEntries(): Promise<FinanceEntry[]> {
+    return (await this.q(`SELECT ${FIN_COLS} FROM finance_entries ORDER BY date DESC, created_at DESC, seq DESC`)).map(PostgresRepository.toFinance);
+  }
+  async getFinanceEntry(id: string): Promise<FinanceEntry | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(`SELECT ${FIN_COLS} FROM finance_entries WHERE id = $1::uuid`, [id]);
+    return r[0] ? PostgresRepository.toFinance(r[0]) : null;
+  }
+  async createFinanceEntry(e: FinanceEntry): Promise<void> {
+    await this.q(
+      `INSERT INTO finance_entries (id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
+       VALUES ($1::uuid,$2,$3::date,$4,$5,$6::numeric,$7::numeric,$8,$9,$10::timestamptz,$11::timestamptz)`,
+      [e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt],
+    );
+  }
+  async updateFinanceEntry(e: FinanceEntry): Promise<boolean> {
+    if (!isUuid(e.id)) return false;
+    const r = await this.q(
+      `UPDATE finance_entries SET kind=$1, date=$2::date, category=$3, description=$4, net=$5::numeric, vat_pct=$6::numeric,
+         payment_method=$7, notes=$8, updated_at=$9::timestamptz WHERE id=$10::uuid RETURNING id`,
+      [e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id],
+    );
+    return r.length > 0;
+  }
+  async deleteFinanceEntry(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    return (await this.q('DELETE FROM finance_entries WHERE id = $1::uuid RETURNING id', [id])).length > 0;
+  }
+
+  // ───── Datos de demostración ─────
+
+  async hasDemoData(): Promise<boolean> {
+    const r = await this.q('SELECT (EXISTS (SELECT 1 FROM recipes WHERE is_demo) OR EXISTS (SELECT 1 FROM ingredients WHERE is_demo))::int AS x');
+    return b(r[0]?.x);
+  }
+
+  async deleteDemoData(): Promise<{ recipes: number; ingredients: number }> {
+    return this.transaction(async () => {
+      const recipes = (await this.q('DELETE FROM recipes WHERE is_demo RETURNING id')).length;
+      // Un ingrediente demo usado en una receta, compra o movimiento del usuario se conserva (historia).
+      const ingredients = (await this.q(
+        `DELETE FROM ingredients i WHERE i.is_demo
+           AND NOT EXISTS (SELECT 1 FROM recipe_lines x WHERE x.ingredient_id = i.id)
+           AND NOT EXISTS (SELECT 1 FROM purchase_lines x WHERE x.ingredient_id = i.id)
+           AND NOT EXISTS (SELECT 1 FROM inventory_movements x WHERE x.ingredient_id = i.id)
+         RETURNING i.id`)).length;
+      return { recipes, ingredients };
+    });
+  }
+
+  // ───── Cuentas, sesiones, ajustes y registro ─────
+
+  private static toUser(r: Row): UserRecord {
+    return {
+      id: s(r.id), email: s(r.email), name: s(r.name), role: s(r.role) as Role, passwordHash: s(r.password_hash), active: b(r.active),
+      createdAt: s(r.created_at), updatedAt: s(r.updated_at), lastLoginAt: sn(r.last_login_at),
+    };
+  }
+  async countUsers(): Promise<number> {
+    return n((await this.q('SELECT count(*)::int AS n FROM users'))[0]!.n);
+  }
+  async listUsers(): Promise<UserRecord[]> {
+    return (await this.q(`SELECT ${USER_COLS} FROM users ORDER BY active DESC, lower(name), name, id`)).map(PostgresRepository.toUser);
+  }
+  async getUser(id: string): Promise<UserRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(`SELECT ${USER_COLS} FROM users WHERE id = $1::uuid`, [id]);
+    return r[0] ? PostgresRepository.toUser(r[0]) : null;
+  }
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    const r = await this.q(`SELECT ${USER_COLS} FROM users WHERE lower(email) = lower($1) LIMIT 1`, [email]);
+    return r[0] ? PostgresRepository.toUser(r[0]) : null;
+  }
+  async createUser(u: UserRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO users (id, email, name, role, password_hash, active, created_at, updated_at, last_login_at)
+       VALUES ($1::uuid,$2,$3,$4,$5,$6::boolean,$7::timestamptz,$8::timestamptz,$9::timestamptz)`,
+      [u.id, u.email, u.name, u.role, u.passwordHash, u.active, u.createdAt, u.updatedAt, u.lastLoginAt],
+    );
+  }
+  async updateUser(u: UserRecord): Promise<boolean> {
+    if (!isUuid(u.id)) return false;
+    const r = await this.q(
+      `UPDATE users SET email=$1, name=$2, role=$3, password_hash=$4, active=$5::boolean, updated_at=$6::timestamptz,
+         last_login_at=$7::timestamptz WHERE id=$8::uuid RETURNING id`,
+      [u.email, u.name, u.role, u.passwordHash, u.active, u.updatedAt, u.lastLoginAt, u.id],
+    );
+    return r.length > 0;
+  }
+  async countActiveOwners(): Promise<number> {
+    return n((await this.q("SELECT count(*)::int AS n FROM users WHERE role = 'owner' AND active"))[0]!.n);
+  }
+
+  async createSession(x: SessionRecord): Promise<void> {
+    await this.q('INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at) VALUES ($1,$2::uuid,$3::timestamptz,$4::timestamptz,$5::timestamptz)',
+      [x.id, x.userId, x.createdAt, x.expiresAt, x.lastSeenAt]);
+  }
+  async getSession(id: string): Promise<SessionRecord | null> {
+    const r = await this.q(
+      `SELECT id, user_id::text AS user_id, ${TS('created_at')} AS created_at, ${TS('expires_at')} AS expires_at, ${TS('last_seen_at')} AS last_seen_at
+         FROM sessions WHERE id = $1`, [id]);
+    const x = r[0];
+    return x ? { id: s(x.id), userId: s(x.user_id), createdAt: s(x.created_at), expiresAt: s(x.expires_at), lastSeenAt: s(x.last_seen_at) } : null;
+  }
+  async touchSession(id: string, lastSeenAt: string, expiresAt: string): Promise<void> {
+    await this.q('UPDATE sessions SET last_seen_at = $1::timestamptz, expires_at = $2::timestamptz WHERE id = $3', [lastSeenAt, expiresAt, id]);
+  }
+  async deleteSession(id: string): Promise<void> {
+    await this.q('DELETE FROM sessions WHERE id = $1', [id]);
+  }
+  async deleteUserSessions(userId: string, exceptId?: string): Promise<void> {
+    if (!isUuid(userId)) return;
+    await this.q('DELETE FROM sessions WHERE user_id = $1::uuid AND ($2::text IS NULL OR id <> $2::text)', [userId, exceptId ?? null]);
+  }
+  async deleteExpiredSessions(nowIso: string): Promise<void> {
+    await this.q('DELETE FROM sessions WHERE expires_at < $1::timestamptz', [nowIso]);
+  }
+
+  async getSettings(): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const r of await this.q('SELECT key, value FROM settings')) out[s(r.key)] = s(r.value);
+    return out;
+  }
+  async setSettings(values: Record<string, string>, updatedAt: string): Promise<void> {
+    if (Object.keys(values).length === 0) return;
+    await this.q(
+      `INSERT INTO settings (key, value, updated_at)
+       SELECT k, v, $2::timestamptz FROM jsonb_each_text($1::jsonb) AS t(k, v)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+      [JSON.stringify(values), updatedAt],
+    );
+  }
+
+  async addAudit(e: Omit<AuditEntry, 'id'>): Promise<void> {
+    await this.q('INSERT INTO audit_log (at, user_id, user_name, action, entity, entity_id, detail) VALUES ($1::timestamptz,$2,$3,$4,$5,$6,$7)',
+      [e.at, e.userId, e.userName, e.action, e.entity, e.entityId, e.detail]);
+  }
+  async listAudit(f: { limit: number; beforeId?: number; userId?: string; q?: string }): Promise<AuditEntry[]> {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
+    if (f.beforeId !== undefined) where.push(`id < ${arg(f.beforeId, 'bigint')}`);
+    if (f.userId) where.push(`user_id = ${arg(f.userId, 'text')}`);
+    if (f.q) {
+      const like = arg(`%${f.q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`, 'text');
+      where.push(`(action ILIKE ${like} ESCAPE '\\' OR detail ILIKE ${like} ESCAPE '\\' OR user_name ILIKE ${like} ESCAPE '\\')`);
+    }
+    const sql = `SELECT id::text AS id, ${TS('at')} AS at, user_id, user_name, action, entity, entity_id, detail FROM audit_log
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ${arg(f.limit, 'int')}`;
+    return (await this.q(sql, args)).map((r) => ({
+      id: Number(r.id), at: s(r.at), userId: sn(r.user_id), userName: s(r.user_name), action: s(r.action),
+      entity: sn(r.entity), entityId: sn(r.entity_id), detail: s(r.detail),
+    }));
+  }
+
+  /** Las copias de PostgreSQL se hacen a nivel de infraestructura (pg_dump / copias gestionadas), no desde la aplicación. */
+  async backupTo(): Promise<void> {
+    throw new Error('Las copias de seguridad de PostgreSQL se gestionan con pg_dump o con las copias del proveedor (ver docs/POSTGRES.md)');
+  }
+}

@@ -3,7 +3,7 @@ import type { FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Pu
 /**
  * Contrato de persistencia. La aplicación solo depende de esta interfaz:
  *  - SqliteRepository (src/data/sqlite.ts): desarrollo local sin dependencias.
- *  - Un PostgresRepository futuro implementaría lo mismo (esquema en db/schema.postgres.sql).
+ *  - PostgresRepository (src/data/postgres): producción; mismo contrato, esquema versionado en migraciones.
  * Métodos async a propósito, para que cambiar a un servidor de BD no afecte a los llamadores.
  */
 export interface Repository {
@@ -77,5 +77,5 @@ export interface Repository {
   hasDemoData(): Promise<boolean>;
   /** Borra recetas e ingredientes marcados como demo. Devuelve cuántas filas eliminó. */
   deleteDemoData(): Promise<{ recipes: number; ingredients: number }>;
-  close(): void;
+  close(): void | Promise<void>;
 }
