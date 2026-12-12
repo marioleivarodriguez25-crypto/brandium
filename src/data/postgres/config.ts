@@ -1,7 +1,7 @@
 /**
  * Configuración de PostgreSQL por variables de entorno. No hay credenciales en el código.
  *
- *   DATABASE_URL            postgresql://usuario:clave@host:5432/base   (alternativa: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE)
+ *   DATABASE_URL            postgresql://usuario@host:5432/base (la contraseña, en PGPASSWORD)   (alternativa: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE)
  *   BRANDIUM_PG_POOL_MAX    conexiones máximas del pool (por defecto 10)
  *   BRANDIUM_PG_IDLE_MS     ms antes de cerrar una conexión inactiva (por defecto 30000)
  *   BRANDIUM_PG_CONNECT_MS  ms máximos para obtener/abrir una conexión (por defecto 5000)

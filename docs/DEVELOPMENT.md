@@ -1,7 +1,7 @@
 # Guía de desarrollo
 
 ## Requisitos
-Node ≥ 22.13 (probado con 22.23). El servidor no tiene dependencias de ejecución. Para desarrollo se necesitan
+Node ≥ 22.18 (probado con 22.23). El servidor no tiene dependencias de ejecución. Para desarrollo se necesitan
 `typescript`, `@types/node` y `esbuild` (demo), declarados en `devDependencies`:
 
 ```bash

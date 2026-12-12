@@ -5,7 +5,7 @@ Documento descriptivo: refleja el código tal como está, sin cambios de S0. La 
 
 ## Visión general
 
-Monolito por capas, sin dependencias de ejecución: Node ≥ 22.13 con TypeScript ejecutado por *type-stripping*
+Monolito por capas, sin dependencias de ejecución: Node ≥ 22.18 con TypeScript ejecutado por *type-stripping*
 (sin compilar el servidor), `node:sqlite` como base de datos y un frontend en JavaScript con módulos ES, sin bundler.
 
 ```

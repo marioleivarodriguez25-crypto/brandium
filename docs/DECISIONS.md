@@ -28,7 +28,7 @@ byte a byte idéntico al original (comprobado con `diff -r`). La CI ya no depend
 
 ## ADR-005 · Dependencias de desarrollo con versión exacta (S0)
 **Decisión:** `typescript 6.0.3`, `@types/node 26.6.3`, `esbuild 0.28.2`, las versiones con las que se verificó el proyecto.
-Nota: `@types/node` 26 describe una versión de Node más nueva que la mínima soportada (22.13); es lo que se ha verificado.
+Nota: `@types/node` 26 describe una versión de Node más nueva que la mínima soportada (22.18); es lo que se ha verificado.
 **Pendiente:** generar y versionar `package-lock.json` (la CI usa `npm ci`, que lo exige).
 
 ## ADR-006 · Escaneo de secretos propio y mínimo (S0)
@@ -63,3 +63,9 @@ en S2 la clave será por empresa. Optimizarlo exige revisar los servicios, no se
 **Decisión:** una batería (`tests/contract`) para Memoria, SQLite y PostgreSQL, y una prueba de equivalencia de servicios.
 Las restricciones `CHECK` a nivel de base solo existen en PostgreSQL (SQLite/Memoria las dejan a la validación); se prueban aparte.
 `MemoryRepository` (demo) se alineó con SQLite en claves ajenas (proveedor con ingredientes, líneas, histórico, movimientos, sesiones).
+
+## ADR-014 · Node mínimo 22.18 (S1)
+**Contexto:** los scripts ejecutan `.ts` directamente (type-stripping) sin `--experimental-strip-types`. En Node 22.13 ese flag es
+obligatorio; solo desde la 22.18 viene activado por defecto. La CI con 22.13 habría fallado al ejecutar cualquier `.ts`.
+**Decisión:** `engines.node >=22.18` y CI con 22.18; `node:sqlite` (sin flag desde 22.13) queda cubierto. **Consecuencia:** sube el mínimo
+respecto al proyecto original (22.13); se prefirió a añadir el flag a cada script y comando.
