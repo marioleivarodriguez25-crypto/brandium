@@ -18,9 +18,12 @@ import { ExperienceService } from '../services/experienceService.ts';
 import { PrivacyService } from '../services/privacyService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
+import { assertEnvironmentConfig } from './environment.ts';
+import { logEvent } from './observability.ts';
 
 // Sirviendo peticiones con cuentas, ningún dato de empresa se toca sin empresa activa validada.
 setStrictTenantContext(true);
+const appEnv = assertEnvironmentConfig(process.env);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -85,6 +88,8 @@ const admin = {
   experience: new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing }),
   backup: data.backup,
   billing,
+  readiness: () => data.ping(),
+  ...(process.env.METRICS_TOKEN ? { metricsToken: process.env.METRICS_TOKEN } : {}),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
@@ -93,13 +98,21 @@ const admin = {
 const server = createApp(service, resolve(root, 'web'), purchasing, finance, reports, advisor, admin);
 
 server.listen(port, host, () => {
-  console.log(`Brandium escuchando en http://${host}:${port}  (BD: ${data.describe})`);
+  logEvent('info', 'server_started', { appEnv, host, port, db: data.describe });
 });
 
-function shutdown(): void {
+// Apagado controlado: deja de aceptar, espera a las peticiones en curso y
+// fuerza la salida a los 10 s para no quedar bloqueado (S7).
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logEvent('info', 'server_shutdown', { signal });
+  const force = setTimeout(() => process.exit(1), 10_000);
+  force.unref();
   server.close(() => {
     data.close().finally(() => process.exit(0));
   });
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

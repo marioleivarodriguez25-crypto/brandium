@@ -14,7 +14,7 @@ export type Requirement = 'public' | 'authenticated' | Permission;
 
 export function requiredPermission(method: string, pathname: string): Requirement {
   const path = pathname.replace(/\/+$/, '') || '/';
-  if (path === '/api/health') return 'public';
+  if (path === '/api/health' || path === '/api/ready' || path === '/api/metrics') return 'public'; // metrics exige token propio en el handler
   // Públicos solo los de autenticación imprescindibles sin sesión (S3): estado, alta del
   // primer propietario, login, registro, verificación y recuperación de contraseña.
   if (path === '/api/auth/status' || path === '/api/auth/login' || path === '/api/auth/setup'

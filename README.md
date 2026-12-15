@@ -220,3 +220,8 @@ Fase 1:
 - Análisis de popularidad (ingeniería de menú): el cálculo está implementado y probado (`classifyMenu`), pero la interfaz lo declara no disponible porque no hay datos de ventas.
 - Sin exportación de datos (pendiente).
 - Los datos de demostración llevan la etiqueta "Demo" y precios ilustrativos; se borran desde la aplicación.
+
+
+## Operaciones (S7)
+
+Infraestructura, entornos, CI/CD, backups con restauración probada, observabilidad, alertas, escalabilidad y costes: ver [docs/OPERATIONS.md](docs/OPERATIONS.md). Nada está contratado ni desplegado en producción todavía.

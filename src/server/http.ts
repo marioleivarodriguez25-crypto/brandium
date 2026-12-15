@@ -22,6 +22,7 @@ import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts'
 import { runWithTenant } from '../tenancy/context.ts';
 import { DEFAULT_TENANT_ID } from '../shared/tenancy.ts';
 import { describeRequest } from './auditLabels.ts';
+import { logEvent, metrics } from './observability.ts';
 
 /** Servicios de cuentas y administración (Fase 7). Si no se pasan, la API funciona sin autenticación (solo pruebas). */
 export interface AdminServices {
@@ -35,6 +36,9 @@ export interface AdminServices {
   experience?: ExperienceService;
   /** Centro de privacidad RGPD (S6): documentos, derechos, cookies, incidentes, exportación. */
   privacy?: PrivacyService;
+  /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
+  readiness?: () => Promise<boolean>;
+  metricsToken?: string;
 }
 
 const COOKIE = 'brandium_session';
@@ -75,10 +79,17 @@ class HttpError extends Error {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extra: Record<string, string | string[]> = {}): void {
+function securityHeaders(req?: IncomingMessage): Record<string, string> {
+  const secure = req ? isSecure(req) : isProduction();
+  return secure
+    ? { ...SECURITY_HEADERS, 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' }
+    : SECURITY_HEADERS;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, extra: Record<string, string | string[]> = {}, req?: IncomingMessage): void {
   const payload = status === 204 ? '' : JSON.stringify(body);
   res.writeHead(status, {
-    ...SECURITY_HEADERS,
+    ...securityHeaders(req),
     ...extra,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -239,7 +250,21 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
   };
   const json = (ctx: Ctx, status: number, body: unknown) => sendJson(ctx.res, status, body);
 
-  add('GET', '/api/health', async (c) => json(c, 200, { status: 'ok' }));
+  add('GET', '/api/health', async (c) => json(c, 200, { status: 'ok' })); // liveness: proceso vivo, sin dependencias
+  add('GET', '/api/ready', async (c) => { // readiness: listo para tráfico (BD responde)
+    let ready = true;
+    try { ready = admin?.readiness ? await admin.readiness() : true; } catch { ready = false; }
+    return json(c, ready ? 200 : 503, { status: ready ? 'ready' : 'not_ready' });
+  });
+  add('GET', '/api/metrics', async (c) => {
+    const expected = admin?.metricsToken;
+    const given = c.req.headers['x-metrics-token'];
+    if (!expected || typeof given !== 'string' || given.length !== expected.length
+      || !timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+      throw new HttpError(404, 'Ruta no encontrada');
+    }
+    return json(c, 200, metrics.snapshot());
+  });
   add('GET', '/api/dashboard', async (c) => {
     const month = c.query.get('month') ?? undefined;
     const monthsRaw = c.query.get('months');
@@ -733,7 +758,7 @@ async function serveStatic(webRoot: string, req: IncomingMessage, res: ServerRes
     if (!info.isFile()) throw new Error('not a file');
     const body = await readFile(file);
     res.writeHead(200, {
-      ...SECURITY_HEADERS,
+      ...securityHeaders(req),
       'Content-Type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
       'Cache-Control': 'no-cache',
     });
@@ -745,8 +770,25 @@ async function serveStatic(webRoot: string, req: IncomingMessage, res: ServerRes
 
 export function createApp(kitchen: KitchenService, webRoot: string, purchasing: PurchasingService, finance?: FinanceService, reports?: ReportsService, advisor?: AdvisorService, admin?: AdminServices): Server {
   const routes = buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin });
+  // Rate limiting global por IP (S7). En memoria del proceso: con varias instancias
+  // el límite efectivo se multiplica; el límite duro debe ponerse también en el proxy.
+  const rateMax = Number(process.env.RATE_LIMIT_PER_MINUTE ?? 600);
+  const hits = new Map<string, { count: number; resetAt: number }>();
   return createServer(async (req, res) => {
+    const started = Date.now();
+    const requestId = randomBytes(8).toString('hex');
+    res.setHeader('X-Request-Id', requestId);
     try {
+      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const exempt = pathname === '/api/health' || pathname === '/api/ready' || pathname === '/api/billing/webhook';
+      if (!exempt && rateMax > 0) {
+        const ip = req.socket.remoteAddress ?? '';
+        const now = Date.now();
+        const entry = hits.get(ip);
+        if (!entry || entry.resetAt <= now) hits.set(ip, { count: 1, resetAt: now + 60_000 });
+        else if (++entry.count > rateMax) throw new HttpError(429, 'Demasiadas peticiones. Espera un minuto.');
+        if (hits.size > 10_000) hits.clear();
+      }
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
         await handleApi(routes, req, res, url, admin);
@@ -758,9 +800,18 @@ export function createApp(kitchen: KitchenService, webRoot: string, purchasing: 
         if (res.headersSent) return void res.end();
         return sendJson(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
       }
-      console.error('[error]', err instanceof Error ? err.stack : err);
+      logEvent('error', 'http_error', { requestId, message: err instanceof Error ? err.message : String(err) });
       if (!res.headersSent) sendJson(res, 500, { error: 'Error interno del servidor' });
       else res.end();
+    } finally {
+      const durationMs = Date.now() - started;
+      metrics.record(req.method ?? 'GET', res.statusCode, durationMs);
+      if (process.env.LOG_REQUESTS !== '0') {
+        logEvent(res.statusCode >= 500 ? 'error' : 'info', 'http_request', {
+          requestId, method: req.method, path: new URL(req.url ?? '/', 'http://localhost').pathname,
+          status: res.statusCode, durationMs,
+        });
+      }
     }
   });
 }

@@ -1,0 +1,52 @@
+name: Despliegue (manual, con aprobación)
+
+# S7: despliegue preparado pero NO activo. Sin secretos de proveedor ni
+# autorización de Mario, el job de despliegue falla de forma explícita y no
+# toca ningún entorno real. Producción exige aprobación en el Environment
+# de GitHub (Settings > Environments > production > required reviewers).
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Entorno destino
+        required: true
+        type: choice
+        options: [staging, production]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verificar antes de desplegar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run scan:secrets
+      - run: npm audit --audit-level=high
+
+  deploy:
+    name: Desplegar a ${{ inputs.environment }}
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Comprobar autorización y secretos del proveedor
+        env:
+          DEPLOY_TARGET: ${{ secrets.DEPLOY_TARGET }}
+        run: |
+          if [ -z "$DEPLOY_TARGET" ]; then
+            echo "::error::Despliegue no configurado: falta el secreto DEPLOY_TARGET del entorno ${{ inputs.environment }} y la autorización para contratar/desplegar. Ver docs/OPERATIONS.md."
+            exit 1
+          fi
+          echo "Destino configurado. El paso real de despliegue se añade al contratar el proveedor elegido."
+          exit 1
