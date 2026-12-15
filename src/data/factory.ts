@@ -60,9 +60,24 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     if (st.pending.length > 0) {
       throw new ConfigError(`Faltan ${st.pending.length} migraciones por aplicar (versión ${st.current} de ${st.latest}). Ejecuta: npm run db:migrate`);
     }
+    // RLS solo protege si el usuario de la aplicación no puede saltársela: un superusuario o un rol
+    // con BYPASSRLS vería todas las empresas. En producción eso impide arrancar; en desarrollo avisa.
+    const role = (await pool.query(
+      `SELECT current_user AS name, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`,
+    )).rows[0] as { name: string; rolsuper: boolean; rolbypassrls: boolean } | undefined;
+    let notice: string | undefined;
+    if (role && (role.rolsuper || role.rolbypassrls)) {
+      const msg = `El usuario de PostgreSQL "${role.name}" ${role.rolsuper ? 'es superusuario' : 'tiene BYPASSRLS'} y se saltaría el aislamiento entre empresas (RLS). ` +
+        'Crea un usuario de aplicación sin esos privilegios que herede de brandium_app (ver docs/MULTITENANT.md).';
+      if (env.NODE_ENV === 'production') throw new ConfigError(msg);
+      notice = `AVISO: ${msg} Solo aceptable en desarrollo local.`;
+    }
     const repo = new PostgresRepository(pool);
     repo.setSchemaVersion(st.current);
-    return { driver, repo, store: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`, close: () => repo.close() };
+    return {
+      driver, repo, store: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
+      ...(notice ? { notice } : {}), close: () => repo.close(),
+    };
   } catch (err) {
     await pool.end().catch(() => {});
     throw err;

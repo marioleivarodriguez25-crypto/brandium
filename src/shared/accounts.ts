@@ -23,7 +23,10 @@ export interface PublicUser {
   id: string;
   email: string;
   name: string;
+  /** Rol efectivo heredado (owner/manager/viewer) derivado del rol en la empresa activa. */
   role: Role;
+  /** Rol real en la empresa activa (S2): owner/admin/manager/employee. */
+  tenantRole?: string;
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;

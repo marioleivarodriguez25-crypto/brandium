@@ -53,8 +53,20 @@ export class BackupService implements BackupPort {
     return { schemaVersion: this.deps.store.schemaVersion(), restoreAvailable: !this.memory, downloadAvailable: true, pending };
   }
 
+  /**
+   * La copia SQLite es de la base entera: con varias empresas, descargarla o restaurarla
+   * desde una empresa expondría datos de las demás. En ese caso se bloquea y la copia pasa
+   * a ser tarea de infraestructura (como en PostgreSQL).
+   */
+  private async multiTenant(): Promise<boolean> {
+    return (await this.deps.store.countTenants()) > 1;
+  }
+
   /** Copia consistente de toda la base de datos (VACUUM INTO) lista para descargar. */
   async createBackup(): Promise<{ filename: string; data: Buffer }> {
+    if (await this.multiTenant()) {
+      throw new Error('Con varias empresas, la copia de la base entera no se descarga desde una empresa: la gestiona la infraestructura.');
+    }
     const dir = mkdtempSync(join(tmpdir(), 'brandium-backup-'));
     const file = join(dir, 'copia.db');
     try {
@@ -68,6 +80,9 @@ export class BackupService implements BackupPort {
 
   /** Valida la copia subida y la deja preparada. Se aplica al reiniciar el servidor: nunca se sustituye la base en caliente. */
   async stageRestore(data: Buffer): Promise<ServiceResult<{ check: BackupCheck; requiresRestart: true }>> {
+    if (await this.multiTenant()) {
+      return fail(409, 'Con varias empresas, la restauración de la base entera no se hace desde una empresa: la gestiona la infraestructura.');
+    }
     if (this.memory) return fail(409, 'La restauración no está disponible con una base de datos en memoria.');
     if (data.length === 0) return fail(400, 'El fichero está vacío.');
     if (data.length > MAX_RESTORE_BYTES) return fail(400, 'El fichero es demasiado grande.');

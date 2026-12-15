@@ -205,7 +205,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listIngredients(): Promise<Ingredient[]> {
-    return (await this.q(`SELECT ${ING_COLS} FROM ingredients ORDER BY lower(name), name, id`)).map(PostgresRepository.toIngredient);
+    return (await this.q(`SELECT ${ING_COLS} FROM ingredients WHERE tenant_id = brandium_current_tenant() ORDER BY lower(name), name, id`)).map(PostgresRepository.toIngredient);
   }
 
   async getIngredient(id: string): Promise<Ingredient | null> {
@@ -259,7 +259,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listAllPriceHistory(): Promise<PriceHistoryEntry[]> {
-    return (await this.q(`SELECT ${HIST_COLS} FROM ingredient_price_history ORDER BY ingredient_id, recorded_at, seq`)).map(PostgresRepository.toEntry);
+    return (await this.q(`SELECT ${HIST_COLS} FROM ingredient_price_history WHERE tenant_id = brandium_current_tenant() ORDER BY ingredient_id, recorded_at, seq`)).map(PostgresRepository.toEntry);
   }
 
   async addPriceHistory(e: PriceHistoryEntry): Promise<void> {
@@ -285,7 +285,7 @@ export class PostgresRepository implements Repository, AccountsStore {
     if (rows.length === 0) return [];
     const lines = await this.q(
       `SELECT recipe_id::text AS recipe_id, ingredient_id::text AS ingredient_id, quantity::text AS quantity, unit
-         FROM recipe_lines WHERE recipe_id = ANY($1::uuid[]) ORDER BY recipe_id, position`,
+         FROM recipe_lines WHERE tenant_id = brandium_current_tenant() AND recipe_id = ANY($1::uuid[]) ORDER BY recipe_id, position`,
       [`{${rows.map((r) => s(r.id)).join(',')}}`],
     );
     const by = new Map<string, RecipeLine[]>();
@@ -298,7 +298,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listRecipes(): Promise<Recipe[]> {
-    return this.withLines(await this.q(`SELECT ${REC_COLS} FROM recipes ORDER BY lower(name), name, id`));
+    return this.withLines(await this.q(`SELECT ${REC_COLS} FROM recipes WHERE tenant_id = brandium_current_tenant() ORDER BY lower(name), name, id`));
   }
 
   async getRecipe(id: string): Promise<Recipe | null> {
@@ -309,7 +309,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   async recipesUsingIngredient(ingredientId: string): Promise<Recipe[]> {
     if (!isUuid(ingredientId)) return [];
     return this.withLines(await this.q(
-      `SELECT ${REC_COLS} FROM recipes WHERE id IN (SELECT recipe_id FROM recipe_lines WHERE ingredient_id = $1::uuid)
+      `SELECT ${REC_COLS} FROM recipes WHERE tenant_id = brandium_current_tenant() AND id IN (SELECT recipe_id FROM recipe_lines WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid)
        ORDER BY lower(name), name, id`, [ingredientId]));
   }
 
@@ -367,8 +367,8 @@ export class PostgresRepository implements Repository, AccountsStore {
   async ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }> {
     if (!isUuid(id)) return { purchaseLines: 0, movements: 0 };
     const r = (await this.q(
-      `SELECT (SELECT count(*) FROM purchase_lines WHERE ingredient_id = $1::uuid)::int AS pl,
-              (SELECT count(*) FROM inventory_movements WHERE ingredient_id = $1::uuid)::int AS mv`, [id]))[0]!;
+      `SELECT (SELECT count(*) FROM purchase_lines WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid)::int AS pl,
+              (SELECT count(*) FROM inventory_movements WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid)::int AS mv`, [id]))[0]!;
     return { purchaseLines: n(r.pl), movements: n(r.mv) };
   }
 
@@ -382,7 +382,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listSuppliers(): Promise<Supplier[]> {
-    return (await this.q(`SELECT ${SUP_COLS} FROM suppliers ORDER BY lower(name), name, id`)).map(PostgresRepository.toSupplier);
+    return (await this.q(`SELECT ${SUP_COLS} FROM suppliers WHERE tenant_id = brandium_current_tenant() ORDER BY lower(name), name, id`)).map(PostgresRepository.toSupplier);
   }
   async getSupplier(id: string): Promise<Supplier | null> {
     if (!isUuid(id)) return null;
@@ -416,8 +416,8 @@ export class PostgresRepository implements Repository, AccountsStore {
   async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
     if (!isUuid(id)) return { ingredients: 0, purchases: 0 };
     const r = (await this.q(
-      `SELECT (SELECT count(*) FROM ingredients WHERE supplier_id = $1::uuid)::int AS i,
-              (SELECT count(*) FROM purchases WHERE supplier_id = $1::uuid)::int AS p`, [id]))[0]!;
+      `SELECT (SELECT count(*) FROM ingredients WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS i,
+              (SELECT count(*) FROM purchases WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS p`, [id]))[0]!;
     return { ingredients: n(r.i), purchases: n(r.p) };
   }
 
@@ -443,7 +443,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listMovements(filter: { ingredientId?: string; purchaseId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
-    const where: string[] = [];
+    const where: string[] = ['tenant_id = brandium_current_tenant()'];
     const args: unknown[] = [];
     const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
     if (filter.ingredientId) { if (!isUuid(filter.ingredientId)) return []; where.push(`ingredient_id = ${arg(filter.ingredientId, 'uuid')}`); }
@@ -467,7 +467,7 @@ export class PostgresRepository implements Repository, AccountsStore {
     const lines = await this.q(
       `SELECT purchase_id::text AS purchase_id, ingredient_id::text AS ingredient_id, quantity::text AS quantity, unit,
               unit_price::text AS unit_price, discount_pct::text AS discount_pct, vat_pct::text AS vat_pct
-         FROM purchase_lines WHERE purchase_id = ANY($1::uuid[]) ORDER BY purchase_id, position`,
+         FROM purchase_lines WHERE tenant_id = brandium_current_tenant() AND purchase_id = ANY($1::uuid[]) ORDER BY purchase_id, position`,
       [`{${rows.map((r) => s(r.id)).join(',')}}`],
     );
     const by = new Map<string, PurchaseLineInput[]>();
@@ -484,7 +484,7 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
 
   async listPurchases(): Promise<Purchase[]> {
-    return this.purchasesWithLines(await this.q(`SELECT ${PUR_COLS} FROM purchases ORDER BY date DESC, created_at DESC, seq DESC`));
+    return this.purchasesWithLines(await this.q(`SELECT ${PUR_COLS} FROM purchases WHERE tenant_id = brandium_current_tenant() ORDER BY date DESC, created_at DESC, seq DESC`));
   }
   async getPurchase(id: string): Promise<Purchase | null> {
     if (!isUuid(id)) return null;
@@ -559,7 +559,7 @@ export class PostgresRepository implements Repository, AccountsStore {
     };
   }
   async listFinanceEntries(): Promise<FinanceEntry[]> {
-    return (await this.q(`SELECT ${FIN_COLS} FROM finance_entries ORDER BY date DESC, created_at DESC, seq DESC`)).map(PostgresRepository.toFinance);
+    return (await this.q(`SELECT ${FIN_COLS} FROM finance_entries WHERE tenant_id = brandium_current_tenant() ORDER BY date DESC, created_at DESC, seq DESC`)).map(PostgresRepository.toFinance);
   }
   async getFinanceEntry(id: string): Promise<FinanceEntry | null> {
     if (!isUuid(id)) return null;
@@ -590,16 +590,16 @@ export class PostgresRepository implements Repository, AccountsStore {
   // ───── Datos de demostración ─────
 
   async hasDemoData(): Promise<boolean> {
-    const r = await this.q('SELECT (EXISTS (SELECT 1 FROM recipes WHERE is_demo) OR EXISTS (SELECT 1 FROM ingredients WHERE is_demo))::int AS x');
+    const r = await this.q('SELECT (EXISTS (SELECT 1 FROM recipes WHERE tenant_id = brandium_current_tenant() AND is_demo) OR EXISTS (SELECT 1 FROM ingredients WHERE tenant_id = brandium_current_tenant() AND is_demo))::int AS x');
     return b(r[0]?.x);
   }
 
   async deleteDemoData(): Promise<{ recipes: number; ingredients: number }> {
     return this.transaction(async () => {
-      const recipes = (await this.q('DELETE FROM recipes WHERE is_demo RETURNING id')).length;
+      const recipes = (await this.q('DELETE FROM recipes WHERE tenant_id = brandium_current_tenant() AND is_demo RETURNING id')).length;
       // Un ingrediente demo usado en una receta, compra o movimiento del usuario se conserva (historia).
       const ingredients = (await this.q(
-        `DELETE FROM ingredients i WHERE i.is_demo
+        `DELETE FROM ingredients i WHERE i.tenant_id = brandium_current_tenant() AND i.is_demo
            AND NOT EXISTS (SELECT 1 FROM recipe_lines x WHERE x.ingredient_id = i.id)
            AND NOT EXISTS (SELECT 1 FROM purchase_lines x WHERE x.ingredient_id = i.id)
            AND NOT EXISTS (SELECT 1 FROM inventory_movements x WHERE x.ingredient_id = i.id)
@@ -698,7 +698,7 @@ export class PostgresRepository implements Repository, AccountsStore {
 
   async getSettings(): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
-    for (const r of await this.q('SELECT key, value FROM settings')) out[s(r.key)] = s(r.value);
+    for (const r of await this.q('SELECT key, value FROM settings WHERE tenant_id = brandium_current_tenant()')) out[s(r.key)] = s(r.value);
     return out;
   }
   async setSettings(values: Record<string, string>, updatedAt: string): Promise<void> {
@@ -716,7 +716,7 @@ export class PostgresRepository implements Repository, AccountsStore {
       [e.at, e.userId, e.userName, e.action, e.entity, e.entityId, e.detail]);
   }
   async listAudit(f: { limit: number; beforeId?: number; userId?: string; q?: string }): Promise<AuditEntry[]> {
-    const where: string[] = [];
+    const where: string[] = ['tenant_id = brandium_current_tenant()'];
     const args: unknown[] = [];
     const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
     if (f.beforeId !== undefined) where.push(`id < ${arg(f.beforeId, 'bigint')}`);
@@ -756,6 +756,12 @@ export class PostgresRepository implements Repository, AccountsStore {
       );
     });
   }
+  async countTenants(): Promise<number> {
+    // Sin contexto de empresa: solo el número, para decidir si una copia local es segura.
+    const rows = await this.qg('SELECT count(*)::int AS n FROM tenants') as Array<{ n: number }>;
+    return rows[0]?.n ?? 0;
+  }
+
   async getTenant(id: string): Promise<Tenant | null> {
     if (!isUuid(id)) return null;
     const ctx = tenantContext();

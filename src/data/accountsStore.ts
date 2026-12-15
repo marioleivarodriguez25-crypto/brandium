@@ -16,6 +16,7 @@ export interface AccountsStore {
 
   // ───── Empresas y membresías (S2) ─────
   createTenant(tenant: Tenant): Promise<void>;
+  countTenants(): Promise<number>;
   getTenant(id: string): Promise<Tenant | null>;
   updateTenant(tenant: Tenant): Promise<boolean>;
   /** Empresas a las que pertenece el usuario, con su rol en cada una. */

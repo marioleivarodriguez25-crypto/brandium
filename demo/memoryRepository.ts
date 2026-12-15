@@ -301,6 +301,7 @@ export class MemoryRepository implements Repository, AccountsStore {
   }
 
   // ───── Empresas, membresías e invitaciones (S2) ─────
+  async countTenants() { return this.g.tenants.length; }
   async createTenant(tenant: Tenant) {
     if (this.g.tenants.some((x) => x.id === tenant.id)) throw new Error('UNIQUE constraint failed: tenants.id');
     this.g.tenants.push(clone(tenant));

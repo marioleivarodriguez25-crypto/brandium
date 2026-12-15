@@ -679,6 +679,10 @@ export class SqliteRepository implements Repository, AccountsStore {
     this.db.prepare('INSERT INTO tenants (id, name, legal_name, status, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
       .run(tenant.id, tenant.name, tenant.legalName, tenant.status, JSON.stringify(tenant.config), tenant.createdAt, tenant.updatedAt);
   }
+  async countTenants(): Promise<number> {
+    return (this.db.prepare('SELECT count(*) AS n FROM tenants').get() as { n: number }).n;
+  }
+
   async getTenant(id: string): Promise<Tenant | null> {
     const r = this.db.prepare('SELECT * FROM tenants WHERE id = ?').get(id) as Row | undefined;
     return r ? this.tenantFrom(r) : null;
