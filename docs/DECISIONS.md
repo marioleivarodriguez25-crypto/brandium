@@ -106,3 +106,21 @@ anti-retraso de sincronización; límites de usuarios/locales en servidor solo c
 firma real de la librería, no contra Stripe Test Mode; faltan cuenta, precios test y webhooks reales
 (pasos en `docs/BILLING.md`). Activar cobros reales exige decisión expresa, claves de producción y
 facturación legal con IVA, fuera de S4.
+
+## ADR-018 · Centro de privacidad técnico y borradores legales (S6)
+**Contexto:** S1-S5 dejaron datos personales de cuenta, empresa, proveedores/contactos y facturación
+sin inventario formal, textos legales ni mecanismos de derechos/exportación/eliminación. **Decisión:**
+implementar la parte técnica sin declarar cumplimiento legal: documentos versionados servidos desde
+código y en `docs/legal/` como borradores con marcadores `[PENDIENTE:...]` (sin inventar identidad
+legal, garantías ni contratos); aceptación registrada por usuario/empresa/documento/versión/fecha/
+método/evidencia separando contractual/consentimiento/acuse e idempotente por versión; solicitudes de
+derechos con plazo orientativo de un mes, responsable, resolución y eventos; cookies auditadas (solo
+técnicas de sesión/CSRF: sin banner innecesario, preferencias registradas con lo no esencial rechazado
+por defecto y nada no esencial activado sin consentimiento); incidentes internos con plazo de 72 h;
+exportación JSON/ZIP/CSV de la empresa activa solo owner/admin y sin secretos; eliminación solo owner
+con nombre exacto y contraseña que suspende y registra la supresión sin borrar registros con
+retención legal ni prometer purga inmediata de copias. Persistencia con RLS + FORCE (migración 0006),
+SQLite v8 y memoria de demo; permisos `privacy:manage`/`privacy:export`. **Consecuencia:** el
+cumplimiento RGPD sigue pendiente de identidad legal completa, proveedores contratados con DPA,
+plazos de conservación aprobados, decisión DPO/EIPD y revisión jurídica de los cuatro textos
+(detalle y listas A-D en `docs/PRIVACY.md`).

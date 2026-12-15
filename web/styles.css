@@ -608,3 +608,12 @@ button.step-btn:hover { color: var(--text); background: var(--panel-2); }
   .notification, .faq-item { background: #fff !important; border-color: #ccc !important; box-shadow: none !important; }
   .notification-title, .notification-body, .faq-item summary, .help-text, .help-steps { color: #111 !important; }
 }
+
+/* Privacidad (S6): texto legal en bruto y filas de acciones que envuelven */
+.privacy-doc {
+  white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13.5px;
+  line-height: 1.6; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 14px 16px; max-height: 50vh; overflow-y: auto; margin: 0;
+}
+.privacy-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
