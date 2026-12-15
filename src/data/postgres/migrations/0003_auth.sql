@@ -35,6 +35,7 @@ CREATE TABLE auth_events (
   at  TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX idx_auth_events_key_at ON auth_events (key, at);
+CREATE INDEX idx_auth_events_at ON auth_events (at);
 
 -- El rol de aplicación (0002) necesita operar sobre las tablas nuevas.
 GRANT SELECT, INSERT, UPDATE, DELETE ON auth_tokens, auth_events TO brandium_app;

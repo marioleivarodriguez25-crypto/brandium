@@ -65,6 +65,8 @@ export interface AccountsStore {
   recordAuthEvent(keyHash: string, atIso: string): Promise<void>;
   countAuthEvents(keyHash: string, sinceIso: string): Promise<number>;
   pruneAuthEvents(beforeIso: string): Promise<void>;
+  /** Borra los eventos de una clave (p. ej. fallos de login tras entrar bien). */
+  clearAuthEvents(keyHash: string): Promise<void>;
 
   getSettings(): Promise<Record<string, string>>;
   setSettings(values: Record<string, string>, updatedAt: string): Promise<void>;

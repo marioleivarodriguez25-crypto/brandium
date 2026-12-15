@@ -752,6 +752,9 @@ export class PostgresRepository implements Repository, AccountsStore {
   async pruneAuthEvents(beforeIso: string): Promise<void> {
     await this.qg('DELETE FROM auth_events WHERE at <= $1::timestamptz', [beforeIso]);
   }
+  async clearAuthEvents(keyHash: string): Promise<void> {
+    await this.qg('DELETE FROM auth_events WHERE key = $1', [keyHash]);
+  }
 
   async getSettings(): Promise<Record<string, string>> {
     const out: Record<string, string> = {};

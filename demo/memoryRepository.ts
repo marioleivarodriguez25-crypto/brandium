@@ -314,6 +314,7 @@ export class MemoryRepository implements Repository, AccountsStore {
     return this.g.authEvents.filter((e) => e.key === keyHash && e.at > sinceIso).length;
   }
   async pruneAuthEvents(beforeIso: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.at > beforeIso); }
+  async clearAuthEvents(keyHash: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.key !== keyHash); }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
   async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, tenantId: currentTenantId(), id: ++this.s.auditSeq }); }

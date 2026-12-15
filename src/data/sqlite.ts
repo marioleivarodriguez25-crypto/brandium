@@ -272,6 +272,7 @@ CREATE TABLE IF NOT EXISTS auth_events (
   at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_auth_events_key_at ON auth_events(key, at);
+CREATE INDEX IF NOT EXISTS idx_auth_events_at ON auth_events(at);
 `;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
@@ -699,6 +700,9 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
   async pruneAuthEvents(beforeIso: string): Promise<void> {
     this.db.prepare('DELETE FROM auth_events WHERE at <= ?').run(beforeIso);
+  }
+  async clearAuthEvents(keyHash: string): Promise<void> {
+    this.db.prepare('DELETE FROM auth_events WHERE key = ?').run(keyHash);
   }
 
   async getSettings(): Promise<Record<string, string>> {

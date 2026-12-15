@@ -11,6 +11,7 @@ import { FinanceService } from '../src/services/financeService.ts';
 import { ReportsService } from '../src/services/reportsService.ts';
 import { AdvisorService } from '../src/services/advisorService.ts';
 import { AuthService } from '../src/services/authService.ts';
+import { DevLogMailer } from '../src/services/mailer.ts';
 import { AuditService } from '../src/services/auditService.ts';
 import { SettingsService } from '../src/services/settingsService.ts';
 import { BackupService } from './demoBackup.ts';
@@ -42,14 +43,19 @@ const finance = new FinanceService({ repo });
 const reports = new ReportsService({ kitchen, purchasing, finance });
 const advisor = new AdvisorService({ repo, kitchen, purchasing, finance });
 // Demo: hash trivial (scrypt no existe en el navegador). Las contraseñas de la demo son públicas.
-const auth = new AuthService({ store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}` });
+// Demo: el correo se escribe en la consola del navegador (no se envía nada); así el
+// registro con verificación se puede probar copiando el enlace del log.
+const auth = new AuthService({
+  store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}`,
+  mailer: new DevLogMailer(), appBaseUrl: '',
+});
 const admin = { auth, settings: new SettingsService(repo), audit: new AuditService(repo), backup: new BackupService() };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };
 
 // ───── "Red" en memoria ─────
-interface Reply { status: number; headers: Record<string, string>; body: Uint8Array | null }
+interface Reply { status: number; headers: Record<string, string | string[]>; body: Uint8Array | null }
 
 async function handle(method: string, url: string, headers: Record<string, string>, body?: string): Promise<Reply> {
   const bytes = body === undefined ? null : new TextEncoder().encode(body);
@@ -61,8 +67,8 @@ async function handle(method: string, url: string, headers: Record<string, strin
   };
   return new Promise<Reply>((resolve, reject) => {
     const res = {
-      statusCode: 200, headersSent: false, headers: {} as Record<string, string>,
-      writeHead(status: number, h: Record<string, string> = {}) { this.statusCode = status; this.headers = h; this.headersSent = true; return this; },
+      statusCode: 200, headersSent: false, headers: {} as Record<string, string | string[]>,
+      writeHead(status: number, h: Record<string, string | string[]> = {}) { this.statusCode = status; this.headers = h; this.headersSent = true; return this; },
       end(payload?: string | Uint8Array) {
         const b = payload === undefined || payload === '' ? null : typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
         resolve({ status: this.statusCode, headers: this.headers, body: b });
@@ -94,7 +100,11 @@ async function seed(): Promise<void> {
   tokens.manager = mgr.value.token;
 
   const call = async (who: 'owner' | 'manager', method: string, path: string, body?: unknown) => {
-    const r = await handle(method, path, { cookie: `brandium_session=${tokens[who]}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body === undefined ? undefined : JSON.stringify(body));
+    const r = await handle(method, path, {
+      cookie: `brandium_session=${tokens[who]}; brandium_csrf=demo-csrf`,
+      'x-csrf-token': 'demo-csrf',
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    }, body === undefined ? undefined : JSON.stringify(body));
     const text = r.body ? new TextDecoder().decode(r.body) : '';
     if (r.status >= 400) throw new Error(`siembra ${method} ${path}: ${r.status} ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : null;
@@ -185,16 +195,19 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   const headers: Record<string, string> = { ...((init?.headers as Record<string, string> | undefined) ?? {}) };
   if (jar.size) headers.cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
   const body = typeof init?.body === 'string' ? init.body : init?.body ? new TextDecoder().decode(await new Response(init.body as BodyInit).arrayBuffer()) : undefined;
+  // Como haría api.js leyendo document.cookie: la cabecera CSRF sale de la cookie del jar.
+  const csrf = jar.get('brandium_csrf');
+  if (csrf && method !== 'GET' && !headers['x-csrf-token']) headers['x-csrf-token'] = csrf;
   const r = await handle(method, url.startsWith('/') ? url : `/${url}`, headers, body);
   const set = r.headers['Set-Cookie'];
-  if (set) {
-    const [pair = ''] = set.split(';');
+  for (const cookie of Array.isArray(set) ? set : set ? [set] : []) {
+    const [pair = ''] = cookie.split(';');
     const i = pair.indexOf('=');
-    if (/Max-Age=0/i.test(set)) jar.delete(pair.slice(0, i));
+    if (/Max-Age=0/i.test(cookie)) jar.delete(pair.slice(0, i));
     else jar.set(pair.slice(0, i), pair.slice(i + 1));
   }
   const out: Record<string, string> = {};
-  for (const [h, v] of Object.entries(r.headers)) if (h.toLowerCase() === 'content-type') out[h] = v;
+  for (const [h, v] of Object.entries(r.headers)) if (h.toLowerCase() === 'content-type' && typeof v === 'string') out[h] = v;
   return new Response(r.status === 204 ? null : r.body, { status: r.status, headers: out });
 };
 

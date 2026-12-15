@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import type { KitchenService } from '../services/kitchenService.ts';
@@ -27,6 +28,7 @@ export interface AdminServices {
 }
 
 const COOKIE = 'brandium_session';
+const CSRF_COOKIE = 'brandium_csrf';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const ID_PATTERN = /^[0-9a-f-]{36}$/;
@@ -55,13 +57,15 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 class HttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly code: string | undefined;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, extra: Record<string, string | string[]> = {}): void {
   const payload = status === 204 ? '' : JSON.stringify(body);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
@@ -121,18 +125,56 @@ function readCookie(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
+const isProduction = (): boolean =>
+  typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
+
+/**
+ * ¿La cookie debe llevar Secure? En producción SIEMPRE, aunque el socket local no sea
+ * TLS: se asume un proxy con HTTPS delante (ver docs/AUTH.md); sin él, el navegador
+ * no enviaría la cookie por HTTP y el login no funcionaría, que es lo seguro.
+ * Fuera de producción, Secure si la petición llegó por HTTPS (directa o vía proxy).
+ */
 const isSecure = (req: IncomingMessage): boolean =>
-  Boolean((req.socket as { encrypted?: boolean }).encrypted) || req.headers['x-forwarded-proto'] === 'https';
+  isProduction()
+  || Boolean((req.socket as { encrypted?: boolean }).encrypted)
+  || req.headers['x-forwarded-proto'] === 'https';
 
 function sessionCookie(req: IncomingMessage, token: string, maxAgeSec: number): string {
   return `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${isSecure(req) ? '; Secure' : ''}`;
 }
 const clearCookie = (req: IncomingMessage): string => `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isSecure(req) ? '; Secure' : ''}`;
 
-/** Rechaza peticiones que modifican datos desde otro origen (defensa básica frente a CSRF). */
+/**
+ * CSRF (S3): cookie legible por JS (sin HttpOnly) + cabecera `x-csrf-token` obligatoria
+ * en mutaciones autenticadas (double-submit). Un sitio ajeno no puede leer la cookie
+ * ni poner la cabecera; se suma a SameSite=Strict y a la comprobación de Origin.
+ */
+const newCsrfToken = (): string => randomBytes(32).toString('base64url');
+function csrfCookie(req: IncomingMessage, token: string, maxAgeSec: number): string {
+  return `${CSRF_COOKIE}=${token}; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${isSecure(req) ? '; Secure' : ''}`;
+}
+const clearCsrfCookie = (req: IncomingMessage): string =>
+  `${CSRF_COOKIE}=; SameSite=Strict; Path=/; Max-Age=0${isSecure(req) ? '; Secure' : ''}`;
+
+function assertCsrf(req: IncomingMessage): void {
+  const cookie = readCookie(req, CSRF_COOKIE);
+  const header = req.headers['x-csrf-token'];
+  const ok = typeof header === 'string' && cookie !== null && header.length === cookie.length
+    && timingSafeEqual(Buffer.from(header), Buffer.from(cookie));
+  if (!ok) throw new HttpError(403, 'Falta el token CSRF o no es válido. Recarga la página.', 'csrf');
+}
+
+/** Rechaza peticiones que modifican datos desde otro origen (defensa frente a CSRF). */
 function assertSameOrigin(req: IncomingMessage): void {
   const origin = req.headers.origin;
-  if (origin && new URL(origin).host !== req.headers.host) throw new HttpError(403, 'Origen no permitido');
+  if (!origin) return;
+  let host: string;
+  try {
+    host = new URL(origin).host;
+  } catch {
+    throw new HttpError(403, 'Origen no permitido');
+  }
+  if (host !== req.headers.host) throw new HttpError(403, 'Origen no permitido');
 }
 
 interface Ctx {
@@ -200,19 +242,30 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       await runWithTenant({ tenantId, userId: result.value.user.id, role: 'owner' },
         () => audit.record({ user: result.value.user, action }));
       sendJson(c.res, status, { user: result.value.user, tenant: result.value.tenant, memberships: result.value.memberships },
-        { 'Set-Cookie': sessionCookie(c.req, result.value.token, result.value.maxAgeSec) });
+        { 'Set-Cookie': [sessionCookie(c.req, result.value.token, result.value.maxAgeSec),
+          csrfCookie(c.req, newCsrfToken(), result.value.maxAgeSec)] });
     };
 
     add('GET', '/api/auth/status', async (c) => {
-      json(c, 200, {
+      const body = {
         authEnabled: true, setupRequired: await auth.setupRequired(), user: c.auth?.user ?? null,
         tenant: c.auth?.tenant ?? null, tenantRole: c.auth?.tenantRole ?? null, memberships: c.auth?.memberships ?? [],
-      });
+      };
+      // Con sesión, se (re)emite la cookie CSRF: así una pestaña recargada siempre puede mutar.
+      if (c.auth) sendJson(c.res, 200, body, { 'Set-Cookie': csrfCookie(c.req, newCsrfToken(), 12 * 60 * 60) });
+      else json(c, 200, body);
     });
     add('POST', '/api/auth/setup', async (c) => sessionResult(c, await auth.setup(await readJson(c.req), c.ip), 'Alta del propietario', 201));
+    // Registro público y recuperación (S3): sin sesión hasta verificar el correo.
+    add('POST', '/api/auth/register', async (c) => sendResult(c.res, await auth.register(await readJson(c.req), c.ip), 201));
+    add('POST', '/api/auth/verify-email', async (c) => sendResult(c.res, await auth.verifyEmail(await readJson(c.req))));
+    add('POST', '/api/auth/resend-verification', async (c) => sendResult(c.res, await auth.resendVerification(await readJson(c.req), c.ip)));
+    add('POST', '/api/auth/forgot-password', async (c) => sendResult(c.res, await auth.requestPasswordReset(await readJson(c.req), c.ip)));
+    add('POST', '/api/auth/reset-password', async (c) => sendResult(c.res, await auth.resetPasswordWithToken(await readJson(c.req))));
     add('POST', '/api/auth/login', async (c) => {
       const body = await readJson(c.req);
-      const result = await auth.login(body, c.ip);
+      // Rotación: si la petición traía una sesión, deja de valer al entrar.
+      const result = await auth.login(body, c.ip, c.token);
       if (!result.ok && result.status === 401) {
         const email = typeof (body as { email?: unknown } | null)?.email === 'string' ? ((body as { email: string }).email).slice(0, 80) : '';
         await runWithTenant({ tenantId: DEFAULT_TENANT_ID, userId: null, role: 'employee' },
@@ -223,11 +276,24 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     add('POST', '/api/auth/logout', async (c) => {
       await auth.logout(c.token);
       await audit.record({ user: who(c), action: 'Cierre de sesión' });
-      sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': clearCookie(c.req) });
+      sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
     });
+    add('POST', '/api/auth/logout-all', async (c) => {
+      const result = await auth.logoutAll(c.auth!.user.id);
+      await audit.record({ user: who(c), action: 'Cierre de todas las sesiones' });
+      if (!result.ok) return sendResult(c.res, result);
+      sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
+    });
+    add('GET', '/api/auth/sessions', async (c) => json(c, 200, await auth.listSessions(c.auth as AuthContext)));
+    add('DELETE', '/api/auth/sessions/:id', async (c) => sendResult(c.res, await auth.revokeSession(c.auth as AuthContext, c.id)));
     add('POST', '/api/auth/password', async (c) => {
       const result = await auth.changeOwnPassword(c.auth as AuthContext, await readJson(c.req));
-      sendResult(c.res, result);
+      if (!result.ok) return sendResult(c.res, result);
+      // La sesión rota: cookie nueva (el token nunca va en el cuerpo de la respuesta).
+      sendJson(c.res, 200, { ok: true }, {
+        'Set-Cookie': [sessionCookie(c.req, result.value.token, result.value.maxAgeSec),
+          csrfCookie(c.req, newCsrfToken(), result.value.maxAgeSec)],
+      });
     });
 
     add('GET', '/api/settings', async (c) => json(c, 200, await settings.get()));
@@ -406,7 +472,9 @@ function matchSegments(pattern: string[], parts: string[]): { id: string } | nul
     const p = pattern[i] as string;
     const v = parts[i] as string;
     if (p === ':id') {
-      if (!ID_PATTERN.test(v)) return null;
+      // Las sesiones se identifican por su hash SHA-256 (64 hex); el resto, por UUID.
+      const valid = pattern.includes('sessions') ? /^[0-9a-f]{64}$/.test(v) : ID_PATTERN.test(v);
+      if (!valid) return null;
       id = v;
     } else if (p !== v) return null;
   }
@@ -436,6 +504,8 @@ async function handleApi(routes: Route[], req: IncomingMessage, res: ServerRespo
       if (authCtx.tenant.status !== 'active' && !tenantFree) {
         return sendJson(res, 403, { error: 'Esta empresa está suspendida', code: 'tenant_suspended' });
       }
+      // CSRF: toda mutación autenticada exige la cabecera x-csrf-token (double-submit).
+      if (method !== 'GET' && method !== 'HEAD') assertCsrf(req);
     }
   }
 
@@ -507,7 +577,7 @@ export function createApp(kitchen: KitchenService, webRoot: string, purchasing: 
     } catch (err) {
       if (err instanceof HttpError) {
         if (res.headersSent) return void res.end();
-        return sendJson(res, err.status, { error: err.message });
+        return sendJson(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
       }
       console.error('[error]', err instanceof Error ? err.stack : err);
       if (!res.headersSent) sendJson(res, 500, { error: 'Error interno del servidor' });
