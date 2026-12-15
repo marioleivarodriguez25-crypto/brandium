@@ -1,4 +1,5 @@
 import type { AuditEntry, SessionRecord, UserRecord } from '../shared/accounts.ts';
+import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../shared/tenancy.ts';
 
 /**
  * Persistencia de cuentas, sesiones, ajustes y registro de actividad (Fase 7).
@@ -13,7 +14,26 @@ export interface AccountsStore {
   updateUser(user: UserRecord): Promise<boolean>;
   countActiveOwners(): Promise<number>;
 
+  // ───── Empresas y membresías (S2) ─────
+  createTenant(tenant: Tenant): Promise<void>;
+  getTenant(id: string): Promise<Tenant | null>;
+  updateTenant(tenant: Tenant): Promise<boolean>;
+  /** Empresas a las que pertenece el usuario, con su rol en cada una. */
+  listMembershipsForUser(userId: string): Promise<MembershipView[]>;
+  /** Miembros de una empresa. */
+  listMembers(tenantId: string): Promise<MembershipView[]>;
+  getMembership(tenantId: string, userId: string): Promise<Membership | null>;
+  upsertMembership(membership: Membership): Promise<void>;
+  deleteMembership(tenantId: string, userId: string): Promise<boolean>;
+  countTenantOwners(tenantId: string): Promise<number>;
+
+  createInvitation(invitation: Invitation): Promise<void>;
+  getInvitationByTokenHash(tokenHash: string): Promise<Invitation | null>;
+  listInvitations(tenantId: string): Promise<Invitation[]>;
+  updateInvitation(invitation: Invitation): Promise<boolean>;
+
   createSession(session: SessionRecord): Promise<void>;
+  setSessionTenant(sessionId: string, tenantId: string | null): Promise<void>;
   getSession(id: string): Promise<SessionRecord | null>;
   touchSession(id: string, lastSeenAt: string, expiresAt: string): Promise<void>;
   deleteSession(id: string): Promise<void>;

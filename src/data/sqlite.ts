@@ -9,6 +9,8 @@ import type { UnitCode } from '../shared/engine/units.ts';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
 import type { AuditEntry, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
+import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
+import { currentTenantId } from '../tenancy/context.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -17,7 +19,7 @@ import type { AuditEntry, SessionRecord, UserRecord, Role } from '../shared/acco
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -213,6 +215,48 @@ CREATE TRIGGER IF NOT EXISTS trg_movements_no_delete BEFORE DELETE ON inventory_
 BEGIN SELECT RAISE(ABORT, 'Los movimientos de inventario no se pueden eliminar'); END;
 `;
 
+
+/** Migración v4 (S2): empresas, membresías e invitaciones. El tenant_id se añade a cada tabla de empresa. */
+const MIGRATION_V4_TABLES = `
+CREATE TABLE IF NOT EXISTS tenants (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  legal_name TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+  config TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memberships (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('owner','admin','manager','employee')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_id);
+CREATE TABLE IF NOT EXISTS invitations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner','admin','manager','employee')),
+  token_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','revoked','expired')),
+  invited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  expires_at TEXT NOT NULL,
+  accepted_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_token ON invitations(token_hash);
+CREATE INDEX IF NOT EXISTS idx_invitations_tenant ON invitations(tenant_id, status);
+`;
+const TENANT_TABLES = [
+  'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
+  'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
+] as const;
+
 type Row = Record<string, string | number | null>;
 
 function toIngredient(r: Row): Ingredient {
@@ -326,6 +370,71 @@ export class SqliteRepository implements Repository, AccountsStore {
         throw err;
       }
     }
+    if (version < 4) {
+      if (version >= 1) this.backupBeforeMigration(path, 4);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV4();
+        this.db.exec('PRAGMA user_version = 4');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * S2 en SQLite (desarrollo local): mismas empresas/membresías que PostgreSQL y tenant_id en cada
+   * tabla de empresa, con los datos anteriores asignados a la empresa histórica. Sin RLS (SQLite no
+   * tiene): el aislamiento lo aplican las consultas del repositorio, siempre acotadas por tenant_id.
+   * En producción manda PostgreSQL con RLS + FORCE RLS.
+   */
+  private migrateV4(): void {
+    this.db.exec(MIGRATION_V4_TABLES);
+    const now = new Date().toISOString();
+    const nameRow = this.db.prepare("SELECT value FROM settings WHERE key = 'businessName'").get() as Row | undefined;
+    const legalRow = this.db.prepare("SELECT value FROM settings WHERE key = 'legalName'").get() as Row | undefined;
+    const name = (nameRow?.value as string) || DEFAULT_TENANT_NAME;
+    this.db.prepare('INSERT OR IGNORE INTO tenants (id, name, legal_name, status, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(DEFAULT_TENANT_ID, name, (legalRow?.value as string) || null, 'active', '{}', now, now);
+    for (const table of TENANT_TABLES) {
+      // SQLite no permite ADD COLUMN con REFERENCES y DEFAULT no nulo; la FK completa vive en PostgreSQL.
+      this.addColumn(table, 'tenant_id', `TEXT NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'`);
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant ON ${table}(tenant_id)`);
+    }
+    // Ajustes por empresa: se reconstruye la tabla con PK (tenant_id, key).
+    if (!this.hasColumn('settings', 'tenant_id')) {
+      this.db.exec(`CREATE TABLE settings_v4 (
+        tenant_id TEXT NOT NULL DEFAULT '${DEFAULT_TENANT_ID}' REFERENCES tenants(id),
+        key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, key))`);
+      this.db.exec(`INSERT INTO settings_v4 (tenant_id, key, value, updated_at)
+                    SELECT '${DEFAULT_TENANT_ID}', key, value, updated_at FROM settings`);
+      this.db.exec('DROP TABLE settings');
+      this.db.exec('ALTER TABLE settings_v4 RENAME TO settings');
+    }
+    this.addColumn('sessions', 'active_tenant_id', 'TEXT REFERENCES tenants(id)');
+    // Unicidades por empresa.
+    this.db.exec('DROP INDEX IF EXISTS idx_suppliers_name');
+    this.db.exec('CREATE UNIQUE INDEX idx_suppliers_name ON suppliers(tenant_id, name COLLATE NOCASE)');
+    this.db.exec('DROP INDEX IF EXISTS idx_purchases_key');
+    this.db.exec('CREATE UNIQUE INDEX idx_purchases_key ON purchases(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL');
+    this.db.exec('DROP INDEX IF EXISTS idx_purchases_document');
+    this.db.exec(`CREATE UNIQUE INDEX idx_purchases_document ON purchases(tenant_id, supplier_id, document_number COLLATE NOCASE)
+                  WHERE document_number IS NOT NULL AND status <> 'voided'`);
+    this.db.exec('DROP INDEX IF EXISTS idx_movements_key');
+    this.db.exec('CREATE UNIQUE INDEX idx_movements_key ON inventory_movements(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL');
+    // Membresías de los usuarios existentes en la empresa histórica.
+    this.db.exec(`INSERT OR IGNORE INTO memberships (tenant_id, user_id, role, created_at, updated_at)
+                  SELECT '${DEFAULT_TENANT_ID}', id,
+                         CASE role WHEN 'owner' THEN 'owner' WHEN 'manager' THEN 'manager' ELSE 'employee' END,
+                         created_at, updated_at FROM users`);
+  }
+
+  /** Empresa activa del contexto (validada en el servidor; fuera de petición, la histórica). */
+  private tid(): string {
+    return currentTenantId();
   }
 
   private backupBeforeMigration(path: string, toVersion: number): void {
@@ -391,18 +500,18 @@ export class SqliteRepository implements Repository, AccountsStore {
         recordedAt: i.priceUpdatedAt,
         source: 'manual',
         purchaseId: null,
-      });
+      }, (r.tenant_id as string) || DEFAULT_TENANT_ID);
     }
   }
 
-  private insertHistory(e: PriceHistoryEntry): void {
+  private insertHistory(e: PriceHistoryEntry, tenantId: string = this.tid()): void {
     this.db
       .prepare(
-        `INSERT INTO ingredient_price_history (id, ingredient_id, purchase_price, purchase_quantity, purchase_unit,
-           waste_pct, consumption_unit, recorded_at, source, purchase_id) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO ingredient_price_history (tenant_id, id, ingredient_id, purchase_price, purchase_quantity, purchase_unit,
+           waste_pct, consumption_unit, recorded_at, source, purchase_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
-        e.id, e.ingredientId, e.purchasePrice, e.purchaseQuantity, e.purchaseUnit, e.wastePct, e.consumptionUnit,
+        tenantId, e.id, e.ingredientId, e.purchasePrice, e.purchaseQuantity, e.purchaseUnit, e.wastePct, e.consumptionUnit,
         e.recordedAt, e.source, e.purchaseId,
       );
   }
@@ -424,15 +533,15 @@ export class SqliteRepository implements Repository, AccountsStore {
 
   async listPriceHistory(ingredientId: string): Promise<PriceHistoryEntry[]> {
     const rows = this.db
-      .prepare('SELECT * FROM ingredient_price_history WHERE ingredient_id = ? ORDER BY recorded_at, rowid')
-      .all(ingredientId) as Row[];
+      .prepare('SELECT * FROM ingredient_price_history WHERE ingredient_id = ? AND tenant_id = ? ORDER BY recorded_at, rowid')
+      .all(ingredientId, this.tid()) as Row[];
     return rows.map(SqliteRepository.toEntry);
   }
 
   async listAllPriceHistory(): Promise<PriceHistoryEntry[]> {
     const rows = this.db
-      .prepare('SELECT * FROM ingredient_price_history ORDER BY ingredient_id, recorded_at, rowid')
-      .all() as Row[];
+      .prepare('SELECT * FROM ingredient_price_history WHERE tenant_id = ? ORDER BY ingredient_id, recorded_at, rowid')
+      .all(this.tid()) as Row[];
     return rows.map(SqliteRepository.toEntry);
   }
 
@@ -454,7 +563,11 @@ export class SqliteRepository implements Repository, AccountsStore {
     return Number((this.db.prepare('SELECT COUNT(*) AS n FROM users').get() as Row).n);
   }
   async listUsers(): Promise<UserRecord[]> {
-    return (this.db.prepare('SELECT * FROM users ORDER BY active DESC, name COLLATE NOCASE').all() as Row[]).map((r) => this.userFrom(r));
+    const rows = this.db.prepare(
+      `SELECT u.* FROM users u JOIN memberships m ON m.user_id = u.id AND m.tenant_id = ?
+        ORDER BY u.active DESC, u.name COLLATE NOCASE`,
+    ).all(this.tid()) as Row[];
+    return rows.map((r) => this.userFrom(r));
   }
   async getUser(id: string): Promise<UserRecord | null> {
     const r = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Row | undefined;
@@ -468,6 +581,12 @@ export class SqliteRepository implements Repository, AccountsStore {
     this.db
       .prepare('INSERT INTO users (id, email, name, role, password_hash, active, created_at, updated_at, last_login_at) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(u.id, u.email, u.name, u.role, u.passwordHash, u.active ? 1 : 0, u.createdAt, u.updatedAt, u.lastLoginAt);
+    // El alta se hace dentro de una empresa: el usuario queda como miembro de la empresa activa.
+    await this.upsertMembership({
+      tenantId: this.tid(), userId: u.id,
+      role: u.role === 'owner' ? 'owner' : u.role === 'manager' ? 'manager' : 'employee',
+      createdAt: u.createdAt, updatedAt: u.updatedAt,
+    });
   }
   async updateUser(u: UserRecord): Promise<boolean> {
     const res = this.db
@@ -476,15 +595,22 @@ export class SqliteRepository implements Repository, AccountsStore {
     return Number(res.changes) > 0;
   }
   async countActiveOwners(): Promise<number> {
-    return Number((this.db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND active = 1").get() as Row).n);
+    return Number((this.db.prepare(
+      `SELECT COUNT(*) AS n FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.tenant_id = ? AND m.role = 'owner' AND u.active = 1`,
+    ).get(this.tid()) as Row).n);
   }
 
   async createSession(s: SessionRecord): Promise<void> {
-    this.db.prepare('INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at) VALUES (?,?,?,?,?)').run(s.id, s.userId, s.createdAt, s.expiresAt, s.lastSeenAt);
+    this.db.prepare('INSERT INTO sessions (id, user_id, active_tenant_id, created_at, expires_at, last_seen_at) VALUES (?,?,?,?,?,?)')
+      .run(s.id, s.userId, s.activeTenantId ?? null, s.createdAt, s.expiresAt, s.lastSeenAt);
   }
   async getSession(id: string): Promise<SessionRecord | null> {
     const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Row | undefined;
-    return r ? { id: r.id as string, userId: r.user_id as string, createdAt: r.created_at as string, expiresAt: r.expires_at as string, lastSeenAt: r.last_seen_at as string } : null;
+    return r ? { id: r.id as string, userId: r.user_id as string, ...((r.active_tenant_id as string | null) ? { activeTenantId: r.active_tenant_id as string } : {}), createdAt: r.created_at as string, expiresAt: r.expires_at as string, lastSeenAt: r.last_seen_at as string } : null;
+  }
+  async setSessionTenant(sessionId: string, tenantId: string | null): Promise<void> {
+    this.db.prepare('UPDATE sessions SET active_tenant_id = ? WHERE id = ?').run(tenantId, sessionId);
   }
   async touchSession(id: string, lastSeenAt: string, expiresAt: string): Promise<void> {
     this.db.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?').run(lastSeenAt, expiresAt, id);
@@ -502,14 +628,14 @@ export class SqliteRepository implements Repository, AccountsStore {
 
   async getSettings(): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
-    for (const r of this.db.prepare('SELECT key, value FROM settings').all() as Row[]) out[r.key as string] = r.value as string;
+    for (const r of this.db.prepare('SELECT key, value FROM settings WHERE tenant_id = ?').all(this.tid()) as Row[]) out[r.key as string] = r.value as string;
     return out;
   }
   async setSettings(values: Record<string, string>, updatedAt: string): Promise<void> {
-    const stmt = this.db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at');
+    const stmt = this.db.prepare('INSERT INTO settings (tenant_id, key, value, updated_at) VALUES (?,?,?,?) ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at');
     this.db.exec('SAVEPOINT settings_write');
     try {
-      for (const [k, v] of Object.entries(values)) stmt.run(k, v, updatedAt);
+      for (const [k, v] of Object.entries(values)) stmt.run(this.tid(), k, v, updatedAt);
       this.db.exec('RELEASE settings_write');
     } catch (err) {
       this.db.exec('ROLLBACK TO settings_write');
@@ -519,11 +645,11 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async addAudit(e: Omit<AuditEntry, 'id'>): Promise<void> {
-    this.db.prepare('INSERT INTO audit_log (at, user_id, user_name, action, entity, entity_id, detail) VALUES (?,?,?,?,?,?,?)').run(e.at, e.userId, e.userName, e.action, e.entity, e.entityId, e.detail);
+    this.db.prepare('INSERT INTO audit_log (tenant_id, at, user_id, user_name, action, entity, entity_id, detail) VALUES (?,?,?,?,?,?,?,?)').run(this.tid(), e.at, e.userId, e.userName, e.action, e.entity, e.entityId, e.detail);
   }
   async listAudit(f: { limit: number; beforeId?: number; userId?: string; q?: string }): Promise<AuditEntry[]> {
-    const where: string[] = [];
-    const args: (string | number)[] = [];
+    const where: string[] = ['tenant_id = ?'];
+    const args: (string | number)[] = [this.tid()];
     if (f.beforeId !== undefined) { where.push('id < ?'); args.push(f.beforeId); }
     if (f.userId) { where.push('user_id = ?'); args.push(f.userId); }
     if (f.q) {
@@ -533,9 +659,105 @@ export class SqliteRepository implements Repository, AccountsStore {
     }
     const sql = `SELECT * FROM audit_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;
     return (this.db.prepare(sql).all(...args, f.limit) as Row[]).map((r) => ({
-      id: Number(r.id), at: r.at as string, userId: (r.user_id as string | null) ?? null, userName: r.user_name as string,
+      id: Number(r.id), tenantId: (r.tenant_id as string | null) ?? null, at: r.at as string, userId: (r.user_id as string | null) ?? null, userName: r.user_name as string,
       action: r.action as string, entity: (r.entity as string | null) ?? null, entityId: (r.entity_id as string | null) ?? null, detail: r.detail as string,
     }));
+  }
+
+
+  // ───── Empresas, membresías e invitaciones (S2) ─────
+
+  private tenantFrom(r: Row): Tenant {
+    return {
+      id: r.id as string, name: r.name as string, legalName: (r.legal_name as string | null) ?? null,
+      status: r.status as Tenant['status'],
+      config: JSON.parse((r.config as string) || '{}') as Record<string, string>,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createTenant(tenant: Tenant): Promise<void> {
+    this.db.prepare('INSERT INTO tenants (id, name, legal_name, status, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(tenant.id, tenant.name, tenant.legalName, tenant.status, JSON.stringify(tenant.config), tenant.createdAt, tenant.updatedAt);
+  }
+  async getTenant(id: string): Promise<Tenant | null> {
+    const r = this.db.prepare('SELECT * FROM tenants WHERE id = ?').get(id) as Row | undefined;
+    return r ? this.tenantFrom(r) : null;
+  }
+  async updateTenant(tenant: Tenant): Promise<boolean> {
+    const res = this.db.prepare('UPDATE tenants SET name=?, legal_name=?, status=?, config=?, updated_at=? WHERE id=?')
+      .run(tenant.name, tenant.legalName, tenant.status, JSON.stringify(tenant.config), tenant.updatedAt, tenant.id);
+    return Number(res.changes) > 0;
+  }
+  private membershipViews(where: string, args: (string | number)[]): MembershipView[] {
+    const rows = this.db.prepare(
+      `SELECT m.tenant_id, m.user_id, m.role, m.created_at AS m_created_at, u.email, u.name AS user_name, u.active AS user_active,
+              t.id AS t_id, t.name AS t_name, t.legal_name AS t_legal_name, t.status AS t_status, t.config AS t_config,
+              t.created_at AS t_created_at, t.updated_at AS t_updated_at
+         FROM memberships m JOIN users u ON u.id = m.user_id JOIN tenants t ON t.id = m.tenant_id
+        WHERE ${where} ORDER BY t.name COLLATE NOCASE, u.active DESC, u.name COLLATE NOCASE`,
+    ).all(...args) as Row[];
+    return rows.map((r) => ({
+      tenant: {
+        id: r.t_id as string, name: r.t_name as string, legalName: (r.t_legal_name as string | null) ?? null,
+        status: r.t_status as Tenant['status'], config: JSON.parse((r.t_config as string) || '{}') as Record<string, string>,
+        createdAt: r.t_created_at as string, updatedAt: r.t_updated_at as string,
+      },
+      userId: r.user_id as string, email: r.email as string, name: r.user_name as string,
+      role: r.role as TenantRole, active: r.user_active === 1, createdAt: r.m_created_at as string,
+    }));
+  }
+  async listMembershipsForUser(userId: string): Promise<MembershipView[]> {
+    return this.membershipViews('m.user_id = ?', [userId]);
+  }
+  async listMembers(tenantId: string): Promise<MembershipView[]> {
+    return this.membershipViews('m.tenant_id = ?', [tenantId]);
+  }
+  async getMembership(tenantId: string, userId: string): Promise<Membership | null> {
+    const r = this.db.prepare('SELECT * FROM memberships WHERE tenant_id = ? AND user_id = ?').get(tenantId, userId) as Row | undefined;
+    return r ? { tenantId: r.tenant_id as string, userId: r.user_id as string, role: r.role as TenantRole, createdAt: r.created_at as string, updatedAt: r.updated_at as string } : null;
+  }
+  async upsertMembership(m: Membership): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO memberships (tenant_id, user_id, role, created_at, updated_at) VALUES (?,?,?,?,?)
+       ON CONFLICT(tenant_id, user_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
+    ).run(m.tenantId, m.userId, m.role, m.createdAt, m.updatedAt);
+  }
+  async deleteMembership(tenantId: string, userId: string): Promise<boolean> {
+    return Number(this.db.prepare('DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?').run(tenantId, userId).changes) > 0;
+  }
+  async countTenantOwners(tenantId: string): Promise<number> {
+    return Number((this.db.prepare(
+      `SELECT COUNT(*) AS n FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.tenant_id = ? AND m.role = 'owner' AND u.active = 1`,
+    ).get(tenantId) as Row).n);
+  }
+  private invitationFrom(r: Row): Invitation {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, email: r.email as string, role: r.role as TenantRole,
+      tokenHash: r.token_hash as string, status: r.status as Invitation['status'],
+      invitedBy: (r.invited_by as string | null) ?? null, expiresAt: r.expires_at as string,
+      acceptedAt: (r.accepted_at as string | null) ?? null, createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createInvitation(inv: Invitation): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO invitations (id, tenant_id, email, role, token_hash, status, invited_by, expires_at, accepted_at, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(inv.id, inv.tenantId, inv.email, inv.role, inv.tokenHash, inv.status, inv.invitedBy, inv.expiresAt, inv.acceptedAt, inv.createdAt, inv.updatedAt);
+  }
+  async getInvitationByTokenHash(tokenHash: string): Promise<Invitation | null> {
+    const r = this.db.prepare('SELECT * FROM invitations WHERE token_hash = ?').get(tokenHash) as Row | undefined;
+    return r ? this.invitationFrom(r) : null;
+  }
+  async listInvitations(tenantId: string): Promise<Invitation[]> {
+    return (this.db.prepare('SELECT * FROM invitations WHERE tenant_id = ? ORDER BY created_at DESC').all(tenantId) as Row[])
+      .map((r) => this.invitationFrom(r));
+  }
+  async updateInvitation(inv: Invitation): Promise<boolean> {
+    const res = this.db.prepare(
+      'UPDATE invitations SET email=?, role=?, status=?, expires_at=?, accepted_at=?, updated_at=? WHERE id=? AND tenant_id=?',
+    ).run(inv.email, inv.role, inv.status, inv.expiresAt, inv.acceptedAt, inv.updatedAt, inv.id, inv.tenantId);
+    return Number(res.changes) > 0;
   }
 
   async backupTo(targetPath: string): Promise<void> {
@@ -578,25 +800,25 @@ export class SqliteRepository implements Repository, AccountsStore {
   // ───── Ingredientes ─────
 
   async listIngredients(): Promise<Ingredient[]> {
-    const rows = this.db.prepare('SELECT * FROM ingredients ORDER BY name COLLATE NOCASE').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM ingredients WHERE tenant_id = ? ORDER BY name COLLATE NOCASE').all(this.tid()) as Row[];
     return rows.map(toIngredient);
   }
 
   async getIngredient(id: string): Promise<Ingredient | null> {
-    const row = this.db.prepare('SELECT * FROM ingredients WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM ingredients WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
     return row ? toIngredient(row) : null;
   }
 
   async createIngredient(i: Ingredient): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO ingredients (id, name, category, supplier, supplier_id, purchase_price, purchase_quantity,
+        `INSERT INTO ingredients (tenant_id, id, name, category, supplier, supplier_id, purchase_price, purchase_quantity,
            purchase_unit, consumption_unit, waste_pct, price_updated_at, stock_base, min_stock_base, is_demo,
            created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
-        i.id, i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit,
+        this.tid(), i.id, i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit,
         i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.stockBase, i.minStockBase, i.isDemo ? 1 : 0,
         i.createdAt, i.updatedAt,
       );
@@ -607,17 +829,17 @@ export class SqliteRepository implements Repository, AccountsStore {
       .prepare(
         `UPDATE ingredients SET name=?, category=?, supplier=?, supplier_id=?, purchase_price=?, purchase_quantity=?,
            purchase_unit=?, consumption_unit=?, waste_pct=?, price_updated_at=?, min_stock_base=?, is_demo=?, updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND tenant_id=?`,
       )
       .run(
         i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit,
-        i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.minStockBase, i.isDemo ? 1 : 0, i.updatedAt, i.id,
+        i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.minStockBase, i.isDemo ? 1 : 0, i.updatedAt, i.id, this.tid(),
       );
     return Number(res.changes) > 0;
   }
 
   async deleteIngredient(id: string): Promise<boolean> {
-    const res = this.db.prepare('DELETE FROM ingredients WHERE id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM ingredients WHERE id = ? AND tenant_id = ?').run(id, this.tid());
     return Number(res.changes) > 0;
   }
 
@@ -625,48 +847,49 @@ export class SqliteRepository implements Repository, AccountsStore {
 
   private linesFor(recipeId: string): RecipeLine[] {
     const rows = this.db
-      .prepare('SELECT ingredient_id, quantity, unit FROM recipe_lines WHERE recipe_id = ? ORDER BY position')
-      .all(recipeId) as Row[];
+      .prepare('SELECT ingredient_id, quantity, unit FROM recipe_lines WHERE recipe_id = ? AND tenant_id = ? ORDER BY position')
+      .all(recipeId, this.tid()) as Row[];
     return rows.map((r) => ({ ingredientId: r.ingredient_id as string, quantity: r.quantity as string, unit: r.unit as UnitCode }));
   }
 
   async listRecipes(): Promise<Recipe[]> {
-    const rows = this.db.prepare('SELECT * FROM recipes ORDER BY name COLLATE NOCASE').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM recipes WHERE tenant_id = ? ORDER BY name COLLATE NOCASE').all(this.tid()) as Row[];
     return rows.map((r) => toRecipe(r, this.linesFor(r.id as string)));
   }
 
   async getRecipe(id: string): Promise<Recipe | null> {
-    const row = this.db.prepare('SELECT * FROM recipes WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM recipes WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
     return row ? toRecipe(row, this.linesFor(id)) : null;
   }
 
   async recipesUsingIngredient(ingredientId: string): Promise<Recipe[]> {
     const rows = this.db
       .prepare(
-        `SELECT r.* FROM recipes r WHERE r.id IN (SELECT recipe_id FROM recipe_lines WHERE ingredient_id = ?)
+        `SELECT r.* FROM recipes r WHERE r.tenant_id = ? AND r.id IN
+           (SELECT recipe_id FROM recipe_lines WHERE ingredient_id = ? AND tenant_id = ?)
          ORDER BY r.name COLLATE NOCASE`,
       )
-      .all(ingredientId) as Row[];
+      .all(this.tid(), ingredientId, this.tid()) as Row[];
     return rows.map((r) => toRecipe(r, this.linesFor(r.id as string)));
   }
 
   private writeLines(recipe: Recipe): void {
-    this.db.prepare('DELETE FROM recipe_lines WHERE recipe_id = ?').run(recipe.id);
+    this.db.prepare('DELETE FROM recipe_lines WHERE recipe_id = ? AND tenant_id = ?').run(recipe.id, this.tid());
     const insert = this.db.prepare(
-      'INSERT INTO recipe_lines (recipe_id, position, ingredient_id, quantity, unit) VALUES (?,?,?,?,?)',
+      'INSERT INTO recipe_lines (tenant_id, recipe_id, position, ingredient_id, quantity, unit) VALUES (?,?,?,?,?,?)',
     );
-    recipe.lines.forEach((l, pos) => insert.run(recipe.id, pos, l.ingredientId, l.quantity, l.unit));
+    recipe.lines.forEach((l, pos) => insert.run(this.tid(), recipe.id, pos, l.ingredientId, l.quantity, l.unit));
   }
 
   async createRecipe(r: Recipe): Promise<void> {
     await this.transaction(async () => {
       this.db
         .prepare(
-          `INSERT INTO recipes (id, name, description, category, servings, vat_rate_pct, selling_price_gross,
-             target_food_cost_pct, is_demo, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO recipes (tenant_id, id, name, description, category, servings, vat_rate_pct, selling_price_gross,
+             target_food_cost_pct, is_demo, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
-          r.id, r.name, r.description, r.category, r.servings, r.vatRatePct, r.sellingPriceGross,
+          this.tid(), r.id, r.name, r.description, r.category, r.servings, r.vatRatePct, r.sellingPriceGross,
           r.targetFoodCostPct, r.isDemo ? 1 : 0, r.createdAt, r.updatedAt,
         );
       this.writeLines(r);
@@ -678,11 +901,11 @@ export class SqliteRepository implements Repository, AccountsStore {
       const res = this.db
         .prepare(
           `UPDATE recipes SET name=?, description=?, category=?, servings=?, vat_rate_pct=?, selling_price_gross=?,
-             target_food_cost_pct=?, is_demo=?, updated_at=? WHERE id=?`,
+             target_food_cost_pct=?, is_demo=?, updated_at=? WHERE id=? AND tenant_id=?`,
         )
         .run(
           r.name, r.description, r.category, r.servings, r.vatRatePct, r.sellingPriceGross,
-          r.targetFoodCostPct, r.isDemo ? 1 : 0, r.updatedAt, r.id,
+          r.targetFoodCostPct, r.isDemo ? 1 : 0, r.updatedAt, r.id, this.tid(),
         );
       if (Number(res.changes) === 0) return false;
       this.writeLines(r);
@@ -691,7 +914,7 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async deleteRecipe(id: string): Promise<boolean> {
-    const res = this.db.prepare('DELETE FROM recipes WHERE id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM recipes WHERE id = ? AND tenant_id = ?').run(id, this.tid());
     return Number(res.changes) > 0;
   }
 
@@ -716,55 +939,55 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async listFinanceEntries(): Promise<FinanceEntry[]> {
-    const rows = this.db.prepare('SELECT * FROM finance_entries ORDER BY date DESC, created_at DESC, rowid DESC').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM finance_entries WHERE tenant_id = ? ORDER BY date DESC, created_at DESC, rowid DESC').all(this.tid()) as Row[];
     return rows.map(SqliteRepository.toFinanceEntry);
   }
 
   async getFinanceEntry(id: string): Promise<FinanceEntry | null> {
-    const row = this.db.prepare('SELECT * FROM finance_entries WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM finance_entries WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
     return row ? SqliteRepository.toFinanceEntry(row) : null;
   }
 
   async createFinanceEntry(e: FinanceEntry): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO finance_entries (id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO finance_entries (tenant_id, id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .run(e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt);
+      .run(this.tid(), e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt);
   }
 
   async updateFinanceEntry(e: FinanceEntry): Promise<boolean> {
     const res = this.db
-      .prepare(`UPDATE finance_entries SET kind=?, date=?, category=?, description=?, net=?, vat_pct=?, payment_method=?, notes=?, updated_at=? WHERE id=?`)
-      .run(e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id);
+      .prepare(`UPDATE finance_entries SET kind=?, date=?, category=?, description=?, net=?, vat_pct=?, payment_method=?, notes=?, updated_at=? WHERE id=? AND tenant_id=?`)
+      .run(e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id, this.tid());
     return Number(res.changes) > 0;
   }
 
   async deleteFinanceEntry(id: string): Promise<boolean> {
-    const res = this.db.prepare('DELETE FROM finance_entries WHERE id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM finance_entries WHERE id = ? AND tenant_id = ?').run(id, this.tid());
     return Number(res.changes) > 0;
   }
 
   async hasDemoData(): Promise<boolean> {
-    const a = this.db.prepare('SELECT 1 AS x FROM recipes WHERE is_demo = 1 LIMIT 1').get();
-    const b = this.db.prepare('SELECT 1 AS x FROM ingredients WHERE is_demo = 1 LIMIT 1').get();
+    const a = this.db.prepare('SELECT 1 AS x FROM recipes WHERE is_demo = 1 AND tenant_id = ? LIMIT 1').get(this.tid());
+    const b = this.db.prepare('SELECT 1 AS x FROM ingredients WHERE is_demo = 1 AND tenant_id = ? LIMIT 1').get(this.tid());
     return Boolean(a || b);
   }
 
   async deleteDemoData(): Promise<{ recipes: number; ingredients: number }> {
     return this.transaction(async () => {
-      const recipes = Number(this.db.prepare('DELETE FROM recipes WHERE is_demo = 1').run().changes);
+      const recipes = Number(this.db.prepare('DELETE FROM recipes WHERE is_demo = 1 AND tenant_id = ?').run(this.tid()).changes);
       // Un ingrediente demo usado en una receta, compra o movimiento del usuario se conserva (historia).
       const ingredients = Number(
         this.db
           .prepare(
-            `DELETE FROM ingredients WHERE is_demo = 1
-               AND id NOT IN (SELECT ingredient_id FROM recipe_lines)
-               AND id NOT IN (SELECT ingredient_id FROM purchase_lines)
-               AND id NOT IN (SELECT ingredient_id FROM inventory_movements)`,
+            `DELETE FROM ingredients WHERE is_demo = 1 AND tenant_id = ?
+               AND id NOT IN (SELECT ingredient_id FROM recipe_lines WHERE tenant_id = ?)
+               AND id NOT IN (SELECT ingredient_id FROM purchase_lines WHERE tenant_id = ?)
+               AND id NOT IN (SELECT ingredient_id FROM inventory_movements WHERE tenant_id = ?)`,
           )
-          .run().changes,
+          .run(this.tid(), this.tid(), this.tid(), this.tid()).changes,
       );
       return { recipes, ingredients };
     });
@@ -773,13 +996,13 @@ export class SqliteRepository implements Repository, AccountsStore {
   // ───── Existencias ─────
 
   async setIngredientStock(id: string, stockBase: string, updatedAt: string): Promise<boolean> {
-    const res = this.db.prepare('UPDATE ingredients SET stock_base = ?, updated_at = ? WHERE id = ?').run(stockBase, updatedAt, id);
+    const res = this.db.prepare('UPDATE ingredients SET stock_base = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').run(stockBase, updatedAt, id, this.tid());
     return Number(res.changes) > 0;
   }
 
   async ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }> {
-    const a = this.db.prepare('SELECT COUNT(*) AS n FROM purchase_lines WHERE ingredient_id = ?').get(id) as Row;
-    const b = this.db.prepare('SELECT COUNT(*) AS n FROM inventory_movements WHERE ingredient_id = ?').get(id) as Row;
+    const a = this.db.prepare('SELECT COUNT(*) AS n FROM purchase_lines WHERE ingredient_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
+    const b = this.db.prepare('SELECT COUNT(*) AS n FROM inventory_movements WHERE ingredient_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
     return { purchaseLines: Number(a.n), movements: Number(b.n) };
   }
 
@@ -802,47 +1025,47 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async listSuppliers(): Promise<Supplier[]> {
-    const rows = this.db.prepare('SELECT * FROM suppliers ORDER BY name COLLATE NOCASE').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM suppliers WHERE tenant_id = ? ORDER BY name COLLATE NOCASE').all(this.tid()) as Row[];
     return rows.map(SqliteRepository.toSupplier);
   }
 
   async getSupplier(id: string): Promise<Supplier | null> {
-    const row = this.db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM suppliers WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
     return row ? SqliteRepository.toSupplier(row) : null;
   }
 
   async findSupplierByName(name: string): Promise<Supplier | null> {
-    const row = this.db.prepare('SELECT * FROM suppliers WHERE name = ? COLLATE NOCASE').get(name) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM suppliers WHERE name = ? COLLATE NOCASE AND tenant_id = ?').get(name, this.tid()) as Row | undefined;
     return row ? SqliteRepository.toSupplier(row) : null;
   }
 
   async createSupplier(s: Supplier): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO suppliers (id, name, tax_id, contact_name, phone, email, address, notes, active, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO suppliers (tenant_id, id, name, tax_id, contact_name, phone, email, address, notes, active, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .run(s.id, s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.createdAt, s.updatedAt);
+      .run(this.tid(), s.id, s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.createdAt, s.updatedAt);
   }
 
   async updateSupplier(s: Supplier): Promise<boolean> {
     const res = this.db
       .prepare(
         `UPDATE suppliers SET name=?, tax_id=?, contact_name=?, phone=?, email=?, address=?, notes=?, active=?, updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND tenant_id=?`,
       )
-      .run(s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.updatedAt, s.id);
+      .run(s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.updatedAt, s.id, this.tid());
     return Number(res.changes) > 0;
   }
 
   async deleteSupplier(id: string): Promise<boolean> {
-    const res = this.db.prepare('DELETE FROM suppliers WHERE id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM suppliers WHERE id = ? AND tenant_id = ?').run(id, this.tid());
     return Number(res.changes) > 0;
   }
 
   async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
-    const a = this.db.prepare('SELECT COUNT(*) AS n FROM ingredients WHERE supplier_id = ?').get(id) as Row;
-    const b = this.db.prepare('SELECT COUNT(*) AS n FROM purchases WHERE supplier_id = ?').get(id) as Row;
+    const a = this.db.prepare('SELECT COUNT(*) AS n FROM ingredients WHERE supplier_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
+    const b = this.db.prepare('SELECT COUNT(*) AS n FROM purchases WHERE supplier_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
     return { ingredients: Number(a.n), purchases: Number(b.n) };
   }
 
@@ -871,19 +1094,19 @@ export class SqliteRepository implements Repository, AccountsStore {
   async addMovement(m: InventoryMovement): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO inventory_movements (id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base,
+        `INSERT INTO inventory_movements (tenant_id, id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base,
            stock_after_base, reason, purchase_id, idempotency_key, negative_authorized, negative_reason, actor, created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
-        m.id, m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase,
+        this.tid(), m.id, m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase,
         m.reason, m.purchaseId, m.idempotencyKey, m.negativeAuthorized ? 1 : 0, m.negativeReason, m.actor, m.createdAt,
       );
   }
 
   async listMovements(filter: { ingredientId?: string; purchaseId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
-    const where: string[] = [];
-    const args: (string | number)[] = [];
+    const where: string[] = ['tenant_id = ?'];
+    const args: (string | number)[] = [this.tid()];
     if (filter.ingredientId) { where.push('ingredient_id = ?'); args.push(filter.ingredientId); }
     if (filter.purchaseId) { where.push('purchase_id = ?'); args.push(filter.purchaseId); }
     let sql = 'SELECT * FROM inventory_movements';
@@ -894,7 +1117,7 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async findMovementByKey(key: string): Promise<InventoryMovement | null> {
-    const row = this.db.prepare('SELECT * FROM inventory_movements WHERE idempotency_key = ?').get(key) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM inventory_movements WHERE idempotency_key = ? AND tenant_id = ?').get(key, this.tid()) as Row | undefined;
     return row ? SqliteRepository.toMovement(row) : null;
   }
 
@@ -902,8 +1125,8 @@ export class SqliteRepository implements Repository, AccountsStore {
 
   private purchaseLinesFor(purchaseId: string): PurchaseLineInput[] {
     const rows = this.db
-      .prepare('SELECT * FROM purchase_lines WHERE purchase_id = ? ORDER BY position')
-      .all(purchaseId) as Row[];
+      .prepare('SELECT * FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ? ORDER BY position')
+      .all(purchaseId, this.tid()) as Row[];
     return rows.map((r) => ({
       ingredientId: r.ingredient_id as string,
       quantity: r.quantity as string,
@@ -933,48 +1156,48 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async listPurchases(): Promise<Purchase[]> {
-    const rows = this.db.prepare('SELECT * FROM purchases ORDER BY date DESC, created_at DESC, rowid DESC').all() as Row[];
+    const rows = this.db.prepare('SELECT * FROM purchases WHERE tenant_id = ? ORDER BY date DESC, created_at DESC, rowid DESC').all(this.tid()) as Row[];
     return rows.map((r) => this.toPurchase(r));
   }
 
   async getPurchase(id: string): Promise<Purchase | null> {
-    const row = this.db.prepare('SELECT * FROM purchases WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM purchases WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
     return row ? this.toPurchase(row) : null;
   }
 
   async findPurchaseByKey(key: string): Promise<Purchase | null> {
-    const row = this.db.prepare('SELECT * FROM purchases WHERE idempotency_key = ?').get(key) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM purchases WHERE idempotency_key = ? AND tenant_id = ?').get(key, this.tid()) as Row | undefined;
     return row ? this.toPurchase(row) : null;
   }
 
   async findPurchaseByDocument(supplierId: string, documentNumber: string, excludeId?: string): Promise<Purchase | null> {
     const row = this.db
       .prepare(
-        `SELECT * FROM purchases WHERE supplier_id = ? AND document_number = ? COLLATE NOCASE
+        `SELECT * FROM purchases WHERE tenant_id = ? AND supplier_id = ? AND document_number = ? COLLATE NOCASE
            AND status <> 'voided' AND id <> ?`,
       )
-      .get(supplierId, documentNumber, excludeId ?? '') as Row | undefined;
+      .get(this.tid(), supplierId, documentNumber, excludeId ?? '') as Row | undefined;
     return row ? this.toPurchase(row) : null;
   }
 
   private writePurchaseLines(p: Purchase): void {
-    this.db.prepare('DELETE FROM purchase_lines WHERE purchase_id = ?').run(p.id);
+    this.db.prepare('DELETE FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ?').run(p.id, this.tid());
     const insert = this.db.prepare(
-      `INSERT INTO purchase_lines (purchase_id, position, ingredient_id, quantity, unit, unit_price, discount_pct, vat_pct)
-       VALUES (?,?,?,?,?,?,?,?)`,
+      `INSERT INTO purchase_lines (tenant_id, purchase_id, position, ingredient_id, quantity, unit, unit_price, discount_pct, vat_pct)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
     );
-    p.lines.forEach((l, pos) => insert.run(p.id, pos, l.ingredientId, l.quantity, l.unit, l.unitPrice, l.discountPct, l.vatPct));
+    p.lines.forEach((l, pos) => insert.run(this.tid(), p.id, pos, l.ingredientId, l.quantity, l.unit, l.unitPrice, l.discountPct, l.vatPct));
   }
 
   async createPurchase(p: Purchase): Promise<void> {
     await this.transaction(async () => {
       this.db
         .prepare(
-          `INSERT INTO purchases (id, supplier_id, date, document_number, notes, status, received_at, voided_at,
-             void_reason, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO purchases (tenant_id, id, supplier_id, date, document_number, notes, status, received_at, voided_at,
+             void_reason, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
-          p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason,
+          this.tid(), p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason,
           p.idempotencyKey, p.createdAt, p.updatedAt,
         );
       this.writePurchaseLines(p);
@@ -986,9 +1209,9 @@ export class SqliteRepository implements Repository, AccountsStore {
       const res = this.db
         .prepare(
           `UPDATE purchases SET supplier_id=?, date=?, document_number=?, notes=?, status=?, received_at=?, voided_at=?,
-             void_reason=?, updated_at=? WHERE id=?`,
+             void_reason=?, updated_at=? WHERE id=? AND tenant_id=?`,
         )
-        .run(p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id);
+        .run(p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id, this.tid());
       if (Number(res.changes) === 0) return false;
       this.writePurchaseLines(p);
       return true;
@@ -996,7 +1219,7 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
 
   async deletePurchase(id: string): Promise<boolean> {
-    const res = this.db.prepare('DELETE FROM purchases WHERE id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM purchases WHERE id = ? AND tenant_id = ?').run(id, this.tid());
     return Number(res.changes) > 0;
   }
 }

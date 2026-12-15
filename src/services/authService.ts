@@ -4,6 +4,10 @@ import { PASSWORD_MAX, PASSWORD_MIN, ROLES, type PublicUser, type Role, type Use
 import type { FieldErrors } from '../shared/types.ts';
 import { dummyHash, hashPassword, verifyPassword } from './passwords.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import { tenantContext } from '../tenancy/context.ts';
+import type { TenantRole } from '../shared/tenancy.ts';
+
+export const toTenantRole = (role: Role): TenantRole => (role === 'owner' ? 'owner' : role === 'manager' ? 'manager' : 'employee');
 
 export interface AuthDeps {
   store: AccountsStore;
@@ -226,6 +230,12 @@ export class AuthService {
     }
     next.updatedAt = this.now().toISOString();
     await this.store.updateUser(next);
+    // El rol en la empresa activa sigue al rol de la cuenta (la membresía manda en permisos).
+    const ctx = tenantContext();
+    const membership = await this.store.getMembership(ctx.tenantId, id);
+    if (membership) {
+      await this.store.upsertMembership({ ...membership, role: toTenantRole(next.role), updatedAt: next.updatedAt });
+    }
     // Un cambio de rol o una desactivación cierra sus sesiones: así el permiso nuevo se aplica ya.
     if (next.role !== user.role || !next.active) await this.store.deleteUserSessions(id);
     return ok(toPublic(next));
