@@ -355,7 +355,9 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     });
     add('POST', '/api/account/close', async (c) => {
       const body = (await readJson(c.req)) as { confirmName?: unknown } | null;
-      if (typeof body?.confirmName !== 'string' || body.confirmName.trim() !== c.auth!.tenant.name) {
+      const businessName = (await settings.get()).businessName;
+      if (typeof body?.confirmName !== 'string'
+        || ![c.auth!.tenant.name, businessName].includes(body.confirmName.trim())) {
         return json(c, 400, { error: 'Escribe el nombre exacto de la empresa para confirmar el cierre', code: 'confirm_name' });
       }
       const result = await auth.tenants.updateActive(

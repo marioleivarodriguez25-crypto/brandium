@@ -125,6 +125,10 @@ const ICONS = {
   trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6',
   close: 'M6 6l12 12M18 6L6 18',
   arrow: 'M5 12h14M13 6l6 6-6 6',
+  bell: 'M6 16v-5a6 6 0 0112 0v5l1.5 3h-15L6 16zm4 5a2 2 0 004 0',
+  help: 'M12 21a9 9 0 110-18 9 9 0 010 18zm-1.5-13.5A1.8 1.8 0 1112 11v1.5m0 4h.01',
+  user: 'M12 12a4 4 0 100-8 4 4 0 000 8zm-7 8a7 7 0 0114 0',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
 };
 
 export function icon(name, { size = 20, cls = 'nav-icon' } = {}) {
