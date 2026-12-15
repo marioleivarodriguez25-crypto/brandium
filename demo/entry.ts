@@ -55,7 +55,9 @@ const advisor = new AdvisorService({ repo, kitchen, purchasing, finance });
 // registro con verificación se puede probar copiando el enlace del log.
 const auth = new AuthService({
   store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}`,
-  mailer: new DevLogMailer(), appBaseUrl: '',
+  // Entorno explícito: el bundler puede sustituir process.env.NODE_ENV por
+  // «production» y el correo de desarrollo se negaría a construirse.
+  mailer: new DevLogMailer({ env: { NODE_ENV: 'development' } }), appBaseUrl: '',
 });
 // Facturación en la demo: planes visibles, pagos imposibles (sin claves de Stripe).
 const billing = new BillingService({
@@ -95,7 +97,12 @@ async function handle(method: string, url: string, headers: Record<string, strin
   return new Promise<Reply>((resolve, reject) => {
     const res = {
       statusCode: 200, headersSent: false, headers: {} as Record<string, string | string[]>,
-      writeHead(status: number, h: Record<string, string | string[]> = {}) { this.statusCode = status; this.headers = h; this.headersSent = true; return this; },
+      // La capa HTTP (S7) pone X-Request-Id con setHeader antes de responder:
+      // la respuesta simulada debe comportarse como la de Node, y writeHead
+      // fusiona con lo ya puesto en vez de pisarlo.
+      setHeader(name: string, value: string | string[]) { this.headers[name] = value; return this; },
+      getHeader(name: string) { return this.headers[name]; },
+      writeHead(status: number, h: Record<string, string | string[]> = {}) { this.statusCode = status; this.headers = { ...this.headers, ...h }; this.headersSent = true; return this; },
       end(payload?: string | Uint8Array) {
         const b = payload === undefined || payload === '' ? null : typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
         resolve({ status: this.statusCode, headers: this.headers, body: b });

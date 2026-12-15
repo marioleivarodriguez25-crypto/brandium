@@ -104,6 +104,7 @@ jobs:
           node demo/build.mjs "$RUNNER_TEMP/demo"
           test -s "$RUNNER_TEMP/demo/server.js"
           test -s "$RUNNER_TEMP/demo/page.html"
+          node scripts/demo-smoke.mjs "$RUNNER_TEMP/demo"
 
   security:
     name: Dependencias y secretos
