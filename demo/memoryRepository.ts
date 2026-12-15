@@ -485,6 +485,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 6; }
+  schemaVersion(): number { return 7; }
   close(): void { /* nada que cerrar */ }
 }
