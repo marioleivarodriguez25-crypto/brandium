@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Instalaciones reproducibles: `npm ci` exige package-lock.json y falla si no coincide con package.json.
+# Si aun no existe el lock, ejecuta el workflow "Generar package-lock" (ver docs/DEVELOPMENT.md).
+
+jobs:
+  verify:
+    name: Typecheck, build y pruebas
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+      - name: Instalar dependencias (reproducible)
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Comprobar que web/shared esta al dia
+        run: npm run check:generated
+      - name: Build (compilar el motor para el navegador)
+        run: npm run build
+      - name: Pruebas
+        run: npm test
+
+  demo:
+    name: La demo se construye
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+      - name: Instalar dependencias (reproducible)
+        run: npm ci --no-audit --no-fund
+      - name: Construir la demo
+        run: |
+          node demo/build.mjs "$RUNNER_TEMP/demo"
+          test -s "$RUNNER_TEMP/demo/server.js"
+          test -s "$RUNNER_TEMP/demo/page.html"
+
+  security:
+    name: Dependencias y secretos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+      - name: Escaneo de secretos
+        run: npm run scan:secrets
+      - name: Instalar dependencias (reproducible)
+        run: npm ci --no-audit --no-fund
+      - name: Auditoria de dependencias (vulnerabilidades altas o criticas)
+        run: npm audit --audit-level=high
+
+  dependency-review:
+    name: Revision de dependencias nuevas
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # Requiere activar "Dependency graph" en Settings > Code security del repositorio.
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high

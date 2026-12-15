@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#101820" />
+    <title>Brandium · Controla. Comprende. Rentabiliza.</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="auth" hidden></div>
+    <div class="app" id="app" hidden>
+      <aside class="sidebar" id="sidebar" aria-label="Navegación principal"></aside>
+      <div class="scrim" id="scrim" hidden></div>
+      <div class="main">
+        <header class="topbar">
+          <button class="icon-btn" id="menu-btn" type="button" aria-label="Abrir menú" aria-controls="sidebar" aria-expanded="false"></button>
+          <span class="topbar-brand">Brandium</span>
+        </header>
+        <main id="view" tabindex="-1" aria-live="polite"></main>
+      </div>
+    </div>
+    <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+    <noscript>Brandium necesita JavaScript para funcionar.</noscript>
+    <script type="module" src="/js/main.js"></script>
+  </body>
+</html>
