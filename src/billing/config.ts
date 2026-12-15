@@ -106,7 +106,7 @@ export function billingConfigFromEnv(env: Record<string, string | undefined>): B
     }
     annualPriceCents[plan] = intEnv(
       env, `BILLING_ANNUAL_PRICE_CENTS_${plan.toUpperCase()}`,
-      PLANS[plan].monthlyPriceCents * 10, 100, 10_000_000,
+      PLANS[plan].monthlyPriceCents * 12, 100, 10_000_000,
     );
   }
 

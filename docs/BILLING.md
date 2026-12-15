@@ -29,7 +29,7 @@ entitlements). Ningún otro sitio hardcodea precios.
 - Grupo no es comprable hasta activar `BILLING_GRUPO_PURCHASABLE=1` (cuando
   exista multilocal).
 - Anual configurable: precio mostrado por entorno
-  (`BILLING_ANNUAL_PRICE_CENTS_<PLAN>`, por defecto 10 × mensual) y Price ID
+  (`BILLING_ANNUAL_PRICE_CENTS_<PLAN>`, por defecto 12 × mensual, sin descuento) y Price ID
   anual por entorno. Sin Price ID anual, el botón anual aparece deshabilitado.
 
 ## Configuración (solo variables de entorno)
