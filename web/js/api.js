@@ -6,17 +6,30 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.fields = extra.errors ?? {};
+    this.code = extra.code ?? null;
     this.recipes = extra.recipes ?? [];
     this.items = extra.items ?? [];
   }
 }
 
+// CSRF (S3): la cookie brandium_csrf es legible a propósito; su valor viaja como
+// cabecera en las mutaciones. La sesión sigue en cookie HttpOnly: ningún token en
+// localStorage/sessionStorage.
+export function csrfToken() {
+  const m = /(?:^|;\s*)brandium_csrf=([^;]+)/.exec(document.cookie);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 async function request(method, path, body) {
   let res;
+  const csrf = method === 'GET' ? null : csrfToken();
   try {
     res = await fetch(path, {
       method,
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      headers: {
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(csrf ? { 'x-csrf-token': csrf } : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -41,7 +54,12 @@ async function request(method, path, body) {
 async function upload(path, file) {
   let res;
   try {
-    res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+    const csrf = csrfToken();
+    res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', ...(csrf ? { 'x-csrf-token': csrf } : {}) },
+      body: file,
+    });
   } catch {
     throw new ApiError(0, 'No se pudo conectar con el servidor.');
   }
@@ -117,7 +135,15 @@ export const api = {
   authStatus: () => request('GET', '/api/auth/status'),
   login: (body) => request('POST', '/api/auth/login', body),
   setup: (body) => request('POST', '/api/auth/setup', body),
+  register: (body) => request('POST', '/api/auth/register', body),
+  verifyEmail: (token) => request('POST', '/api/auth/verify-email', { token }),
+  resendVerification: (email) => request('POST', '/api/auth/resend-verification', { email }),
+  forgotPassword: (email) => request('POST', '/api/auth/forgot-password', { email }),
+  resetPassword: (token, newPassword) => request('POST', '/api/auth/reset-password', { token, newPassword }),
   logout: () => request('POST', '/api/auth/logout', {}),
+  logoutAll: () => request('POST', '/api/auth/logout-all', {}),
+  sessions: () => request('GET', '/api/auth/sessions'),
+  revokeSession: (id) => request('DELETE', `/api/auth/sessions/${id}`),
   changePassword: (body) => request('POST', '/api/auth/password', body),
   settings: () => request('GET', '/api/settings'),
   saveSettings: (body) => request('PUT', '/api/settings', body),

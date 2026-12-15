@@ -203,7 +203,10 @@ async function boot() {
     document.getElementById('auth').replaceChildren(h('div', { class: 'auth-screen' }, h('div', { class: 'auth-card' }, h('h1', { class: 'auth-title' }, 'No se pudo conectar'), h('p', { class: 'muted' }, e.message), h('button', { class: 'btn btn-primary', type: 'button', onClick: () => location.reload() }, 'Reintentar'))));
     return;
   }
-  if (st.user) {
+  // Los enlaces de correo (verificar/restablecer) abren su pantalla aunque haya
+  // sesión de otra cuenta en este navegador.
+  const authLink = /^#\/(verify-email|reset-password)(\?|$)/.test(location.hash);
+  if (st.user && !authLink) {
     setSession(st);
     await refreshSettings();
     return startApp();
