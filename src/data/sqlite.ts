@@ -8,7 +8,7 @@ import type {
 import type { UnitCode } from '../shared/engine/units.ts';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import type {
@@ -23,7 +23,7 @@ import type { BillingInterval, PlanId, SubscriptionStatus } from '../shared/bill
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -367,6 +367,25 @@ CREATE TABLE IF NOT EXISTS billing_trials (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_trials_email ON billing_trials(email_hash);
 `;
+/** Migración v7 (S5): notificaciones persistentes por empresa. Sin RLS en SQLite:
+ *  el aislamiento lo aplican las consultas acotadas por tenant_id. En PostgreSQL
+ *  manda la migración 0005 con RLS + FORCE. */
+const MIGRATION_V7_TABLES = `
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  dedupe_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('finance','food_cost','inventory','subscription','invitation','admin')),
+  severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info','warn','bad')),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  link TEXT,
+  read_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (tenant_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_tenant_created ON notifications(tenant_id, created_at DESC);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -528,6 +547,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         seed.run('profesional', 'Profesional', 7900, 'eur', 1, 5, 1, now);
         seed.run('grupo', 'Grupo', 9900, 'eur', 3, null, 0, now);
         this.db.exec('PRAGMA user_version = 6');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 7) {
+      if (version >= 1) this.backupBeforeMigration(path, 7);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V7_TABLES);
+        this.db.exec('PRAGMA user_version = 7');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -818,6 +849,35 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async clearAuthEvents(keyHash: string): Promise<void> {
     this.db.prepare('DELETE FROM auth_events WHERE key = ?').run(keyHash);
+  }
+
+  // ───── Notificaciones persistentes (S5) ─────
+  async createNotification(n: NotificationRecord): Promise<boolean> {
+    const r = this.db.prepare(
+      `INSERT OR IGNORE INTO notifications (id, tenant_id, dedupe_key, kind, severity, title, body, link, read_at, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    ).run(n.id, this.tid(), n.dedupeKey, n.kind, n.severity, n.title, n.body, n.link, n.readAt, n.createdAt);
+    return Number(r.changes) > 0;
+  }
+  async listNotifications(limit: number): Promise<NotificationRecord[]> {
+    return (this.db.prepare('SELECT * FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT ?')
+      .all(this.tid(), limit) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, dedupeKey: r.dedupe_key as string,
+      kind: r.kind as NotificationRecord['kind'], severity: r.severity as NotificationRecord['severity'],
+      title: r.title as string, body: r.body as string, link: (r.link as string | null) ?? null,
+      readAt: (r.read_at as string | null) ?? null, createdAt: r.created_at as string,
+    }));
+  }
+  async countUnreadNotifications(): Promise<number> {
+    return (this.db.prepare('SELECT count(*) AS n FROM notifications WHERE tenant_id = ? AND read_at IS NULL').get(this.tid()) as { n: number }).n;
+  }
+  async markNotificationRead(id: string, readAt: string): Promise<boolean> {
+    const r = this.db.prepare('UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND tenant_id = ?').run(readAt, id, this.tid());
+    return Number(r.changes) > 0;
+  }
+  async markAllNotificationsRead(readAt: string): Promise<number> {
+    const r = this.db.prepare('UPDATE notifications SET read_at = ? WHERE tenant_id = ? AND read_at IS NULL').run(readAt, this.tid());
+    return Number(r.changes);
   }
 
   async getSettings(): Promise<Record<string, string>> {

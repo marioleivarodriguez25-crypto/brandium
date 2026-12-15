@@ -220,9 +220,11 @@ describe('S4 planes y configuración', () => {
     assert.equal(PLANS.profesional.limits.maxUsers, 5);
     assert.equal(PLANS.grupo.limits.maxUsers, null);
     assert.equal(PLANS.grupo.limits.maxLocations, 3);
-    // Lo que aún no existe: incluido en el plan pero no disponible.
+    // Notificaciones: implementadas en S5 (incluidas y disponibles en Profesional/Grupo).
     assert.equal(PLANS.profesional.entitlements.notifications.included, true);
-    assert.equal(PLANS.profesional.entitlements.notifications.available, false);
+    assert.equal(PLANS.profesional.entitlements.notifications.available, true);
+    assert.equal(PLANS.esencial.entitlements.notifications.included, false);
+    // Lo que aún no existe: incluido en el plan pero no disponible.
     assert.equal(PLANS.grupo.entitlements.ocr.available, false);
     assert.equal(PLANS.profesional.entitlements.reports.available, true);
     assert.equal(PLANS.esencial.entitlements.reports.included, false);

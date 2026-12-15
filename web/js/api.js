@@ -70,7 +70,18 @@ async function upload(path, file) {
 }
 
 export const api = {
-  dashboard: () => request('GET', '/api/dashboard'),
+  dashboard: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/dashboard${q.size ? `?${q}` : ''}`);
+  },
+  // Experiencia SaaS (S5): onboarding, notificaciones y cuenta
+  onboarding: () => request('GET', '/api/onboarding'),
+  saveOnboarding: (body) => request('PUT', '/api/onboarding', body),
+  notifications: (limit) => request('GET', `/api/notifications${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
+  markNotificationRead: (id) => request('POST', `/api/notifications/${encodeURIComponent(id)}/read`, {}),
+  markAllNotificationsRead: () => request('POST', '/api/notifications/read-all', {}),
+  updateProfile: (name) => request('PUT', '/api/auth/profile', { name }),
+  closeAccount: (confirmName) => request('POST', '/api/account/close', { confirmName }),
   ingredients: () => request('GET', '/api/ingredients'),
   createIngredient: (body) => request('POST', '/api/ingredients', body),
   priceHistory: (id) => request('GET', `/api/ingredients/${id}/history`),

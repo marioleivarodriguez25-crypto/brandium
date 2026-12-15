@@ -7,6 +7,10 @@ import { fail, ok, type ServiceResult } from './result.ts';
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_PATTERN = /^[0-9+\-().\s]+$/;
 export const VAT_CHOICES = ['0', '4', '10', '21'];
+export const ESTABLISHMENT_TYPES = ['', 'restaurante', 'bar', 'cafeteria', 'bar-restaurante', 'cocina-central', 'otro'];
+export const SERVICE_TYPES = ['', 'mesa', 'barra', 'delivery', 'takeaway', 'mixto'];
+export const FISCAL_REGIMES = ['', 'general', 'simplificado', 'recargo-equivalencia', 'otro'];
+export const COST_PREFERENCES = ['', 'food-cost', 'prime-cost', 'margen', 'resultado'];
 
 export function validateSettings(input: unknown): { ok: true; value: BusinessSettings } | { ok: false; errors: FieldErrors } {
   if (!isRecord(input)) return { ok: false, errors: { _: 'Datos no válidos' } };
@@ -38,8 +42,40 @@ export function validateSettings(input: unknown): { ok: true; value: BusinessSet
     monthlyIncomeTarget = v === '' ? null : v;
   }
 
+  // Perfil del establecimiento (S5): todo opcional salvo valores por defecto seguros;
+  // el onboarding puede pausarse sin obligar a rellenar datos no imprescindibles.
+  const choice = (key: string, label: string, allowed: string[], fallback = ''): string => {
+    const v = input[key];
+    if (v === undefined || v === null || v === '') return fallback;
+    if (typeof v !== 'string' || !allowed.includes(v)) { errors[key] = `${label} no es válido`; return fallback; }
+    return v;
+  };
+  const establishmentType = choice('establishmentType', 'El tipo de establecimiento', ESTABLISHMENT_TYPES);
+  const serviceType = choice('serviceType', 'El tipo de servicio', SERVICE_TYPES);
+  const fiscalRegime = choice('fiscalRegime', 'El régimen fiscal', FISCAL_REGIMES);
+  const costPreferences = choice('costPreferences', 'La preferencia de costes', COST_PREFERENCES);
+  const countryRaw = text(input, 'country', 'El país', 2, errors, false).toUpperCase();
+  const country = countryRaw || 'ES';
+  if (!/^[A-Z]{2}$/.test(country)) errors.country = 'El país debe ser un código de 2 letras (p. ej. ES)';
+  const currencyRaw = text(input, 'currency', 'La moneda', 3, errors, false).toUpperCase();
+  const currency = currencyRaw || 'EUR';
+  if (!/^[A-Z]{3}$/.test(currency)) errors.currency = 'La moneda debe ser un código de 3 letras (p. ej. EUR)';
+  const timezone = text(input, 'timezone', 'La zona horaria', 64, errors, false) || 'Europe/Madrid';
+  try { new Intl.DateTimeFormat('es-ES', { timeZone: timezone }); }
+  catch { errors.timezone = 'La zona horaria no es válida (p. ej. Europe/Madrid)'; }
+  const count = (key: string, label: string, max: number, fallback = ''): string => {
+    const v = input[key];
+    if (v === undefined || v === null || v === '') return fallback;
+    const n = typeof v === 'number' ? v : Number(v);
+    if (!Number.isInteger(n) || n < 0 || n > max) { errors[key] = `${label} debe ser un número entero entre 0 y ${max}`; return fallback; }
+    return String(n);
+  };
+  const employeesCount = count('employeesCount', 'El número de empleados', 100000);
+  const locationsCount = count('locationsCount', 'El número de establecimientos', 1000, '1');
+
   if (Object.keys(errors).length) return { ok: false, errors };
-  return { ok: true, value: { businessName, legalName, taxId, address, phone, email, defaultVatPct, defaultTargetFoodCostPct, monthlyIncomeTarget } };
+  return { ok: true, value: { businessName, legalName, taxId, address, phone, email, defaultVatPct, defaultTargetFoodCostPct, monthlyIncomeTarget,
+    establishmentType, country, currency, timezone, employeesCount, locationsCount, serviceType, fiscalRegime, costPreferences } };
 }
 
 /** Datos del negocio y objetivos. Los valores por defecto alimentan los formularios; no reescriben datos existentes. */

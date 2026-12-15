@@ -12,9 +12,12 @@ import * as ai from './pages/ai.js';
 import * as purchaseEditor from './pages/purchaseEditor.js';
 import * as suppliers from './pages/suppliersTab.js';
 import * as settings from './pages/settings.js';
+import * as onboarding from './pages/onboarding.js';
+import * as help from './pages/help.js';
+import * as notifications from './pages/notifications.js';
 import { showAuth } from './pages/auth.js';
 import { api } from './api.js';
-import { TENANT_ROLE_LABELS, refreshSettings, session, setSession } from './session.js';
+import { TENANT_ROLE_LABELS, canTenant, refreshSettings, session, setSession } from './session.js';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', href: '#/' },
@@ -24,27 +27,32 @@ const NAV = [
   { id: 'purchases', label: 'Compras y proveedores', icon: 'purchases', href: '#/purchases/orders' },
   { id: 'reports', label: 'Informes', icon: 'reports', href: '#/reports' },
   { id: 'ai', label: 'Brandium AI', icon: 'ai', href: '#/ai' },
+  { id: 'notifications', label: 'Notificaciones', icon: 'bell', href: '#/notifications' },
+  { id: 'help', label: 'Ayuda', icon: 'help', href: '#/help' },
   { id: 'settings', label: 'Configuración', icon: 'settings', href: '#/settings/business' },
 ];
 
 const ROUTES = [
-  { pattern: /^\/?$/, nav: 'dashboard', page: (c) => dashboard.mount(c) },
+  { pattern: /^\/?$/, nav: 'dashboard', title: 'Dashboard', page: (c) => dashboard.mount(c) },
+  { pattern: /^\/onboarding\/?$/, nav: null, title: 'Configuración inicial', page: (c) => onboarding.mount(c) },
+  { pattern: /^\/notifications\/?$/, nav: 'notifications', title: 'Notificaciones', page: (c) => notifications.mount(c) },
+  { pattern: /^\/help\/?$/, nav: 'help', title: 'Ayuda', page: (c) => help.mount(c) },
   { pattern: /^\/kitchen\/?$/, redirect: '#/kitchen/recipes' },
-  { pattern: /^\/kitchen\/recipes\/new$/, nav: 'kitchen', page: (c) => recipeEditor.mount(c, { id: null }) },
-  { pattern: /^\/kitchen\/recipes\/([0-9a-f-]{36})$/, nav: 'kitchen', page: (c, m) => recipeEditor.mount(c, { id: m[1] }) },
-  { pattern: /^\/kitchen\/(recipes|ingredients|profitability)$/, nav: 'kitchen', page: (c, m) => kitchen.mount(c, m[1]) },
-  { pattern: /^\/inventory\/?$/, nav: 'inventory', page: (c) => inventory.mount(c) },
+  { pattern: /^\/kitchen\/recipes\/new$/, nav: 'kitchen', title: 'Nueva receta', page: (c) => recipeEditor.mount(c, { id: null }) },
+  { pattern: /^\/kitchen\/recipes\/([0-9a-f-]{36})$/, nav: 'kitchen', title: 'Receta', page: (c, m) => recipeEditor.mount(c, { id: m[1] }) },
+  { pattern: /^\/kitchen\/(recipes|ingredients|profitability)$/, nav: 'kitchen', title: 'Brandium Kitchen', page: (c, m) => kitchen.mount(c, m[1]) },
+  { pattern: /^\/inventory\/?$/, nav: 'inventory', title: 'Inventario', page: (c) => inventory.mount(c) },
   { pattern: /^\/purchases\/?$/, redirect: '#/purchases/orders' },
-  { pattern: /^\/purchases\/orders\/new$/, nav: 'purchases', page: (c) => purchaseEditor.mount(c, { id: null }) },
-  { pattern: /^\/purchases\/orders\/([0-9a-f-]{36})$/, nav: 'purchases', page: (c, m) => purchaseEditor.mount(c, { id: m[1] }) },
-  { pattern: /^\/purchases\/suppliers\/([0-9a-f-]{36})$/, nav: 'purchases', page: (c, m) => suppliers.mountDetail(c, { id: m[1] }) },
-  { pattern: /^\/purchases\/(orders|suppliers|compare)$/, nav: 'purchases', page: (c, m) => purchases.mount(c, m[1]) },
+  { pattern: /^\/purchases\/orders\/new$/, nav: 'purchases', title: 'Nueva compra', page: (c) => purchaseEditor.mount(c, { id: null }) },
+  { pattern: /^\/purchases\/orders\/([0-9a-f-]{36})$/, nav: 'purchases', title: 'Compra', page: (c, m) => purchaseEditor.mount(c, { id: m[1] }) },
+  { pattern: /^\/purchases\/suppliers\/([0-9a-f-]{36})$/, nav: 'purchases', title: 'Proveedor', page: (c, m) => suppliers.mountDetail(c, { id: m[1] }) },
+  { pattern: /^\/purchases\/(orders|suppliers|compare)$/, nav: 'purchases', title: 'Compras y proveedores', page: (c, m) => purchases.mount(c, m[1]) },
   { pattern: /^\/finance\/?$/, redirect: '#/finance/summary' },
-  { pattern: /^\/finance\/(summary|entries)$/, nav: 'finance', page: (c, m) => finance.mount(c, m[1]) },
-  { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', page: (c, m) => reports.mount(c, m[1]) },
-  { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', page: (c, m) => ai.mount(c, m[1]) },
+  { pattern: /^\/finance\/(summary|entries)$/, nav: 'finance', title: 'Finanzas', page: (c, m) => finance.mount(c, m[1]) },
+  { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', title: 'Informes', page: (c, m) => reports.mount(c, m[1]) },
+  { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', title: 'Brandium AI', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },
-  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup)$/, nav: 'settings', page: (c, m) => settings.mount(c, m[1]) },
+  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup)$/, nav: 'settings', title: 'Configuración', page: (c, m) => settings.mount(c, m[1]) },
 ];
 
 const sidebar = document.getElementById('sidebar');
@@ -52,6 +60,40 @@ const scrim = document.getElementById('scrim');
 const menuBtn = document.getElementById('menu-btn');
 const view = document.getElementById('view');
 menuBtn.append(icon('menu', { cls: '' }));
+
+// Contador de notificaciones sin leer: se carga al arrancar y al navegar
+// (con una pausa mínima entre cargas), nunca con polling agresivo. Fail-open:
+// si la petición falla, el badge simplemente no aparece.
+let unreadCount = 0;
+let lastUnreadFetch = 0;
+
+function patchUnreadBadge() {
+  const item = sidebar.querySelector('[data-nav="notifications"]');
+  if (!item) return;
+  item.querySelector('.nav-badge')?.remove();
+  if (unreadCount > 0) {
+    item.append(h('span', { class: 'nav-badge', 'aria-label': `${unreadCount} sin leer` }, unreadCount > 99 ? '99+' : String(unreadCount)));
+  }
+  item.setAttribute('aria-label', unreadCount > 0 ? `Notificaciones, ${unreadCount} sin leer` : 'Notificaciones');
+}
+
+async function refreshUnread(force = false) {
+  if (!session.user) return;
+  const now = Date.now();
+  if (!force && now - lastUnreadFetch < 10000) return;
+  lastUnreadFetch = now;
+  try {
+    const res = await api.notifications(1);
+    unreadCount = res?.unread ?? 0;
+    patchUnreadBadge();
+  } catch { /* fail-open: sin badge */ }
+}
+
+window.addEventListener('brandium:notifications', (e) => {
+  unreadCount = e.detail?.unread ?? 0;
+  lastUnreadFetch = Date.now();
+  patchUnreadBadge();
+});
 
 function renderSidebar(activeId) {
   clear(sidebar);
@@ -61,12 +103,17 @@ function renderSidebar(activeId) {
       'nav',
       { class: 'nav' },
       NAV.map((n) =>
-        h('a', { class: 'nav-item', href: n.href, 'aria-current': n.id === activeId ? 'page' : null, title: n.label, onClick: closeMenu }, icon(n.icon), h('span', { class: 'nav-label' }, n.label), n.soon ? h('span', { class: 'nav-soon' }, 'Pronto') : null),
+        h('a', { class: 'nav-item', href: n.href, 'data-nav': n.id, 'aria-current': n.id === activeId ? 'page' : null, title: n.label, onClick: closeMenu },
+          icon(n.icon), h('span', { class: 'nav-label' }, n.label),
+          n.id === 'notifications' && unreadCount > 0
+            ? h('span', { class: 'nav-badge', 'aria-label': `${unreadCount} sin leer` }, unreadCount > 99 ? '99+' : String(unreadCount))
+            : null,
+          n.soon ? h('span', { class: 'nav-soon' }, 'Pronto') : null),
       ),
     ),
     session.user
       ? h('div', { class: 'sidebar-foot user-chip' },
-          session.tenant ? h('div', { class: 'user-name' }, session.tenant.name) : null,
+          session.tenant ? h('div', { class: 'user-name tenant-name', title: session.tenant.name }, session.tenant.name) : null,
           session.memberships.length > 1
             ? h('select', {
                 class: 'input tenant-select', 'aria-label': 'Empresa activa',
@@ -76,9 +123,9 @@ function renderSidebar(activeId) {
                 },
               }, session.memberships.map((m) => h('option', { value: m.tenant.id, selected: m.tenant.id === session.tenant?.id ? true : null }, m.tenant.name)))
             : null,
-          h('div', { class: 'user-name' }, session.user.name),
+          h('a', { class: 'user-name user-link', href: '#/settings/account', title: 'Mi cuenta', onClick: closeMenu }, icon('user', { size: 14, cls: '' }), h('span', { class: 'user-name-text' }, session.user.name)),
           h('div', { class: 'user-role' }, TENANT_ROLE_LABELS[session.tenantRole] ?? session.user.role),
-          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onClick: logout }, 'Cerrar sesión'))
+          h('button', { class: 'btn btn-sm btn-ghost logout-btn', type: 'button', title: 'Cerrar sesión', 'aria-label': 'Cerrar sesión', onClick: logout }, icon('arrow', { size: 14, cls: '' }), h('span', { class: 'btn-label' }, 'Cerrar sesión')))
       : h('div', { class: 'sidebar-foot' }, 'Fase 7 · Configuración'),
   );
 }
@@ -129,10 +176,12 @@ function render() {
     controller = route.page(container, m) ?? null;
     window.scrollTo(0, 0);
     view.focus({ preventScroll: true });
-    document.title = 'Brandium · Controla. Comprende. Rentabiliza.';
+    document.title = route.title ? `Brandium · ${route.title}` : 'Brandium · Controla. Comprende. Rentabiliza.';
+    refreshUnread();
     return;
   }
   currentHash = location.hash;
+  document.title = 'Brandium · Página no encontrada';
   renderSidebar(null);
   controller = null;
   view.replaceChildren(h('div', { class: 'empty' }, h('h2', null, 'Página no encontrada'), h('p', null, 'La dirección no existe en Brandium.'), h('a', { class: 'btn btn-primary', href: '#/' }, 'Ir al Dashboard')));
@@ -191,6 +240,32 @@ function startApp() {
   document.getElementById('app').hidden = false;
   started = true;
   render();
+  refreshUnread(true);
+  onboardingGate();
+}
+
+/**
+ * Tras iniciar sesión, si la configuración inicial está pendiente o a medias y
+ * el rol puede completarla (propietario/administrador), se abre una sola vez
+ * por sesión de navegador. Nunca atrapa: si el usuario navega fuera, no se
+ * vuelve a forzar en esta sesión. Fail-open ante cualquier error.
+ */
+async function onboardingGate() {
+  if (!session.user || !canTenant('admin')) return;
+  if (currentPath() === '/onboarding') return;
+  const key = `brandium:onboarding-gate:${session.tenant?.id ?? 'default'}`;
+  try {
+    if (sessionStorage.getItem(key)) return;
+  } catch { /* sin almacenamiento: se sigue sin forzar */ return; }
+  let state;
+  try {
+    state = await api.onboarding();
+  } catch {
+    return; // fail-open (404 en servidores sin S5, red, etc.)
+  }
+  if (state?.status !== 'pending' && state?.status !== 'in_progress') return;
+  try { sessionStorage.setItem(key, '1'); } catch { /* sin almacenamiento */ }
+  if (currentPath() !== '/onboarding') location.hash = '#/onboarding';
 }
 
 async function boot() {

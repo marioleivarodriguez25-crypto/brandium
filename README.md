@@ -145,9 +145,9 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 
 Planes aprobados el 15 dic 2026, sin IVA: **Esencial 49 €/mes** (1 local, 2 usuarios), **Profesional 79 €/mes**
 (el plan a empujar; 1 local, 5 usuarios, informes y Brandium AI) y **Grupo 99 €/mes** (hasta 3 locales,
-usuarios ilimitados; en lista de espera hasta que exista multilocal). Notificaciones, fianzas, importación
+usuarios ilimitados; en lista de espera hasta que exista multilocal). Fianzas, importación
 CSV de ventas, multilocal y OCR están preparados como entitlements «próximamente», no se anuncian como
-disponibles. Fuente única de precios/límites: `src/shared/billing.ts`.
+disponibles (las notificaciones ya existen desde S5). Fuente única de precios/límites: `src/shared/billing.ts`.
 
 Stripe Billing con el SDK oficial, **solo modo test** y solo por variables de entorno
 (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_*`): sin claves no se cobra nada y el panel
@@ -157,6 +157,17 @@ prueba gratuita configurable (`TRIAL_DAYS`) y webhooks firmados idempotentes que
 de pago. Detalle completo, incluidos los pasos que faltan para probar contra Stripe Test Mode real, en
 `docs/BILLING.md`. Pruebas en `tests/billing-s4.test.ts` y `tests/billing.postgres.test.ts`.
 
+## Experiencia SaaS (S5 · onboarding, dashboard y notificaciones)
+
+Onboarding en 6 pasos pausable y reanudable con progreso persistente por empresa, dashboard
+financiero con periodos y solo datos reales del tenant (estados vacíos honestos), centro de
+cuenta (perfil, miembros, facturación/portal Stripe, seguridad, sesiones y cierre de empresa
+solo propietario), ayuda con guías/FAQ sin canales de soporte inventados y notificaciones
+persistentes leído/no leído aisladas por empresa que solo nacen de hechos reales (stock, Food
+Cost, precios, finanzas, suscripción, invitaciones). Migración PostgreSQL `0005_experience.sql`
+con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
+`tests/experience-s5.test.ts` y `tests/experience.postgres.test.ts`.
+
 ## Límites conocidos
 
 Fase 7:
@@ -165,7 +176,7 @@ Fase 7:
 - La restauración exige **reiniciar el servidor**; no se hace en caliente. Los usuarios y el registro vuelven al estado de la copia.
 - Los movimientos de inventario siguen sin guardar el usuario en su campo `actor`: quién los hizo consta en el registro de actividad, no en el libro.
 - Para el rol "solo lectura" la interfaz oculta los botones de edición, pero la garantía real es el servidor (responde 403).
-- No hay categorías personalizadas, suscripción, notificaciones ni inicio de sesión con terceros: no hay servicios externos que los respalden.
+- No hay categorías personalizadas ni inicio de sesión con terceros: no hay servicios externos que los respalden.
 - El registro de actividad no tiene purga ni exportación.
 
 Fase 3:

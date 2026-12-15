@@ -1,4 +1,4 @@
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../shared/tenancy.ts';
 
 /**
@@ -67,6 +67,14 @@ export interface AccountsStore {
   pruneAuthEvents(beforeIso: string): Promise<void>;
   /** Borra los eventos de una clave (p. ej. fallos de login tras entrar bien). */
   clearAuthEvents(keyHash: string): Promise<void>;
+
+  // ───── Notificaciones persistentes por empresa (S5) ─────
+  /** Inserta si no existe ya una con esa dedupeKey en la empresa activa. True si se creó. */
+  createNotification(n: NotificationRecord): Promise<boolean>;
+  listNotifications(limit: number): Promise<NotificationRecord[]>;
+  countUnreadNotifications(): Promise<number>;
+  markNotificationRead(id: string, readAt: string): Promise<boolean>;
+  markAllNotificationsRead(readAt: string): Promise<number>;
 
   getSettings(): Promise<Record<string, string>>;
   setSettings(values: Record<string, string>, updatedAt: string): Promise<void>;

@@ -90,6 +90,16 @@ export interface BusinessSettings {
   defaultTargetFoodCostPct: string;
   /** Objetivo de ingresos mensuales sin IVA (opcional). */
   monthlyIncomeTarget: string | null;
+  // ───── Perfil del establecimiento (S5, onboarding y configuración) ─────
+  establishmentType: string;
+  country: string;
+  currency: string;
+  timezone: string;
+  employeesCount: string;
+  locationsCount: string;
+  serviceType: string;
+  fiscalRegime: string;
+  costPreferences: string;
 }
 
 export const DEFAULT_SETTINGS: BusinessSettings = {
@@ -102,7 +112,33 @@ export const DEFAULT_SETTINGS: BusinessSettings = {
   defaultVatPct: '10',
   defaultTargetFoodCostPct: '30',
   monthlyIncomeTarget: null,
+  establishmentType: '',
+  country: 'ES',
+  currency: 'EUR',
+  timezone: 'Europe/Madrid',
+  employeesCount: '',
+  locationsCount: '1',
+  serviceType: '',
+  fiscalRegime: '',
+  costPreferences: '',
 };
 
 export const PASSWORD_MIN = 10;
 export const PASSWORD_MAX = 200;
+
+/** Notificación persistente de una empresa (S5). Solo nace de hechos reales del tenant. */
+export type NotificationKind = 'finance' | 'food_cost' | 'inventory' | 'subscription' | 'invitation' | 'admin';
+export interface NotificationRecord {
+  id: string;
+  tenantId: string;
+  /** Clave de deduplicación dentro de la empresa: el mismo hecho no se notifica dos veces. */
+  dedupeKey: string;
+  kind: NotificationKind;
+  severity: 'info' | 'warn' | 'bad';
+  title: string;
+  body: string;
+  /** Ruta interna (hash) a la que lleva la notificación, o null. */
+  link: string | null;
+  readAt: string | null;
+  createdAt: string;
+}
