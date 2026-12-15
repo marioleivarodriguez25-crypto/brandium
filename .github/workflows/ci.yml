@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.13'
+          node-version: '22.18'
           cache: npm
       - name: Instalar dependencias (reproducible)
         run: npm ci --no-audit --no-fund
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.13'
+          node-version: '22.18'
           cache: npm
       - name: Instalar dependencias (reproducible)
         run: npm ci --no-audit --no-fund
@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.13'
+          node-version: '22.18'
           cache: npm
       - name: Escaneo de secretos
         run: npm run scan:secrets
