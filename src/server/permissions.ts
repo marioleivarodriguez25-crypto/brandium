@@ -53,6 +53,10 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/privacy/incidents' || path.startsWith('/api/privacy/incidents/')) return 'privacy:manage';
   if (path.startsWith('/api/privacy/requests/') && method !== 'GET') return 'privacy:manage';
   if (path === '/api/privacy' || path.startsWith('/api/privacy/')) return 'authenticated';
+  // Beta privada (S8): enviar/ver el propio feedback y las métricas de la empresa,
+  // cualquier miembro; gestionar estados/prioridades, propietario/admin.
+  if (path.startsWith('/api/beta/feedback/') && method !== 'GET') return 'beta:manage';
+  if (path === '/api/beta' || path.startsWith('/api/beta/')) return 'authenticated';
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

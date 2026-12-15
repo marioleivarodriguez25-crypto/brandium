@@ -65,7 +65,7 @@ function setup(seed = true) {
 }
 
 test('esquema SQLite v8 con tablas de privacidad', () => {
-  assert.equal(SCHEMA_VERSION, 8);
+  assert.equal(SCHEMA_VERSION, 9);
 });
 
 test('documentos: borradores versionados, aceptación separada e idempotente', async () => {

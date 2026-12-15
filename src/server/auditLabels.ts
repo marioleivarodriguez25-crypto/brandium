@@ -2,7 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
-  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta',
+  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -22,6 +22,7 @@ export function describeRequest(method: string, segments: string[]): { action: s
   if (area === 'onboarding') return { action: 'Avanzar en la configuración inicial', entity };
   if (area === 'notifications') return { action: tail === 'read-all' ? 'Marcar todas las notificaciones como leídas' : 'Marcar notificación como leída', entity };
   if (area === 'account') return { action: 'Cerrar la empresa', entity };
+  if (area === 'beta') return { action: method === 'POST' ? 'Enviar comentario de la beta' : 'Gestionar comentario de la beta', entity };
   if (area === 'privacy') {
     const actions: Record<string, string> = {
       accept: 'Aceptar documento legal', 'cookie-preferences': 'Guardar preferencias de cookies',

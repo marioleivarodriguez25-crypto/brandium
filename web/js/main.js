@@ -15,6 +15,7 @@ import * as settings from './pages/settings.js';
 import * as onboarding from './pages/onboarding.js';
 import * as help from './pages/help.js';
 import * as notifications from './pages/notifications.js';
+import * as beta from './pages/beta.js';
 import { showAuth } from './pages/auth.js';
 import { api } from './api.js';
 import { TENANT_ROLE_LABELS, canTenant, refreshSettings, session, setSession } from './session.js';
@@ -28,6 +29,7 @@ const NAV = [
   { id: 'reports', label: 'Informes', icon: 'reports', href: '#/reports' },
   { id: 'ai', label: 'Brandium AI', icon: 'ai', href: '#/ai' },
   { id: 'notifications', label: 'Notificaciones', icon: 'bell', href: '#/notifications' },
+  { id: 'beta', label: 'Beta y opiniones', icon: 'help', href: '#/beta' },
   { id: 'help', label: 'Ayuda', icon: 'help', href: '#/help' },
   { id: 'settings', label: 'Configuración', icon: 'settings', href: '#/settings/business' },
 ];
@@ -37,6 +39,7 @@ const ROUTES = [
   { pattern: /^\/onboarding\/?$/, nav: null, title: 'Configuración inicial', page: (c) => onboarding.mount(c) },
   { pattern: /^\/notifications\/?$/, nav: 'notifications', title: 'Notificaciones', page: (c) => notifications.mount(c) },
   { pattern: /^\/help\/?$/, nav: 'help', title: 'Ayuda', page: (c) => help.mount(c) },
+  { pattern: /^\/beta\/?$/, nav: 'beta', title: 'Beta y opiniones', page: (c) => beta.mount(c) },
   { pattern: /^\/kitchen\/?$/, redirect: '#/kitchen/recipes' },
   { pattern: /^\/kitchen\/recipes\/new$/, nav: 'kitchen', title: 'Nueva receta', page: (c) => recipeEditor.mount(c, { id: null }) },
   { pattern: /^\/kitchen\/recipes\/([0-9a-f-]{36})$/, nav: 'kitchen', title: 'Receta', page: (c, m) => recipeEditor.mount(c, { id: m[1] }) },

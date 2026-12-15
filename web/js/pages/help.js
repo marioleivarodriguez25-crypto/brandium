@@ -31,7 +31,8 @@ export function mount(container) {
         h('a', { class: 'btn btn-sm', href: '#/onboarding' }, 'Configuración inicial'),
         h('a', { class: 'btn btn-sm', href: '#/notifications' }, 'Notificaciones'),
         h('a', { class: 'btn btn-sm', href: '#/settings/account' }, 'Mi cuenta'),
-        h('a', { class: 'btn btn-sm', href: '#/settings/billing' }, 'Facturación y planes')),
+        h('a', { class: 'btn btn-sm', href: '#/settings/billing' }, 'Facturación y planes'),
+        h('a', { class: 'btn btn-sm', href: '#/beta' }, 'Beta y opiniones')),
 
       h('div', { class: 'grid grid-2' },
         guide('Dashboard', '#/', 'Ir al Dashboard',
@@ -117,7 +118,7 @@ export function mount(container) {
         h('h2', { class: 'panel-title' }, 'Contacto y soporte'),
         h('p', { class: 'muted help-text' },
           'El soporte de Brandium es por correo electrónico, con el nivel que incluya tu plan (soporte por correo o prioritario). ',
-          'Puedes ver el nivel de tu plan en ',
+          'Si estás en la beta privada, deja tu comentario en «Beta y opiniones»: queda registrado con prioridad y estado. Puedes ver el nivel de tu plan en ',
           h('a', { href: '#/settings/billing' }, 'Configuración → Facturación'),
           '. Antes de escribir, echa un vistazo a las preguntas frecuentes: la mayoría de dudas de arranque están resueltas ahí.'))),
   );

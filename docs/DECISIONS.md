@@ -124,3 +124,19 @@ SQLite v8 y memoria de demo; permisos `privacy:manage`/`privacy:export`. **Conse
 cumplimiento RGPD sigue pendiente de identidad legal completa, proveedores contratados con DPA,
 plazos de conservación aprobados, decisión DPO/EIPD y revisión jurídica de los cuatro textos
 (detalle y listas A-D en `docs/PRIVACY.md`).
+
+## ADR-019 · Beta privada: feedback por empresa y activación medible (S8)
+**Contexto:** antes de una beta con establecimientos reales hace falta recoger feedback clasificado
+y saber si un piloto usa Brandium de verdad, sin analítica externa con datos financieros y sin
+inventar un panel comercial global. **Decisión:** feedback persistente dentro del tenant
+(migración 0007 con RLS + FORCE, SQLite v9, memoria de demo) con tipo/prioridad/módulo/estado/
+satisfacción; cada miembro ve el suyo y propietario/admin (`beta:manage`) gestionan el de su
+empresa; métricas internas por empresa calculadas de datos existentes y «establecimiento
+activado» definido de forma medible (onboarding completo, ≥5 ingredientes, ≥3 recetas con precio,
+≥1 proveedor o compra, ≥1 apunte financiero y actividad en ≥2 días en 14 días). El registro
+comercial de prospectos y las métricas globales quedan fuera de la app hasta que exista un rol de
+plataforma; programa, soporte, checklist y materiales comerciales viven en `docs/BETA.md` y
+`docs/COMERCIAL.md`, preparados y sin enviar. **Consecuencia:** S8 recomienda NO LISTO PARA BETA
+con establecimientos reales hasta hosting/dominio/HTTPS, correo real, Stripe test validado,
+revisión legal, datos de empresa y decisión sobre el repositorio público; no se contacta con
+locales ni se activan pagos sin autorización expresa.

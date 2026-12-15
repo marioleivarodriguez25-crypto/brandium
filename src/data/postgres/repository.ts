@@ -17,6 +17,7 @@ import type {
   CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
   PrivacyStore, SecurityIncidentRecord,
 } from '../../privacy/store.ts';
+import type { BetaStore, FeedbackRecord } from '../../beta/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -99,7 +100,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -956,6 +957,49 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
          users_notified_at=$5::timestamptz, resolution=$6, updated_at=$7::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [i.id, i.measures, i.status, i.authorityNotifiedAt, i.usersNotifiedAt, i.resolution, i.updatedAt]);
+    return rows.length > 0;
+  }
+
+  // ───── Beta privada (S8): feedback por empresa, RLS + FORCE en 0007 ─────
+  private feedbackFrom(x: Row): FeedbackRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), authorUserId: s(x.author_user_id),
+      kind: s(x.kind) as FeedbackRecord['kind'], severity: s(x.severity) as FeedbackRecord['severity'],
+      module: s(x.module) as FeedbackRecord['module'], status: s(x.status) as FeedbackRecord['status'],
+      title: s(x.title), details: s(x.details),
+      satisfaction: x.satisfaction === null || x.satisfaction === undefined ? null : n(x.satisfaction),
+      resolution: sn(x.resolution), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+      resolvedAt: sn(x.resolved_at),
+    };
+  }
+  private feedbackCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, author_user_id::text AS author_user_id, kind, severity,
+      module, status, title, details, satisfaction::int AS satisfaction, resolution,
+      ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at, ${TS('resolved_at')} AS resolved_at`;
+  }
+  async createFeedback(f: FeedbackRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO beta_feedback (id, tenant_id, author_user_id, kind, severity, module, status, title, details, satisfaction, resolution, created_at, updated_at, resolved_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7,$8,$9::int,$10,$11::timestamptz,$12::timestamptz,$13::timestamptz)`,
+      [f.id, f.authorUserId, f.kind, f.severity, f.module, f.status, f.title, f.details,
+       f.satisfaction, f.resolution, f.createdAt, f.updatedAt, f.resolvedAt]);
+  }
+  async listFeedback(): Promise<FeedbackRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.feedbackCols()} FROM beta_feedback WHERE tenant_id = brandium_current_tenant() ORDER BY created_at DESC, id DESC`);
+    return r.map((x) => this.feedbackFrom(x));
+  }
+  async getFeedback(id: string): Promise<FeedbackRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.feedbackCols()} FROM beta_feedback WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.feedbackFrom(r[0]) : null;
+  }
+  async updateFeedback(f: FeedbackRecord): Promise<boolean> {
+    const rows = await this.q(
+      `UPDATE beta_feedback SET severity=$2, status=$3, resolution=$4, updated_at=$5::timestamptz, resolved_at=$6::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [f.id, f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt]);
     return rows.length > 0;
   }
 

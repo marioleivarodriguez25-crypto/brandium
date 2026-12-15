@@ -19,6 +19,7 @@ import type {
   CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
   PrivacyStore, SecurityIncidentRecord,
 } from '../privacy/store.ts';
+import type { BetaStore, FeedbackRecord } from '../beta/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -27,7 +28,7 @@ import type {
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -462,6 +463,30 @@ CREATE TABLE IF NOT EXISTS security_incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_security_incidents_tenant ON security_incidents(tenant_id, detected_at DESC);
 `;
+
+/** Migración v9 (S8): beta privada — feedback de clientes piloto por empresa.
+ *  Sin RLS en SQLite: aislamiento por tenant_id en las consultas.
+ *  En PostgreSQL manda la migración 0007 con RLS + FORCE. */
+const MIGRATION_V9_TABLES = `
+CREATE TABLE IF NOT EXISTS beta_feedback (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  author_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('problem','technical_error','feature_request','usability','improvement','rating')),
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN ('critical','high','medium','low')),
+  module TEXT NOT NULL DEFAULT 'other' CHECK (module IN ('dashboard','kitchen','inventory','purchases','finance','reports','ai','onboarding','notifications','settings','billing','privacy','help','other')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','resolved','closed')),
+  title TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  satisfaction INTEGER CHECK (satisfaction IS NULL OR satisfaction BETWEEN 1 AND 5),
+  resolution TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_beta_feedback_tenant ON beta_feedback(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_beta_feedback_author ON beta_feedback(tenant_id, author_user_id, created_at DESC);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -507,7 +532,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -647,6 +672,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V8_TABLES);
         this.db.exec('PRAGMA user_version = 8');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 9) {
+      if (version >= 1) this.backupBeforeMigration(path, 9);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V9_TABLES);
+        this.db.exec('PRAGMA user_version = 9');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1089,6 +1126,42 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       `UPDATE security_incidents SET measures=?, status=?, authority_notified_at=?, users_notified_at=?,
          resolution=?, updated_at=? WHERE id=? AND tenant_id=?`,
     ).run(i.measures, i.status, i.authorityNotifiedAt, i.usersNotifiedAt, i.resolution, i.updatedAt, i.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+
+  // ───── Beta privada (S8): feedback por empresa ─────
+  private feedbackFrom(r: Row): FeedbackRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, authorUserId: r.author_user_id as string,
+      kind: r.kind as FeedbackRecord['kind'], severity: r.severity as FeedbackRecord['severity'],
+      module: r.module as FeedbackRecord['module'], status: r.status as FeedbackRecord['status'],
+      title: r.title as string, details: r.details as string,
+      satisfaction: r.satisfaction === null ? null : Number(r.satisfaction),
+      resolution: (r.resolution as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+      resolvedAt: (r.resolved_at as string | null) ?? null,
+    };
+  }
+  async createFeedback(f: FeedbackRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO beta_feedback (id, tenant_id, author_user_id, kind, severity, module, status, title, details, satisfaction, resolution, created_at, updated_at, resolved_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(f.id, this.tid(), f.authorUserId, f.kind, f.severity, f.module, f.status, f.title, f.details,
+      f.satisfaction, f.resolution, f.createdAt, f.updatedAt, f.resolvedAt);
+  }
+  async listFeedback(): Promise<FeedbackRecord[]> {
+    return (this.db.prepare('SELECT * FROM beta_feedback WHERE tenant_id = ? ORDER BY created_at DESC, id DESC')
+      .all(this.tid()) as Row[]).map((r) => this.feedbackFrom(r));
+  }
+  async getFeedback(id: string): Promise<FeedbackRecord | null> {
+    const r = this.db.prepare('SELECT * FROM beta_feedback WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.feedbackFrom(r) : null;
+  }
+  async updateFeedback(f: FeedbackRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      'UPDATE beta_feedback SET severity=?, status=?, resolution=?, updated_at=?, resolved_at=? WHERE id=? AND tenant_id=?',
+    ).run(f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt, f.id, this.tid());
     return Number(res.changes) > 0;
   }
 

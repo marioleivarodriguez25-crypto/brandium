@@ -16,6 +16,7 @@ import { setStrictTenantContext } from '../tenancy/context.ts';
 import { BillingService } from '../services/billingService.ts';
 import { ExperienceService } from '../services/experienceService.ts';
 import { PrivacyService } from '../services/privacyService.ts';
+import { BetaService } from '../services/betaService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
@@ -81,15 +82,17 @@ const auth = new AuthService({
     assertCanAddMember: (tenantId) => billing.assertCanAddMember(tenantId),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
+const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing });
 const admin = {
   auth,
   settings,
   audit,
-  experience: new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing }),
+  experience,
   backup: data.backup,
   billing,
   readiness: () => data.ping(),
   ...(process.env.METRICS_TOKEN ? { metricsToken: process.env.METRICS_TOKEN } : {}),
+  beta: new BetaService({ beta: data.beta, store: data.store, repo, experience, billing }),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
