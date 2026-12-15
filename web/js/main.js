@@ -52,7 +52,7 @@ const ROUTES = [
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', title: 'Informes', page: (c, m) => reports.mount(c, m[1]) },
   { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', title: 'Brandium AI', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },
-  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup)$/, nav: 'settings', title: 'Configuración', page: (c, m) => settings.mount(c, m[1]) },
+  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup|privacy)$/, nav: 'settings', title: 'Configuración', page: (c, m) => settings.mount(c, m[1]) },
 ];
 
 const sidebar = document.getElementById('sidebar');

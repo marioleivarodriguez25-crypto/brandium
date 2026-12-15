@@ -2,7 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
-  billing: 'facturación', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta',
+  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -22,6 +22,15 @@ export function describeRequest(method: string, segments: string[]): { action: s
   if (area === 'onboarding') return { action: 'Avanzar en la configuración inicial', entity };
   if (area === 'notifications') return { action: tail === 'read-all' ? 'Marcar todas las notificaciones como leídas' : 'Marcar notificación como leída', entity };
   if (area === 'account') return { action: 'Cerrar la empresa', entity };
+  if (area === 'privacy') {
+    const actions: Record<string, string> = {
+      accept: 'Aceptar documento legal', 'cookie-preferences': 'Guardar preferencias de cookies',
+      requests: method === 'POST' ? 'Crear solicitud de derechos' : 'Gestionar solicitud de derechos',
+      incidents: method === 'POST' ? 'Registrar incidente de seguridad' : 'Gestionar incidente de seguridad',
+      'delete-account': 'Solicitar eliminación de la empresa',
+    };
+    return { action: actions[tail] ?? actions[segments[2] ?? ''] ?? 'Operación de privacidad', entity };
+  }
   if (area === 'billing') {
     const actions: Record<string, string> = {
       checkout: 'Iniciar contratación de plan', 'change-plan': 'Cambiar de plan',

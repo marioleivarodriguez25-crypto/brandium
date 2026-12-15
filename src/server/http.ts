@@ -15,6 +15,7 @@ import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
 import type { BillingService } from '../services/billingService.ts';
 import type { ExperienceService } from '../services/experienceService.ts';
+import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
@@ -32,6 +33,8 @@ export interface AdminServices {
   billing?: BillingService;
   /** Experiencia SaaS (S5): onboarding, dashboard agregado y notificaciones. */
   experience?: ExperienceService;
+  /** Centro de privacidad RGPD (S6): documentos, derechos, cookies, incidentes, exportación. */
+  privacy?: PrivacyService;
 }
 
 const COOKIE = 'brandium_session';
@@ -459,6 +462,71 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
           console.error('[billing] error procesando webhook:', err instanceof Error ? err.message : err);
           return json(c, 500, { error: 'Error procesando el webhook' });
         }
+      });
+    }
+
+    // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;
+    // la exportación nunca incluye hashes/tokens y la eliminación no borra lo que la ley
+    // obliga a conservar ni promete borrado inmediato de copias de seguridad.
+    if (admin.privacy) {
+      const privacy = admin.privacy;
+      const pctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/privacy', async (c) => json(c, 200, await privacy.overview(pctx(c))));
+      add('GET', '/api/privacy/document', async (c) => sendResult(c.res, privacy.document(c.query.get('document'))));
+      add('POST', '/api/privacy/accept', async (c) => sendResult(c.res, await privacy.accept(pctx(c), await readJson(c.req))));
+      add('POST', '/api/privacy/cookie-preferences', async (c) =>
+        sendResult(c.res, await privacy.saveCookiePreferences(pctx(c), await readJson(c.req))));
+      add('POST', '/api/privacy/requests', async (c) =>
+        sendResult(c.res, await privacy.createRequest(pctx(c), await readJson(c.req)), 201));
+      add('GET', '/api/privacy/requests/:id', async (c) => sendResult(c.res, await privacy.requestEvents(pctx(c), c.id)));
+      add('PUT', '/api/privacy/requests/:id', async (c) =>
+        sendResult(c.res, await privacy.updateRequest(pctx(c), c.id, await readJson(c.req))));
+      add('POST', '/api/privacy/incidents', async (c) =>
+        sendResult(c.res, await privacy.createIncident(pctx(c), await readJson(c.req)), 201));
+      add('PUT', '/api/privacy/incidents/:id', async (c) =>
+        sendResult(c.res, await privacy.updateIncident(pctx(c), c.id, await readJson(c.req))));
+      add('GET', '/api/privacy/export', async (c) => {
+        const format = c.query.get('format') ?? 'json';
+        if (!['json', 'zip', 'csv'].includes(format)) throw new HttpError(400, 'Formato no válido (json, zip o csv)');
+        const result = await privacy.exportData(pctx(c));
+        if (!result.ok) return sendResult(c.res, result);
+        const date = String(result.value.exportedAt).slice(0, 10);
+        await audit.record({ user: who(c), action: 'Exportar datos de la empresa', entity: 'privacidad', detail: format });
+        if (format === 'json') {
+          c.res.writeHead(200, {
+            ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': `attachment; filename="brandium-export-${date}.json"`, 'Cache-Control': 'no-store',
+          });
+          return void c.res.end(JSON.stringify(result.value, null, 2));
+        }
+        if (format === 'zip') {
+          const zip = buildZip(exportFiles(result.value));
+          c.res.writeHead(200, {
+            ...SECURITY_HEADERS, 'Content-Type': 'application/zip', 'Content-Length': String(zip.length),
+            'Content-Disposition': `attachment; filename="brandium-export-${date}.zip"`, 'Cache-Control': 'no-store',
+          });
+          return void c.res.end(zip);
+        }
+        const sectionMap: Record<string, string> = {
+          users: 'users', ingredients: 'ingredients', recipes: 'recipes', suppliers: 'suppliers',
+          inventory: 'inventoryMovements', purchases: 'purchases', finance: 'financeEntries',
+        };
+        const section = c.query.get('section') ?? '';
+        const key = sectionMap[section];
+        if (!key) throw new HttpError(400, 'Sección CSV no válida');
+        const rows = Array.isArray(result.value[key]) ? result.value[key] as Array<Record<string, unknown>> : [];
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS, 'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="brandium-${section}-${date}.csv"`, 'Cache-Control': 'no-store',
+        });
+        c.res.end(toCsv(rows));
+      });
+      add('POST', '/api/privacy/delete-account', async (c) => {
+        const businessName = (await settings.get()).businessName;
+        const result = await privacy.requestDeletion(pctx(c), await readJson(c.req), c.auth!.tenant.name, businessName);
+        if (!result.ok) return sendResult(c.res, result);
+        await audit.record({ user: who(c), action: 'Solicitar eliminación de la empresa', entity: 'privacidad', detail: result.value.requestId });
+        sendJson(c.res, 200, result.value, { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
       });
     }
   }

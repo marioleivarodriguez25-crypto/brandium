@@ -15,6 +15,10 @@ import type {
   BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
 } from '../billing/store.ts';
 import type { BillingInterval, PlanId, SubscriptionStatus } from '../shared/billing.ts';
+import type {
+  CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
+  PrivacyStore, SecurityIncidentRecord,
+} from '../privacy/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -23,7 +27,7 @@ import type { BillingInterval, PlanId, SubscriptionStatus } from '../shared/bill
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -386,6 +390,78 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_tenant_created ON notifications(tenant_id, created_at DESC);
 `;
+
+/** Migración v8 (S6): privacidad — aceptaciones documentales, solicitudes de derechos,
+ *  decisiones de cookies e incidentes. Sin RLS en SQLite: aislamiento por tenant_id
+ *  en las consultas. En PostgreSQL manda la migración 0006 con RLS + FORCE. */
+const MIGRATION_V8_TABLES = `
+CREATE TABLE IF NOT EXISTS legal_acceptances (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  document_id TEXT NOT NULL CHECK (document_id IN ('privacy_policy','terms','dpa','cookie_policy')),
+  document_version TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('contractual','consent','acknowledgement')),
+  method TEXT NOT NULL,
+  evidence TEXT NOT NULL DEFAULT '{}',
+  accepted_at TEXT NOT NULL,
+  UNIQUE (tenant_id, user_id, document_id, document_version, kind)
+);
+CREATE TABLE IF NOT EXISTS privacy_requests (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  requester_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (type IN ('access','rectification','erasure','restriction','portability','objection','withdraw_consent')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_progress','resolved','rejected')),
+  details TEXT NOT NULL DEFAULT '',
+  assigned_to TEXT,
+  resolution TEXT,
+  due_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_privacy_requests_tenant ON privacy_requests(tenant_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS privacy_request_events (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL REFERENCES privacy_requests(id) ON DELETE CASCADE,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cookie_consents (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  action TEXT NOT NULL CHECK (action IN ('accept_all','reject_non_essential','configure','withdraw')),
+  preferences TEXT NOT NULL DEFAULT '{}',
+  policy_version TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cookie_consents_user ON cookie_consents(tenant_id, user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS security_incidents (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  detected_at TEXT NOT NULL,
+  type TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  data_categories TEXT NOT NULL DEFAULT '',
+  affected_users_count INTEGER NOT NULL DEFAULT 0,
+  risk_level TEXT NOT NULL DEFAULT 'medium' CHECK (risk_level IN ('low','medium','high','critical')),
+  measures TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'detected' CHECK (status IN ('detected','investigating','contained','notified','resolved')),
+  authority_notification_due_at TEXT NOT NULL,
+  authority_notified_at TEXT,
+  users_notified_at TEXT,
+  resolution TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_security_incidents_tenant ON security_incidents(tenant_id, detected_at DESC);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -431,7 +507,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -559,6 +635,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V7_TABLES);
         this.db.exec('PRAGMA user_version = 7');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 8) {
+      if (version >= 1) this.backupBeforeMigration(path, 8);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V8_TABLES);
+        this.db.exec('PRAGMA user_version = 8');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -878,6 +966,130 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async markAllNotificationsRead(readAt: string): Promise<number> {
     const r = this.db.prepare('UPDATE notifications SET read_at = ? WHERE tenant_id = ? AND read_at IS NULL').run(readAt, this.tid());
     return Number(r.changes);
+  }
+
+  // ───── Privacidad y cumplimiento legal (S6) ─────
+  async recordLegalAcceptance(a: LegalAcceptanceRecord): Promise<boolean> {
+    const r = this.db.prepare(
+      `INSERT OR IGNORE INTO legal_acceptances (id, tenant_id, user_id, document_id, document_version, kind, method, evidence, accepted_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+    ).run(a.id, this.tid(), a.userId, a.documentId, a.documentVersion, a.kind, a.method, JSON.stringify(a.evidence), a.acceptedAt);
+    return Number(r.changes) > 0;
+  }
+  async listLegalAcceptances(): Promise<LegalAcceptanceRecord[]> {
+    return (this.db.prepare('SELECT * FROM legal_acceptances WHERE tenant_id = ? ORDER BY accepted_at DESC')
+      .all(this.tid()) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, userId: r.user_id as string,
+      documentId: r.document_id as LegalAcceptanceRecord['documentId'],
+      documentVersion: r.document_version as string, kind: r.kind as LegalAcceptanceRecord['kind'],
+      method: r.method as string, evidence: JSON.parse((r.evidence as string) || '{}') as Record<string, string>,
+      acceptedAt: r.accepted_at as string,
+    }));
+  }
+  private privacyRequestFrom(r: Row): PrivacyRequestRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, requesterUserId: r.requester_user_id as string,
+      type: r.type as PrivacyRequestRecord['type'], status: r.status as PrivacyRequestRecord['status'],
+      details: r.details as string, assignedTo: (r.assigned_to as string | null) ?? null,
+      resolution: (r.resolution as string | null) ?? null, dueAt: r.due_at as string,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+      resolvedAt: (r.resolved_at as string | null) ?? null,
+    };
+  }
+  async createPrivacyRequest(r: PrivacyRequestRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO privacy_requests (id, tenant_id, requester_user_id, type, status, details, assigned_to, resolution, due_at, created_at, updated_at, resolved_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.requesterUserId, r.type, r.status, r.details, r.assignedTo, r.resolution,
+      r.dueAt, r.createdAt, r.updatedAt, r.resolvedAt);
+  }
+  async listPrivacyRequests(): Promise<PrivacyRequestRecord[]> {
+    return (this.db.prepare('SELECT * FROM privacy_requests WHERE tenant_id = ? ORDER BY created_at DESC')
+      .all(this.tid()) as Row[]).map((r) => this.privacyRequestFrom(r));
+  }
+  async getPrivacyRequest(id: string): Promise<PrivacyRequestRecord | null> {
+    const r = this.db.prepare('SELECT * FROM privacy_requests WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.privacyRequestFrom(r) : null;
+  }
+  async updatePrivacyRequest(r: PrivacyRequestRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      'UPDATE privacy_requests SET status=?, assigned_to=?, resolution=?, updated_at=?, resolved_at=? WHERE id=? AND tenant_id=?',
+    ).run(r.status, r.assignedTo, r.resolution, r.updatedAt, r.resolvedAt, r.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async addPrivacyRequestEvent(e: PrivacyRequestEventRecord): Promise<void> {
+    this.db.prepare(
+      'INSERT INTO privacy_request_events (id, tenant_id, request_id, actor_user_id, action, detail, created_at) VALUES (?,?,?,?,?,?,?)',
+    ).run(e.id, this.tid(), e.requestId, e.actorUserId, e.action, e.detail, e.createdAt);
+  }
+  async listPrivacyRequestEvents(requestId: string): Promise<PrivacyRequestEventRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM privacy_request_events WHERE request_id = ? AND tenant_id = ? ORDER BY created_at',
+    ).all(requestId, this.tid()) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, requestId: r.request_id as string,
+      actorUserId: (r.actor_user_id as string | null) ?? null, action: r.action as string,
+      detail: r.detail as string, createdAt: r.created_at as string,
+    }));
+  }
+  async recordCookieConsent(c: CookieConsentRecord): Promise<void> {
+    this.db.prepare(
+      'INSERT INTO cookie_consents (id, tenant_id, user_id, action, preferences, policy_version, created_at) VALUES (?,?,?,?,?,?,?)',
+    ).run(c.id, this.tid(), c.userId, c.action, JSON.stringify(c.preferences), c.policyVersion, c.createdAt);
+  }
+  async latestCookieConsent(userId: string): Promise<CookieConsentRecord | null> {
+    return (await this.listCookieConsents(userId))[0] ?? null;
+  }
+  async listCookieConsents(userId: string): Promise<CookieConsentRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM cookie_consents WHERE user_id = ? AND tenant_id = ? ORDER BY created_at DESC, id DESC',
+    ).all(userId, this.tid()) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, userId: r.user_id as string,
+      action: r.action as CookieConsentRecord['action'],
+      preferences: JSON.parse(r.preferences as string) as CookieConsentRecord['preferences'],
+      policyVersion: r.policy_version as string, createdAt: r.created_at as string,
+    }));
+  }
+  private incidentFrom(r: Row): SecurityIncidentRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, detectedAt: r.detected_at as string,
+      type: r.type as string, description: r.description as string,
+      dataCategories: r.data_categories as string, affectedUsersCount: Number(r.affected_users_count),
+      riskLevel: r.risk_level as SecurityIncidentRecord['riskLevel'], measures: r.measures as string,
+      status: r.status as SecurityIncidentRecord['status'],
+      authorityNotificationDueAt: r.authority_notification_due_at as string,
+      authorityNotifiedAt: (r.authority_notified_at as string | null) ?? null,
+      usersNotifiedAt: (r.users_notified_at as string | null) ?? null,
+      resolution: (r.resolution as string | null) ?? null,
+      createdBy: (r.created_by as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createSecurityIncident(i: SecurityIncidentRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO security_incidents (id, tenant_id, detected_at, type, description, data_categories,
+         affected_users_count, risk_level, measures, status, authority_notification_due_at,
+         authority_notified_at, users_notified_at, resolution, created_by, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(i.id, this.tid(), i.detectedAt, i.type, i.description, i.dataCategories, i.affectedUsersCount,
+      i.riskLevel, i.measures, i.status, i.authorityNotificationDueAt, i.authorityNotifiedAt,
+      i.usersNotifiedAt, i.resolution, i.createdBy, i.createdAt, i.updatedAt);
+  }
+  async listSecurityIncidents(): Promise<SecurityIncidentRecord[]> {
+    return (this.db.prepare('SELECT * FROM security_incidents WHERE tenant_id = ? ORDER BY detected_at DESC')
+      .all(this.tid()) as Row[]).map((r) => this.incidentFrom(r));
+  }
+  async getSecurityIncident(id: string): Promise<SecurityIncidentRecord | null> {
+    const r = this.db.prepare('SELECT * FROM security_incidents WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.incidentFrom(r) : null;
+  }
+  async updateSecurityIncident(i: SecurityIncidentRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE security_incidents SET measures=?, status=?, authority_notified_at=?, users_notified_at=?,
+         resolution=?, updated_at=? WHERE id=? AND tenant_id=?`,
+    ).run(i.measures, i.status, i.authorityNotifiedAt, i.usersNotifiedAt, i.resolution, i.updatedAt, i.id, this.tid());
+    return Number(res.changes) > 0;
   }
 
   async getSettings(): Promise<Record<string, string>> {

@@ -168,6 +168,24 @@ Cost, precios, finanzas, suscripción, invitaciones). Migración PostgreSQL `000
 con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
 `tests/experience-s5.test.ts` y `tests/experience.postgres.test.ts`.
 
+## Privacidad y RGPD (S6 · centro de privacidad, borradores legales)
+
+Centro de privacidad en Configuración → Privacidad: documentos legales **en borrador pendientes de
+revisión jurídica** (política de privacidad, términos con suscripción recurrente, contrato de
+encargado art. 28 y política de cookies, en `docs/legal/`) con aceptación versionada registrada por
+usuario/empresa separando aceptación contractual, consentimiento y acuse; solicitudes de derechos
+(acceso, rectificación, supresión, limitación, portabilidad, oposición, retirada) con estado,
+responsable, resolución y registro; exportación de la empresa en JSON/ZIP/CSV solo
+propietario/administrador y sin hashes ni tokens; eliminación solo propietario con nombre exacto y
+contraseña, que suspende la empresa sin borrar lo que la ley obliga a conservar ni prometer borrado
+inmediato de copias; registro interno de incidentes con plazo de 72 h. Solo hay cookies técnicas
+necesarias (sesión y CSRF): sin analítica ni publicidad no hay banner, y las preferencias quedan
+registradas con lo no esencial rechazado por defecto. Inventario de datos, registro de actividades,
+proveedores reales, riesgos/EIPD/DPO y procedimientos en `docs/PRIVACY.md`. **Nada de esto declara
+cumplimiento legal definitivo**: faltan identidad legal, proveedores de producción y validación
+jurídica. Migración PostgreSQL `0006_privacy.sql` con RLS + FORCE; SQLite v8. Pruebas en
+`tests/privacy-s6.test.ts` y `tests/privacy.postgres.test.ts`.
+
 ## Límites conocidos
 
 Fase 7:

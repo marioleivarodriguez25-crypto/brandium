@@ -13,6 +13,10 @@ import type {
   BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
 } from '../../billing/store.ts';
 import type { BillingInterval, PlanId, SubscriptionStatus } from '../../shared/billing.ts';
+import type {
+  CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
+  PrivacyStore, SecurityIncidentRecord,
+} from '../../privacy/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -95,7 +99,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -802,6 +806,157 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       `UPDATE notifications SET read_at = $1::timestamptz
         WHERE tenant_id = brandium_current_tenant() AND read_at IS NULL RETURNING id::text AS id`, [readAt]);
     return r.length;
+  }
+
+  // ───── Privacidad y cumplimiento legal (S6) ─────
+  async recordLegalAcceptance(a: LegalAcceptanceRecord): Promise<boolean> {
+    const r = await this.q(
+      `INSERT INTO legal_acceptances (id, tenant_id, user_id, document_id, document_version, kind, method, evidence, accepted_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)
+       ON CONFLICT (tenant_id, user_id, document_id, document_version, kind) DO NOTHING RETURNING id::text AS id`,
+      [a.id, a.userId, a.documentId, a.documentVersion, a.kind, a.method, JSON.stringify(a.evidence), a.acceptedAt]);
+    return r.length > 0;
+  }
+  async listLegalAcceptances(): Promise<LegalAcceptanceRecord[]> {
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, user_id::text AS user_id, document_id,
+              document_version, kind, method, evidence, ${TS('accepted_at')} AS accepted_at
+         FROM legal_acceptances WHERE tenant_id = brandium_current_tenant() ORDER BY accepted_at DESC`);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), userId: s(x.user_id),
+      documentId: s(x.document_id) as LegalAcceptanceRecord['documentId'],
+      documentVersion: s(x.document_version), kind: s(x.kind) as LegalAcceptanceRecord['kind'],
+      method: s(x.method),
+      evidence: (typeof x.evidence === 'string' ? JSON.parse(x.evidence) : (x.evidence ?? {})) as Record<string, string>,
+      acceptedAt: s(x.accepted_at),
+    }));
+  }
+  private privacyRequestFrom(x: Row): PrivacyRequestRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), requesterUserId: s(x.requester_user_id),
+      type: s(x.type) as PrivacyRequestRecord['type'], status: s(x.status) as PrivacyRequestRecord['status'],
+      details: s(x.details), assignedTo: sn(x.assigned_to), resolution: sn(x.resolution),
+      dueAt: s(x.due_at), createdAt: s(x.created_at), updatedAt: s(x.updated_at), resolvedAt: sn(x.resolved_at),
+    };
+  }
+  async createPrivacyRequest(r: PrivacyRequestRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO privacy_requests (id, tenant_id, requester_user_id, type, status, details, assigned_to, resolution, due_at, created_at, updated_at, resolved_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz,$10::timestamptz,$11::timestamptz)`,
+      [r.id, r.requesterUserId, r.type, r.status, r.details, r.assignedTo, r.resolution, r.dueAt, r.createdAt, r.updatedAt, r.resolvedAt]);
+  }
+  async listPrivacyRequests(): Promise<PrivacyRequestRecord[]> {
+    const cols = `id::text AS id, tenant_id::text AS tenant_id, requester_user_id::text AS requester_user_id, type, status,
+      details, assigned_to, resolution, ${TS('due_at')} AS due_at, ${TS('created_at')} AS created_at,
+      ${TS('updated_at')} AS updated_at, ${TS('resolved_at')} AS resolved_at`;
+    const r = await this.q(`SELECT ${cols} FROM privacy_requests WHERE tenant_id = brandium_current_tenant() ORDER BY created_at DESC`);
+    return r.map((x) => this.privacyRequestFrom(x));
+  }
+  async getPrivacyRequest(id: string): Promise<PrivacyRequestRecord | null> {
+    if (!isUuid(id)) return null;
+    const cols = `id::text AS id, tenant_id::text AS tenant_id, requester_user_id::text AS requester_user_id, type, status,
+      details, assigned_to, resolution, ${TS('due_at')} AS due_at, ${TS('created_at')} AS created_at,
+      ${TS('updated_at')} AS updated_at, ${TS('resolved_at')} AS resolved_at`;
+    const r = await this.q(`SELECT ${cols} FROM privacy_requests WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.privacyRequestFrom(r[0]) : null;
+  }
+  async updatePrivacyRequest(r: PrivacyRequestRecord): Promise<boolean> {
+    const rows = await this.q(
+      `UPDATE privacy_requests SET status=$2, assigned_to=$3, resolution=$4, updated_at=$5::timestamptz, resolved_at=$6::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [r.id, r.status, r.assignedTo, r.resolution, r.updatedAt, r.resolvedAt]);
+    return rows.length > 0;
+  }
+  async addPrivacyRequestEvent(e: PrivacyRequestEventRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO privacy_request_events (id, tenant_id, request_id, actor_user_id, action, detail, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3::uuid,$4,$5,$6::timestamptz)`,
+      [e.id, e.requestId, e.actorUserId, e.action, e.detail, e.createdAt]);
+  }
+  async listPrivacyRequestEvents(requestId: string): Promise<PrivacyRequestEventRecord[]> {
+    if (!isUuid(requestId)) return [];
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, request_id::text AS request_id,
+              actor_user_id::text AS actor_user_id, action, detail, ${TS('created_at')} AS created_at
+         FROM privacy_request_events WHERE request_id=$1::uuid AND tenant_id = brandium_current_tenant() ORDER BY created_at`,
+      [requestId]);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), requestId: s(x.request_id), actorUserId: sn(x.actor_user_id),
+      action: s(x.action), detail: s(x.detail), createdAt: s(x.created_at),
+    }));
+  }
+  async recordCookieConsent(c: CookieConsentRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO cookie_consents (id, tenant_id, user_id, action, preferences, policy_version, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4::jsonb,$5,$6::timestamptz)`,
+      [c.id, c.userId, c.action, JSON.stringify(c.preferences), c.policyVersion, c.createdAt]);
+  }
+  private cookieConsentFrom(x: Row): CookieConsentRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), userId: s(x.user_id),
+      action: s(x.action) as CookieConsentRecord['action'],
+      preferences: (typeof x.preferences === 'string' ? JSON.parse(x.preferences) : x.preferences) as CookieConsentRecord['preferences'],
+      policyVersion: s(x.policy_version), createdAt: s(x.created_at),
+    };
+  }
+  async latestCookieConsent(userId: string): Promise<CookieConsentRecord | null> {
+    const list = await this.listCookieConsents(userId);
+    return list[0] ?? null;
+  }
+  async listCookieConsents(userId: string): Promise<CookieConsentRecord[]> {
+    if (!isUuid(userId)) return [];
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, user_id::text AS user_id, action, preferences,
+              policy_version, ${TS('created_at')} AS created_at
+         FROM cookie_consents WHERE user_id=$1::uuid AND tenant_id = brandium_current_tenant()
+        ORDER BY created_at DESC, id DESC`, [userId]);
+    return r.map((x) => this.cookieConsentFrom(x));
+  }
+  private incidentFrom(x: Row): SecurityIncidentRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), detectedAt: s(x.detected_at), type: s(x.type),
+      description: s(x.description), dataCategories: s(x.data_categories),
+      affectedUsersCount: n(x.affected_users_count),
+      riskLevel: s(x.risk_level) as SecurityIncidentRecord['riskLevel'],
+      measures: s(x.measures), status: s(x.status) as SecurityIncidentRecord['status'],
+      authorityNotificationDueAt: s(x.authority_notification_due_at),
+      authorityNotifiedAt: sn(x.authority_notified_at), usersNotifiedAt: sn(x.users_notified_at),
+      resolution: sn(x.resolution), createdBy: sn(x.created_by),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  async createSecurityIncident(i: SecurityIncidentRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO security_incidents (id, tenant_id, detected_at, type, description, data_categories,
+         affected_users_count, risk_level, measures, status, authority_notification_due_at,
+         authority_notified_at, users_notified_at, resolution, created_by, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::timestamptz,$3,$4,$5,$6::int,$7,$8,$9,
+         $10::timestamptz,$11::timestamptz,$12::timestamptz,$13,$14::uuid,$15::timestamptz,$16::timestamptz)`,
+      [i.id, i.detectedAt, i.type, i.description, i.dataCategories, i.affectedUsersCount, i.riskLevel,
+       i.measures, i.status, i.authorityNotificationDueAt, i.authorityNotifiedAt, i.usersNotifiedAt,
+       i.resolution, i.createdBy, i.createdAt, i.updatedAt]);
+  }
+  async listSecurityIncidents(): Promise<SecurityIncidentRecord[]> {
+    const cols = `id::text AS id, tenant_id::text AS tenant_id, ${TS('detected_at')} AS detected_at, type, description,
+      data_categories, affected_users_count::int AS affected_users_count, risk_level, measures, status,
+      ${TS('authority_notification_due_at')} AS authority_notification_due_at,
+      ${TS('authority_notified_at')} AS authority_notified_at, ${TS('users_notified_at')} AS users_notified_at,
+      resolution, created_by::text AS created_by, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+    const r = await this.q(`SELECT ${cols} FROM security_incidents WHERE tenant_id = brandium_current_tenant() ORDER BY detected_at DESC`);
+    return r.map((x) => this.incidentFrom(x));
+  }
+  async getSecurityIncident(id: string): Promise<SecurityIncidentRecord | null> {
+    if (!isUuid(id)) return null;
+    const list = await this.listSecurityIncidents();
+    return list.find((i) => i.id === id) ?? null;
+  }
+  async updateSecurityIncident(i: SecurityIncidentRecord): Promise<boolean> {
+    const rows = await this.q(
+      `UPDATE security_incidents SET measures=$2, status=$3, authority_notified_at=$4::timestamptz,
+         users_notified_at=$5::timestamptz, resolution=$6, updated_at=$7::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [i.id, i.measures, i.status, i.authorityNotifiedAt, i.usersNotifiedAt, i.resolution, i.updatedAt]);
+    return rows.length > 0;
   }
 
   async getSettings(): Promise<Record<string, string>> {
