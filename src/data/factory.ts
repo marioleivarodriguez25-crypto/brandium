@@ -30,6 +30,8 @@ export interface DataLayer {
   /** Aviso al arrancar (p. ej. copia restaurada). */
   notice?: string;
   close(): Promise<void>;
+  /** Comprobación de disponibilidad de la BD para /api/ready (sin datos de empresa). */
+  ping(): Promise<boolean>;
 }
 
 /**
@@ -56,6 +58,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
       driver, repo, store: repo, billing: repo, privacy: repo, backup: new BackupService({ store: repo, dbPath }), describe: `SQLite ${dbPath}`,
       notice: restoredFrom ? `Copia de seguridad restaurada. La base anterior se guardó en ${restoredFrom}` : undefined,
       close: async () => { repo.close(); },
+      ping: async () => (await repo.countUsers()) >= 0,
     };
   }
   const cfg = postgresConfigFromEnv(env);
@@ -83,6 +86,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     return {
       driver, repo, store: repo, billing: repo, privacy: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
       ...(notice ? { notice } : {}), close: () => repo.close(),
+      ping: async () => (await repo.countUsers()) >= 0,
     };
   } catch (err) {
     await pool.end().catch(() => {});
