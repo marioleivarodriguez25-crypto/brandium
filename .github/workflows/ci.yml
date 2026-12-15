@@ -70,7 +70,7 @@ jobs:
       - name: Pruebas contra PostgreSQL real con el controlador pg
         # Concurrencia 1: las suites crean bases en el mismo clúster y la migración 0002
         # crea el rol brandium_app si no existe; en paralelo hay carrera (duplicate key).
-        run: node --test --test-concurrency=1 --no-warnings=ExperimentalWarning tests/contract/*.contract.test.ts tests/postgres.test.ts tests/equivalence.test.ts tests/multitenant.postgres.test.ts tests/auth.postgres.test.ts tests/billing.postgres.test.ts tests/experience.postgres.test.ts tests/privacy.postgres.test.ts
+        run: node --test --test-concurrency=1 --no-warnings=ExperimentalWarning tests/contract/*.contract.test.ts tests/postgres.test.ts tests/equivalence.test.ts tests/multitenant.postgres.test.ts tests/auth.postgres.test.ts tests/billing.postgres.test.ts tests/experience.postgres.test.ts tests/privacy.postgres.test.ts tests/beta.postgres.test.ts
       - name: Migrar y arrancar el servidor contra PostgreSQL
         env:
           DATABASE_URL: postgresql://postgres@localhost:5432/postgres

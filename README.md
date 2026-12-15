@@ -225,3 +225,16 @@ Fase 1:
 ## Operaciones (S7)
 
 Infraestructura, entornos, CI/CD, backups con restauración probada, observabilidad, alertas, escalabilidad y costes: ver [docs/OPERATIONS.md](docs/OPERATIONS.md). Nada está contratado ni desplegado en producción todavía.
+
+## Beta privada (S8)
+
+Preparación de la beta privada con 5-10 establecimientos: feedback clasificado dentro de cada
+empresa (**Beta y opiniones**: tipo, prioridad crítica/alta/media/baja, módulo, estado y
+satisfacción; cada miembro ve el suyo, propietario/admin gestionan el de su empresa y nadie ve
+el de otra), métricas internas de activación calculadas de datos reales y definición medible de
+«establecimiento activado». Programa, checklist de incorporación, métricas/objetivos internos,
+soporte y checklist de lanzamiento en [docs/BETA.md](docs/BETA.md); materiales comerciales y
+guiones de captación preparados (sin enviar) en [docs/COMERCIAL.md](docs/COMERCIAL.md).
+**Recomendación S8: NO LISTO PARA BETA con establecimientos reales** hasta hosting/dominio/HTTPS,
+correo real, Stripe test validado, revisión legal y decisión sobre el repositorio público.
+Sin contactar locales, sin pagos reales y sin lanzamiento público.
