@@ -4,7 +4,7 @@ Calcula el coste real de un plato (ingredientes, mermas, unidades), su Food Cost
 
 ## Ejecutar
 
-Requiere Node ≥ 22.18. El servidor no tiene dependencias de ejecución; `npm install` solo instala las de desarrollo (typecheck y demo). Guía completa en `docs/DEVELOPMENT.md`, arquitectura en `docs/ARCHITECTURE.md` y decisiones en `docs/DECISIONS.md`.
+Requiere Node ≥ 22.18. El servidor no tiene dependencias de ejecución; `npm install` solo instala las de desarrollo (typecheck y demo). Guía completa en `docs/DEVELOPMENT.md`, arquitectura en `docs/ARCHITECTURE.md`, decisiones en `docs/DECISIONS.md` y multi-tenant (S2) en `docs/MULTITENANT.md`.
 
 ```bash
 npm run build    # compila el motor compartido para el navegador (web/shared)

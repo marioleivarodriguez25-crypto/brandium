@@ -69,3 +69,12 @@ Las restricciones `CHECK` a nivel de base solo existen en PostgreSQL (SQLite/Mem
 obligatorio; solo desde la 22.18 viene activado por defecto. La CI con 22.13 habría fallado al ejecutar cualquier `.ts`.
 **Decisión:** `engines.node >=22.18` y CI con 22.18; `node:sqlite` (sin flag desde 22.13) queda cubierto. **Consecuencia:** sube el mínimo
 respecto al proyecto original (22.13); se prefirió a añadir el flag a cada script y comando.
+
+## ADR-015 · Multi-tenant compartido con RLS (S2)
+**Decisión:** shared database/shared schema con `tenant_id` en todas las tablas de empresa, `tenants`/`memberships`/`invitations`,
+FK compuestas `(tenant_id, …)`, RLS + FORCE RLS con contexto por transacción (`set_config('app.tenant_id', …, true)`) y usuario de
+aplicación sin `BYPASSRLS` (el arranque en producción lo exige). Roles por empresa: owner/admin/manager/employee con permisos
+explícitos. Los datos previos viven en la empresa histórica. El candado asesor de ADR-011 pasa a ser por empresa.
+**Consecuencia:** el aislamiento no depende solo del código: aunque una consulta olvide el filtro, la RLS y las FK compuestas
+impiden leer o relacionar datos de otra empresa. SQLite y la demo aplican el mismo modelo sin RLS (consultas por `tenant_id`).
+Detalle completo en `docs/MULTITENANT.md`.

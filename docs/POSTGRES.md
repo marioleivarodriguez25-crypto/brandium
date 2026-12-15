@@ -1,4 +1,4 @@
-# PostgreSQL en Brandium (S1)
+# PostgreSQL en Brandium (S1 + S2)
 
 Estado: implementado y verificado contra un **PostgreSQL 16 real** con un transporte de pruebas (`psql`). El controlador
 `pg` está declarado pero **no se pudo instalar ni ejecutar en el entorno donde se desarrolló S1** (sin red): lo ejercita
@@ -99,3 +99,12 @@ Cada suite crea y borra su propia base `brandium_test_<hex>`; nunca toca otras. 
 (por defecto `pg` si está instalado, si no `psql`). Con `REQUIRE_POSTGRES=1` la ausencia de la URL es un error, no una omisión.
 
 `db/schema.postgres.sql` es el borrador antiguo (sin usar); la fuente de verdad son las migraciones.
+
+
+## Multi-tenant (S2)
+
+La migración `0002_multitenant.sql` añade empresas (`tenants`), membresías, invitaciones, `tenant_id` en todas
+las tablas de negocio, FK compuestas y **RLS + FORCE RLS** con contexto por transacción. La aplicación debe
+conectar con un usuario sin superusuario ni `BYPASSRLS` que herede del rol `brandium_app` creado por la
+migración; en producción el arranque se niega si el rol puede saltarse la RLS. Importación desde SQLite:
+`npm run db:import-sqlite -- /ruta/brandium.db` (idempotente, una transacción). Detalle en `docs/MULTITENANT.md`.
