@@ -68,7 +68,7 @@ jobs:
       - name: Instalar dependencias (reproducible)
         run: npm ci --no-audit --no-fund
       - name: Pruebas contra PostgreSQL real con el controlador pg
-        run: node --test --no-warnings=ExperimentalWarning tests/contract/*.contract.test.ts tests/postgres.test.ts tests/equivalence.test.ts
+        run: node --test --no-warnings=ExperimentalWarning tests/contract/*.contract.test.ts tests/postgres.test.ts tests/equivalence.test.ts tests/multitenant.postgres.test.ts
       - name: Migrar y arrancar el servidor contra PostgreSQL
         env:
           DATABASE_URL: postgresql://postgres@localhost:5432/postgres

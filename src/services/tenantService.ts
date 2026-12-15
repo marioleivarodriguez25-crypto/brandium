@@ -175,6 +175,9 @@ export class TenantService {
     }
     const existing = (await this.store.listMembers(ctx.tenantId)).find((m) => m.email.toLowerCase() === email.toLowerCase());
     if (existing) return fail(409, 'Esa persona ya es miembro de esta empresa', { errors: { email: 'Ya es miembro de esta empresa' } });
+    const pending = (await this.store.listInvitations(ctx.tenantId))
+      .some((i) => i.status === 'pending' && i.email.toLowerCase() === email.toLowerCase());
+    if (pending) return fail(409, 'Ya hay una invitación pendiente para ese correo', { errors: { email: 'Ya hay una invitación pendiente' } });
 
     const now = this.now();
     const token = randomBytes(32).toString('base64url');

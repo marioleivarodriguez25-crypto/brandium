@@ -250,6 +250,7 @@ CREATE TABLE IF NOT EXISTS invitations (
   updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_token ON invitations(token_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending ON invitations(tenant_id, lower(email)) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_invitations_tenant ON invitations(tenant_id, status);
 `;
 const TENANT_TABLES = [
