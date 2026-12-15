@@ -1,0 +1,156 @@
+/**
+ * Planes, precios y entitlements de Brandium (S4) — ÚNICA fuente de verdad comercial.
+ *
+ * Precios aprobados por Mario el 15 dic 2026 (sustituyen cualquier otro precio):
+ * Esencial 49 €/mes, Profesional 79 €/mes (plan a empujar), Grupo 99 €/mes, sin IVA.
+ *
+ * Este módulo es compartido (servidor + navegador vía web/shared) y NO contiene ningún
+ * secreto: los Stripe Price IDs y las claves viven solo en variables de entorno del
+ * servidor (ver src/billing/config.ts y docs/BILLING.md). El frontend solo envía el
+ * identificador del plan; el importe que se cobra lo fija Stripe con su Price.
+ *
+ * Funcionalidades que aún no existen (notificaciones, fianzas, importación CSV de
+ * ventas, multilocal, OCR, informes programados, comparativa entre locales) figuran
+ * como entitlements con `available: false`: la UI las marca «Próximamente» y nunca
+ * las anuncia como disponibles hoy. Grupo queda en lista de espera (no comprable)
+ * hasta que exista multilocal; se activa con BILLING_GRUPO_PURCHASABLE=1.
+ *
+ * Añadir un plan futuro = añadir una entrada aquí + sus Price IDs por entorno.
+ * Ningún otro sitio debe hardcodear precios ni límites.
+ */
+export const PLAN_IDS = ['esencial', 'profesional', 'grupo'];
+export const isPlanId = (v) => typeof v === 'string' && PLAN_IDS.includes(v);
+/** Periodicidades soportadas. El anual se configura por entorno (precio y Price ID). */
+export const BILLING_INTERVALS = ['month', 'year'];
+export const isBillingInterval = (v) => typeof v === 'string' && BILLING_INTERVALS.includes(v);
+/**
+ * Capacidades por plan. `available` dice si la funcionalidad existe hoy en el
+ * producto; un entitlement puede estar incluido en el plan pero aún no disponible.
+ */
+export const ENTITLEMENT_KEYS = [
+    'kitchen', // escandallos y Food Cost (Brandium Kitchen)
+    'purchasing', // ingredientes, proveedores y compras
+    'inventory', // inventario básico con alertas de stock
+    'finance', // Finanzas: ingresos y gastos
+    'reports', // 5 informes completos CSV/PDF
+    'ai', // Brandium AI (basada en reglas)
+    'notifications', // notificaciones (aún no existe)
+    'deposits', // fianzas (aún no existe)
+    'salesCsvImport', // importación CSV de ventas (aún no existe)
+    'multiLocation', // varios locales (aún no existe)
+    'locationComparison', // comparativa entre locales (aún no existe)
+    'ocr', // OCR de albaranes/facturas (aún no existe)
+    'scheduledReports', // informes programados (aún no existe)
+    'prioritySupport', // soporte prioritario
+];
+const ent = (label, included, available = true) => ({ label, included, available });
+export const PLANS = {
+    esencial: {
+        id: 'esencial',
+        name: 'Esencial',
+        tagline: 'Para controlar el coste de cada plato en un local.',
+        monthlyPriceCents: 4900,
+        currency: 'eur',
+        highlighted: false,
+        purchasable: true,
+        limits: { maxLocations: 1, maxUsers: 2 },
+        support: 'Soporte por correo',
+        entitlements: {
+            kitchen: ent('Escandallos y Food Cost (Brandium Kitchen)', true),
+            purchasing: ent('Ingredientes, proveedores y compras', true),
+            inventory: ent('Inventario básico con alertas de stock', true),
+            finance: ent('Finanzas: ingresos y gastos', true),
+            reports: ent('5 informes completos en CSV y PDF', false),
+            ai: ent('Brandium AI: detecciones, preguntas y simulador', false),
+            notifications: ent('Notificaciones', false, false),
+            deposits: ent('Fianzas', false, false),
+            salesCsvImport: ent('Importación CSV de ventas', false, false),
+            multiLocation: ent('Varios locales', false, false),
+            locationComparison: ent('Comparativa entre locales', false, false),
+            ocr: ent('OCR de albaranes y facturas', false, false),
+            scheduledReports: ent('Informes programados', false, false),
+            prioritySupport: ent('Soporte prioritario', false),
+        },
+    },
+    profesional: {
+        id: 'profesional',
+        name: 'Profesional',
+        tagline: 'Todo Esencial, con informes y Brandium AI para decidir con datos.',
+        monthlyPriceCents: 7900,
+        currency: 'eur',
+        highlighted: true,
+        purchasable: true,
+        limits: { maxLocations: 1, maxUsers: 5 },
+        support: 'Soporte por correo',
+        entitlements: {
+            kitchen: ent('Escandallos y Food Cost (Brandium Kitchen)', true),
+            purchasing: ent('Ingredientes, proveedores y compras', true),
+            inventory: ent('Inventario básico con alertas de stock', true),
+            finance: ent('Finanzas: ingresos y gastos', true),
+            reports: ent('5 informes completos en CSV y PDF', true),
+            ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
+            notifications: ent('Notificaciones', true, false),
+            deposits: ent('Fianzas', true, false),
+            salesCsvImport: ent('Importación CSV de ventas', true, false),
+            multiLocation: ent('Varios locales', false, false),
+            locationComparison: ent('Comparativa entre locales', false, false),
+            ocr: ent('OCR de albaranes y facturas', false, false),
+            scheduledReports: ent('Informes programados', false, false),
+            prioritySupport: ent('Soporte prioritario', false),
+        },
+    },
+    grupo: {
+        id: 'grupo',
+        name: 'Grupo',
+        tagline: 'Todo Profesional para grupos de hasta 3 locales.',
+        monthlyPriceCents: 9900,
+        currency: 'eur',
+        highlighted: false,
+        // Multilocal aún no existe: Grupo se anuncia como lista de espera, no se vende.
+        purchasable: false,
+        limits: { maxLocations: 3, maxUsers: null },
+        support: 'Soporte prioritario',
+        entitlements: {
+            kitchen: ent('Escandallos y Food Cost (Brandium Kitchen)', true),
+            purchasing: ent('Ingredientes, proveedores y compras', true),
+            inventory: ent('Inventario básico con alertas de stock', true),
+            finance: ent('Finanzas: ingresos y gastos', true),
+            reports: ent('5 informes completos en CSV y PDF', true),
+            ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
+            notifications: ent('Notificaciones', true, false),
+            deposits: ent('Fianzas', true, false),
+            salesCsvImport: ent('Importación CSV de ventas', true, false),
+            multiLocation: ent('Hasta 3 locales', true, false),
+            locationComparison: ent('Comparativa entre locales', true, false),
+            ocr: ent('OCR de albaranes y facturas', true, false),
+            scheduledReports: ent('Informes programados', true, false),
+            prioritySupport: ent('Soporte prioritario', true),
+        },
+    },
+};
+export const planById = (id) => PLANS[id];
+/** Estados de suscripción de Stripe que Brandium reconoce (más 'none' = sin suscripción). */
+export const SUBSCRIPTION_STATUSES = [
+    'trialing', 'active', 'past_due', 'unpaid', 'canceled',
+    'incomplete', 'incomplete_expired', 'paused',
+];
+export const isSubscriptionStatus = (v) => typeof v === 'string' && SUBSCRIPTION_STATUSES.includes(v);
+export const SUBSCRIPTION_STATUS_LABELS = {
+    none: 'Sin suscripción',
+    trialing: 'Prueba gratuita',
+    active: 'Activa',
+    past_due: 'Pago pendiente',
+    unpaid: 'Impagada',
+    canceled: 'Cancelada',
+    incomplete: 'Pago sin completar',
+    incomplete_expired: 'Pago caducado',
+    paused: 'Pausada',
+};
+/** Formato de precio para la UI: 4900 -> «49 €». Sin decimales si es entero. */
+export function formatPriceCents(cents, currency = 'eur') {
+    const euros = cents / 100;
+    const text = Number.isInteger(euros)
+        ? String(euros)
+        : euros.toFixed(2).replace('.', ',').replace(/0$/, '');
+    return currency === 'eur' ? `${text} €` : `${text} ${currency.toUpperCase()}`;
+}
