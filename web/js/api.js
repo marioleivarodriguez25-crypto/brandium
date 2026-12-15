@@ -167,6 +167,16 @@ export const api = {
     const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     return request('GET', `/api/audit${q.size ? `?${q}` : ''}`);
   },
+  // Facturación (S4): el navegador solo envía plan e intervalo; importes y claves, en el servidor.
+  billing: () => request('GET', '/api/billing'),
+  billingCheckout: (body) => request('POST', '/api/billing/checkout', body),
+  billingChangePlan: (body) => request('POST', '/api/billing/change-plan', body),
+  billingPortal: () => request('POST', '/api/billing/portal', {}),
+  billingCancel: () => request('POST', '/api/billing/cancel', {}),
+  billingReactivate: () => request('POST', '/api/billing/reactivate', {}),
+  billingTrial: (body) => request('POST', '/api/billing/trial', body),
+  billingInvoices: () => request('GET', '/api/billing/invoices'),
+  billingPaymentMethods: () => request('GET', '/api/billing/payment-methods'),
   backupStatus: () => request('GET', '/api/backup/status'),
   stageRestore: (file) => upload('/api/restore', file),
   cancelRestore: () => request('DELETE', '/api/restore'),

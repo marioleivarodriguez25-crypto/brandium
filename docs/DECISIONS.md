@@ -90,3 +90,19 @@ y fallo explícito si en producción no hay proveedor. `auth_tokens`/`auth_event
 (identidad global previa a elegir empresa). **Consecuencia:** el registro solo da acceso creando empresa propia
 o con invitación (rol invitado, sin escalada) y tras verificar el correo; enviar correo real exige credenciales
 del proveedor y dominio verificado, pendientes de configurar. Detalle en `docs/AUTH.md`.
+
+## ADR-017 · Stripe Billing en modo test con entitlement centralizado (S4)
+**Contexto:** S1-S3 dejaron PostgreSQL, multi-tenant con RLS y autenticación completa; faltaba cobrar
+suscripciones sin tocar Kitchen ni el motor financiero. **Decisión:** Stripe Billing con el SDK oficial
+de npm tras un puerto propio (`src/billing/stripeClient.ts`, import perezoso para no empaquetarlo en la
+demo), configuración solo por entorno y **solo modo test** (clave de producción = no arranca; sin claves
+no se cobra ni se bloquea nada). Planes 49/79/99 € sin IVA centralizados en `src/shared/billing.ts`
+(Profesional a empujar; Grupo en lista de espera; funcionalidades inexistentes como entitlements
+«próximamente»). Stripe es la fuente de verdad; la BD guarda la representación sincronizada por webhooks
+firmados e idempotentes (migración 0004 con RLS + FORCE, SQLite v6, memoria para la demo). El pago nunca
+se confirma por la URL de éxito. Entitlement centralizado por estado con gracia configurable y margen
+anti-retraso de sincronización; límites de usuarios/locales en servidor solo con `BILLING_ENFORCE=1`.
+**Consecuencia:** sin claves de Stripe (ni de test) en el entorno, la integración se probó con dobles y
+firma real de la librería, no contra Stripe Test Mode; faltan cuenta, precios test y webhooks reales
+(pasos en `docs/BILLING.md`). Activar cobros reales exige decisión expresa, claves de producción y
+facturación legal con IVA, fuera de S4.

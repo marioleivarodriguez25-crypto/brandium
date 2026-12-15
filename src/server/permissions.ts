@@ -33,6 +33,12 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/users') return method === 'GET' ? 'members:read' : 'members:write';
   if (path.startsWith('/api/users/')) return 'members:write';
   if (path === '/api/audit') return 'audit:read';
+  // Facturación (S4): el webhook es público porque lo autentica la firma de Stripe,
+  // no la sesión; el resto exige billing:read (consultar) o billing:write (modificar).
+  if (path === '/api/billing/webhook') return 'public';
+  if (path.startsWith('/api/billing/') || path === '/api/billing') {
+    return method === 'GET' || method === 'HEAD' ? 'billing:read' : 'billing:write';
+  }
   if (path === '/api/backup' || path.startsWith('/api/backup/') || path === '/api/restore') return 'tenant:admin';
   if (path === '/api/demo') return 'tenant:admin';
   if (path === '/api/settings') return method === 'GET' ? 'business:read' : 'settings:write';

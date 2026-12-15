@@ -6,6 +6,9 @@ import type { Repository } from '../src/data/repository.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
 import { currentTenantId } from '../src/tenancy/context.ts';
 import type { AccountsStore } from '../src/data/accountsStore.ts';
+import type {
+  BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
+} from '../src/billing/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -38,6 +41,11 @@ interface Global {
   tenants: Tenant[];
   memberships: Membership[];
   invitations: Invitation[];
+  billingCustomers: BillingCustomerRecord[];
+  subscriptions: SubscriptionRecord[];
+  paymentRecords: PaymentRecord[];
+  billingEvents: BillingEventRecord[];
+  billingTrials: TrialRecord[];
 }
 
 const empty = (): State => ({
@@ -52,9 +60,10 @@ const emptyGlobal = (): Global => ({
     createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
   }],
   memberships: [], invitations: [],
+  billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -379,7 +388,82 @@ export class MemoryRepository implements Repository, AccountsStore {
     this.g.invitations[i] = clone(inv);
     return true;
   }
+  // ───── Facturación (S4): en la demo no hay Stripe; el estado vive en memoria ─────
+  async getBillingCustomer() {
+    const x = this.g.billingCustomers.find((c) => c.tenantId === currentTenantId());
+    return x ? clone(x) : null;
+  }
+  async upsertBillingCustomer(c: BillingCustomerRecord) {
+    const tid = currentTenantId();
+    const i = this.g.billingCustomers.findIndex((x) => x.tenantId === tid);
+    const record = { ...clone(c), tenantId: tid };
+    if (i >= 0) this.g.billingCustomers[i] = record; else this.g.billingCustomers.push(record);
+  }
+  async findTenantByStripeCustomer(stripeCustomerId: string) {
+    return this.g.billingCustomers.find((c) => c.stripeCustomerId === stripeCustomerId)?.tenantId ?? null;
+  }
+  async getCurrentSubscription() {
+    const tid = currentTenantId();
+    const list = this.g.subscriptions.filter((s) => s.tenantId === tid)
+      .sort((a, b) => Number(['canceled', 'incomplete_expired'].includes(a.status))
+        - Number(['canceled', 'incomplete_expired'].includes(b.status))
+        || b.createdAt.localeCompare(a.createdAt));
+    return list[0] ? clone(list[0]) : null;
+  }
+  async getSubscriptionByStripeId(stripeSubscriptionId: string) {
+    const x = this.g.subscriptions.find(
+      (s) => s.stripeSubscriptionId === stripeSubscriptionId && s.tenantId === currentTenantId());
+    return x ? clone(x) : null;
+  }
+  async upsertSubscription(s: SubscriptionRecord) {
+    const tid = currentTenantId();
+    const i = this.g.subscriptions.findIndex((x) => x.stripeSubscriptionId === s.stripeSubscriptionId);
+    if (i >= 0) {
+      if (this.g.subscriptions[i]!.tenantId !== tid) return; // nunca pisar otra empresa
+      this.g.subscriptions[i] = { ...clone(s), tenantId: tid };
+    } else this.g.subscriptions.push({ ...clone(s), tenantId: tid });
+  }
+  async listPaymentRecords(limit = 24) {
+    const tid = currentTenantId();
+    return clone(this.g.paymentRecords.filter((p) => p.tenantId === tid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit));
+  }
+  async upsertPaymentRecord(p: PaymentRecord) {
+    const tid = currentTenantId();
+    const i = this.g.paymentRecords.findIndex((x) => x.stripeInvoiceId === p.stripeInvoiceId);
+    if (i >= 0) {
+      if (this.g.paymentRecords[i]!.tenantId !== tid) return;
+      this.g.paymentRecords[i] = { ...clone(p), tenantId: tid };
+    } else this.g.paymentRecords.push({ ...clone(p), tenantId: tid });
+  }
+  async recordBillingEvent(e: BillingEventRecord) {
+    if (this.g.billingEvents.some((x) => x.stripeEventId === e.stripeEventId)) return false;
+    this.g.billingEvents.push(clone(e));
+    return true;
+  }
+  async updateBillingEventOutcome(stripeEventId: string, outcome: BillingEventRecord['outcome'], detail: string, tenantId: string | null) {
+    const x = this.g.billingEvents.find((e) => e.stripeEventId === stripeEventId);
+    if (x) { x.outcome = outcome; x.detail = detail; if (tenantId) x.tenantId = tenantId; }
+  }
+  async listBillingEvents(limit = 50) {
+    return clone([...this.g.billingEvents]
+      .sort((a, b) => b.processedAt.localeCompare(a.processedAt)).slice(0, limit));
+  }
+  async getTrial() {
+    const x = this.g.billingTrials.find((t) => t.tenantId === currentTenantId());
+    return x ? clone(x) : null;
+  }
+  async upsertTrial(t: TrialRecord) {
+    const tid = currentTenantId();
+    const i = this.g.billingTrials.findIndex((x) => x.tenantId === tid);
+    const record = { ...clone(t), tenantId: tid };
+    if (i >= 0) this.g.billingTrials[i] = record; else this.g.billingTrials.push(record);
+  }
+  async trialExistsForEmailHash(emailHash: string, exceptTenantId: string) {
+    return this.g.billingTrials.some((t) => t.emailHash === emailHash && t.tenantId !== exceptTenantId);
+  }
+
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 5; }
+  schemaVersion(): number { return 6; }
   close(): void { /* nada que cerrar */ }
 }

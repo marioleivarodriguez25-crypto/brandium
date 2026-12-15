@@ -2,6 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
+  billing: 'facturación',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -18,5 +19,13 @@ export function describeRequest(method: string, segments: string[]): { action: s
   if (TAILS[tail] && segments.length > 2) return { action: TAILS[tail]!, entity };
   const verb = method === 'POST' ? 'Crear' : method === 'PUT' ? 'Modificar' : method === 'DELETE' ? 'Eliminar' : method;
   if (area === 'settings') return { action: 'Modificar ajustes del negocio', entity };
+  if (area === 'billing') {
+    const actions: Record<string, string> = {
+      checkout: 'Iniciar contratación de plan', 'change-plan': 'Cambiar de plan',
+      portal: 'Abrir portal de facturación de Stripe', cancel: 'Cancelar suscripción',
+      reactivate: 'Reactivar suscripción', trial: 'Iniciar prueba gratuita',
+    };
+    return { action: actions[tail] ?? 'Operación de facturación', entity };
+  }
   return { action: `${verb} ${entity}`, entity };
 }

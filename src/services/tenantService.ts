@@ -15,6 +15,10 @@ const sha = (token: string): string => createHash('sha256').update(token).digest
 export interface TenantServiceDeps {
   store: AccountsStore;
   now?: () => Date;
+  /** Límite de usuarios del plan (S4); sin él o con BILLING_ENFORCE apagado, siempre permite. */
+  assertCanAddMember?: (tenantId: string) => Promise<ServiceResult<{ ok: true }>>;
+  /** Límite de locales del plan (S4) al crear otra empresa. */
+  assertCanCreateLocation?: (userId: string) => Promise<ServiceResult<{ ok: true }>>;
 }
 
 /**
@@ -25,10 +29,14 @@ export interface TenantServiceDeps {
 export class TenantService {
   private readonly store: AccountsStore;
   private readonly now: () => Date;
+  private readonly assertCanAddMember: TenantServiceDeps['assertCanAddMember'];
+  private readonly assertCanCreateLocation: TenantServiceDeps['assertCanCreateLocation'];
 
   constructor(deps: TenantServiceDeps) {
     this.store = deps.store;
     this.now = deps.now ?? (() => new Date());
+    this.assertCanAddMember = deps.assertCanAddMember;
+    this.assertCanCreateLocation = deps.assertCanCreateLocation;
   }
 
   /** Empresas del usuario con su rol en cada una. */
@@ -60,6 +68,10 @@ export class TenantService {
     const legalName = typeof raw.legalName === 'string' && raw.legalName.trim() ? raw.legalName.trim() : null;
     if (legalName && legalName.length > 160) errors.legalName = 'La razón social no puede superar 160 caracteres';
     if (Object.keys(errors).length) return fail(400, 'Revisa los datos', { errors });
+    if (this.assertCanCreateLocation) {
+      const limit = await this.assertCanCreateLocation(user.id);
+      if (!limit.ok) return limit;
+    }
 
     const now = this.now().toISOString();
     const tenant: Tenant = {
@@ -179,6 +191,10 @@ export class TenantService {
       .some((i) => i.status === 'pending' && i.email.toLowerCase() === email.toLowerCase());
     if (pending) return fail(409, 'Ya hay una invitación pendiente para ese correo', { errors: { email: 'Ya hay una invitación pendiente' } });
 
+    if (this.assertCanAddMember) {
+      const limit = await this.assertCanAddMember(ctx.tenantId);
+      if (!limit.ok) return limit;
+    }
     const now = this.now();
     const token = randomBytes(32).toString('base64url');
     const invitation: Invitation = {
@@ -234,6 +250,10 @@ export class TenantService {
     }
     const now = this.now().toISOString();
     const existing = await this.store.getMembership(inv.tenantId, user.id);
+    if (!existing && this.assertCanAddMember) {
+      const limit = await this.assertCanAddMember(inv.tenantId);
+      if (!limit.ok) return limit;
+    }
     if (!existing) {
       await this.store.upsertMembership({
         tenantId: inv.tenantId, userId: user.id, role: inv.role, createdAt: now, updatedAt: now,

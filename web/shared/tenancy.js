@@ -25,11 +25,13 @@ export const PERMISSIONS = [
     'members:write', // invitar, cambiar roles y retirar miembros (nunca al propietario)
     'audit:read', // registro de actividad de la empresa
     'tenant:admin', // renombrar/suspender la empresa, copias y restauración
+    'billing:read', // ver plan, estado de la suscripción y facturas (S4)
+    'billing:write', // contratar, cambiar de plan, cancelar/reactivar, portal de Stripe (S4)
 ];
 export const ROLE_PERMISSIONS = {
     owner: PERMISSIONS,
-    admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read'],
-    manager: ['business:read', 'business:write'],
-    employee: ['business:read'],
+    admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read', 'billing:read', 'billing:write'],
+    manager: ['business:read', 'business:write', 'billing:read'],
+    employee: ['business:read', 'billing:read'],
 };
 export const hasPermission = (role, permission) => ROLE_PERMISSIONS[role].includes(permission);
