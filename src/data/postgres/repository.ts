@@ -4,7 +4,7 @@ import type {
   Recipe, RecipeLine, Supplier,
 } from '../../shared/types.ts';
 import type { UnitCode } from '../../shared/engine/units.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../../shared/tenancy.ts';
 import { tenantContext } from '../../tenancy/context.ts';
 import type { Repository } from '../repository.ts';
@@ -764,6 +764,44 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async clearAuthEvents(keyHash: string): Promise<void> {
     await this.qg('DELETE FROM auth_events WHERE key = $1', [keyHash]);
+  }
+
+  // ───── Notificaciones persistentes (S5) ─────
+  async createNotification(n: NotificationRecord): Promise<boolean> {
+    const r = await this.q(
+      `INSERT INTO notifications (id, tenant_id, dedupe_key, kind, severity, title, body, link, read_at, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz)
+       ON CONFLICT (tenant_id, dedupe_key) DO NOTHING RETURNING id::text AS id`,
+      [n.id, n.dedupeKey, n.kind, n.severity, n.title, n.body, n.link, n.readAt, n.createdAt]);
+    return r.length > 0;
+  }
+  async listNotifications(limit: number): Promise<NotificationRecord[]> {
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, dedupe_key, kind, severity, title, body, link,
+              ${TS('read_at')} AS read_at, ${TS('created_at')} AS created_at
+         FROM notifications WHERE tenant_id = brandium_current_tenant()
+        ORDER BY created_at DESC, id DESC LIMIT $1::int`, [limit]);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), dedupeKey: s(x.dedupe_key),
+      kind: s(x.kind) as NotificationRecord['kind'], severity: s(x.severity) as NotificationRecord['severity'],
+      title: s(x.title), body: s(x.body), link: sn(x.link), readAt: sn(x.read_at), createdAt: s(x.created_at),
+    }));
+  }
+  async countUnreadNotifications(): Promise<number> {
+    const r = await this.q('SELECT count(*)::int AS n FROM notifications WHERE tenant_id = brandium_current_tenant() AND read_at IS NULL');
+    return n(r[0]!.n);
+  }
+  async markNotificationRead(id: string, readAt: string): Promise<boolean> {
+    const r = await this.q(
+      `UPDATE notifications SET read_at = COALESCE(read_at, $2::timestamptz)
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`, [id, readAt]);
+    return r.length > 0;
+  }
+  async markAllNotificationsRead(readAt: string): Promise<number> {
+    const r = await this.q(
+      `UPDATE notifications SET read_at = $1::timestamptz
+        WHERE tenant_id = brandium_current_tenant() AND read_at IS NULL RETURNING id::text AS id`, [readAt]);
+    return r.length;
   }
 
   async getSettings(): Promise<Record<string, string>> {

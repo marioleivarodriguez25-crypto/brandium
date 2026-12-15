@@ -34,7 +34,7 @@ export const ENTITLEMENT_KEYS = [
     'finance', // Finanzas: ingresos y gastos
     'reports', // 5 informes completos CSV/PDF
     'ai', // Brandium AI (basada en reglas)
-    'notifications', // notificaciones (aún no existe)
+    'notifications', // notificaciones persistentes (S5)
     'deposits', // fianzas (aún no existe)
     'salesCsvImport', // importación CSV de ventas (aún no existe)
     'multiLocation', // varios locales (aún no existe)
@@ -89,7 +89,7 @@ export const PLANS = {
             finance: ent('Finanzas: ingresos y gastos', true),
             reports: ent('5 informes completos en CSV y PDF', true),
             ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
-            notifications: ent('Notificaciones', true, false),
+            notifications: ent('Notificaciones', true, true),
             deposits: ent('Fianzas', true, false),
             salesCsvImport: ent('Importación CSV de ventas', true, false),
             multiLocation: ent('Varios locales', false, false),
@@ -117,7 +117,7 @@ export const PLANS = {
             finance: ent('Finanzas: ingresos y gastos', true),
             reports: ent('5 informes completos en CSV y PDF', true),
             ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
-            notifications: ent('Notificaciones', true, false),
+            notifications: ent('Notificaciones', true, true),
             deposits: ent('Fianzas', true, false),
             salesCsvImport: ent('Importación CSV de ventas', true, false),
             multiLocation: ent('Hasta 3 locales', true, false),

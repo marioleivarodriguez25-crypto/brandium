@@ -42,6 +42,11 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/backup' || path.startsWith('/api/backup/') || path === '/api/restore') return 'tenant:admin';
   if (path === '/api/demo') return 'tenant:admin';
   if (path === '/api/settings') return method === 'GET' ? 'business:read' : 'settings:write';
+  // Experiencia SaaS (S5): onboarding solo quien configura la empresa; notificaciones
+  // las lee y marca cualquier miembro; cerrar la cuenta/empresa solo el propietario.
+  if (path === '/api/onboarding') return method === 'GET' ? 'business:read' : 'settings:write';
+  if (path === '/api/notifications' || path.startsWith('/api/notifications/')) return 'authenticated';
+  if (path === '/api/account/close') return 'tenant:admin';
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

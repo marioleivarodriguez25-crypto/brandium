@@ -17,6 +17,7 @@ import { SettingsService } from '../src/services/settingsService.ts';
 import { BackupService } from './demoBackup.ts';
 import { createApp } from '../src/server/http.ts';
 import { BillingService } from '../src/services/billingService.ts';
+import { ExperienceService } from '../src/services/experienceService.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
 
@@ -59,7 +60,10 @@ const billing = new BillingService({
   config: demoBillingConfig(),
   countMembers: async (tenantId) => (await repo.listMembers(tenantId)).length,
 });
-const admin = { auth, settings: new SettingsService(repo), audit: new AuditService(repo), backup: new BackupService(), billing };
+const settings = new SettingsService(repo);
+const audit = new AuditService(repo);
+const experience = new ExperienceService({ store: repo, settings, kitchen, purchasing, finance, audit, billing });
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

@@ -1,7 +1,7 @@
 import type {
   FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
 } from '../src/shared/types.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
 import { currentTenantId } from '../src/tenancy/context.ts';
@@ -30,6 +30,7 @@ interface State {
   settings: Record<string, string>;
   audit: AuditEntry[];
   auditSeq: number;
+  notifications: NotificationRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -50,7 +51,7 @@ interface Global {
 
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
-  settings: {}, audit: [], auditSeq: 0,
+  settings: {}, audit: [], auditSeq: 0, notifications: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -324,6 +325,26 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
   async pruneAuthEvents(beforeIso: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.at > beforeIso); }
   async clearAuthEvents(keyHash: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.key !== keyHash); }
+  async createNotification(n: NotificationRecord) {
+    if (this.s.notifications.some((x) => x.dedupeKey === n.dedupeKey)) return false;
+    this.s.notifications.push({ ...clone(n), tenantId: currentTenantId() });
+    return true;
+  }
+  async listNotifications(limit: number) {
+    return clone([...this.s.notifications].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit));
+  }
+  async countUnreadNotifications() { return this.s.notifications.filter((x) => !x.readAt).length; }
+  async markNotificationRead(id: string, readAt: string) {
+    const n = this.s.notifications.find((x) => x.id === id);
+    if (!n) return false;
+    n.readAt ??= readAt;
+    return true;
+  }
+  async markAllNotificationsRead(readAt: string) {
+    let count = 0;
+    for (const n of this.s.notifications) if (!n.readAt) { n.readAt = readAt; count++; }
+    return count;
+  }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
   async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, tenantId: currentTenantId(), id: ++this.s.auditSeq }); }

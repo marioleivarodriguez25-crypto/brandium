@@ -14,6 +14,7 @@ import type { AuditService } from '../services/auditService.ts';
 import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
 import type { BillingService } from '../services/billingService.ts';
+import type { ExperienceService } from '../services/experienceService.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
@@ -29,6 +30,8 @@ export interface AdminServices {
   backup: BackupPort;
   /** Facturación Stripe (S4). Sin él no hay rutas /api/billing (solo pruebas antiguas). */
   billing?: BillingService;
+  /** Experiencia SaaS (S5): onboarding, dashboard agregado y notificaciones. */
+  experience?: ExperienceService;
 }
 
 const COOKIE = 'brandium_session';
@@ -234,9 +237,21 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
   const json = (ctx: Ctx, status: number, body: unknown) => sendJson(ctx.res, status, body);
 
   add('GET', '/api/health', async (c) => json(c, 200, { status: 'ok' }));
-  add('GET', '/api/dashboard', async (c) =>
-    json(c, 200, { ...(await kitchen.dashboard()), ...(await purchasing.dashboardExtras()) }),
-  );
+  add('GET', '/api/dashboard', async (c) => {
+    const month = c.query.get('month') ?? undefined;
+    const monthsRaw = c.query.get('months');
+    const months = monthsRaw ? Number(monthsRaw) : undefined;
+    if (months !== undefined && (!Number.isInteger(months) || months < 2 || months > 24)) {
+      throw new HttpError(400, 'El número de meses debe estar entre 2 y 24');
+    }
+    if (admin?.experience && c.auth) {
+      return sendResult(c.res, await admin.experience.dashboard(
+        { tenantId: c.auth.tenant.id, userId: c.auth.user.id, role: c.auth.tenantRole },
+        { ...(month ? { month } : {}), ...(months ? { months } : {}) },
+      ));
+    }
+    return json(c, 200, { ...(await kitchen.dashboard()), ...(await purchasing.dashboardExtras()) });
+  });
   add('POST', '/api/demo', async (c) => sendResult(c.res, await kitchen.loadDemoData(), 201));
   add('DELETE', '/api/demo', async (c) => sendResult(c.res, await kitchen.deleteDemoData()));
 
@@ -318,6 +333,41 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
 
     add('GET', '/api/settings', async (c) => json(c, 200, await settings.get()));
     add('PUT', '/api/settings', async (c) => sendResult(c.res, await settings.update(await readJson(c.req))));
+
+    // Experiencia SaaS (S5)
+    if (admin.experience) {
+      const experience = admin.experience;
+      const ectx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/onboarding', async (c) => json(c, 200, await experience.onboarding()));
+      add('PUT', '/api/onboarding', async (c) => sendResult(c.res, await experience.saveOnboardingStep(ectx(c), await readJson(c.req))));
+      add('GET', '/api/notifications', async (c) => {
+        const limit = c.query.get('limit');
+        if (limit && !/^\d{1,3}$/.test(limit)) throw new HttpError(400, 'Parámetros no válidos');
+        json(c, 200, await experience.listNotifications(ectx(c), limit ? Number(limit) : 50));
+      });
+      add('POST', '/api/notifications/read-all', async (c) => json(c, 200, await experience.markAllRead()));
+      add('POST', '/api/notifications/:id/read', async (c) => sendResult(c.res, await experience.markRead(c.id)));
+    }
+    add('PUT', '/api/auth/profile', async (c) => {
+      const body = (await readJson(c.req)) as { name?: unknown } | null;
+      // Solo el nombre: rol y estado nunca se cambian desde el perfil propio.
+      sendResult(c.res, await auth.updateUser(c.auth!.user.id, { name: body?.name }, c.auth!.user.id));
+    });
+    add('POST', '/api/account/close', async (c) => {
+      const body = (await readJson(c.req)) as { confirmName?: unknown } | null;
+      if (typeof body?.confirmName !== 'string' || body.confirmName.trim() !== c.auth!.tenant.name) {
+        return json(c, 400, { error: 'Escribe el nombre exacto de la empresa para confirmar el cierre', code: 'confirm_name' });
+      }
+      const result = await auth.tenants.updateActive(
+        { tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole },
+        { status: 'suspended' },
+      );
+      if (!result.ok) return sendResult(c.res, result);
+      await auth.logoutAll(c.auth!.user.id);
+      await audit.record({ user: who(c), action: 'Cierre de la empresa', detail: c.auth!.tenant.name });
+      sendJson(c.res, 200, { ok: true, status: 'suspended' },
+        { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
+    });
 
     add('GET', '/api/users', async (c) => json(c, 200, await auth.listUsers()));
     add('POST', '/api/users', async (c) => sendResult(c.res, await auth.createUser(await readJson(c.req), { tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole }), 201));

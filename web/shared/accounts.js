@@ -12,6 +12,15 @@ export const DEFAULT_SETTINGS = {
     defaultVatPct: '10',
     defaultTargetFoodCostPct: '30',
     monthlyIncomeTarget: null,
+    establishmentType: '',
+    country: 'ES',
+    currency: 'EUR',
+    timezone: 'Europe/Madrid',
+    employeesCount: '',
+    locationsCount: '1',
+    serviceType: '',
+    fiscalRegime: '',
+    costPreferences: '',
 };
 export const PASSWORD_MIN = 10;
 export const PASSWORD_MAX = 200;
