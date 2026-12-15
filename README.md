@@ -131,20 +131,21 @@ Se aplica sola al abrir la base de datos y es idempotente. Antes de tocar una ba
 Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde esta fase **la API exige iniciar sesión**.
 
 - **Primer arranque**: sin usuarios, la aplicación pide crear la cuenta del propietario. Después no se puede repetir.
-- **Contraseñas**: scrypt con sal propia; mínimo 10 caracteres. Las respuestas de la API nunca incluyen el hash.
-- **Sesiones**: cookie `brandium_session` (HttpOnly, SameSite=Strict, `Secure` si llega por HTTPS). En BD solo se guarda el SHA-256 del token. Caduca a las 12 h sin actividad y a los 7 días como máximo. Cambiar el rol, desactivar o restablecer la contraseña de un usuario cierra sus sesiones.
-- **Intentos de acceso**: 5 fallos por correo+IP (o 20 por IP) bloquean 15 minutos. El mensaje de error es el mismo exista o no la cuenta. El contador vive en memoria: se reinicia con el servidor.
+- **Contraseñas**: Argon2id (m=64 MiB, t=3, p=4) con sal propia; los hashes scrypt heredados verifican y se re-hashean al entrar. Mínimo 10 caracteres. Las respuestas de la API nunca incluyen el hash.
+- **Sesiones**: cookie `brandium_session` (HttpOnly, SameSite=Strict, `Secure` siempre en producción). En BD solo se guarda el SHA-256 del token. Caduca a las 12 h sin actividad y a los 7 días como máximo, rota al entrar y al cambiar la contraseña, y se puede cerrar en todos los dispositivos. Cambiar el rol, desactivar o restablecer la contraseña de un usuario cierra sus sesiones. Las mutaciones autenticadas exigen CSRF (`brandium_csrf` + `x-csrf-token`).
+- **Intentos de acceso**: 5 fallos por correo+IP (o 20 por IP) bloquean 15 minutos, con contador persistente en BD. El mensaje de error es el mismo exista o no la cuenta.
+- **Registro y recuperación (S3)**: registro público creando empresa propia o con código de invitación (rol invitado), verificación de correo (24 h) y recuperación de contraseña (1 h) con tokens de un solo uso. Correo con Resend o Postmark por variables de entorno; sin proveedor en producción el envío falla de forma explícita. Detalle en `docs/AUTH.md`.
 - **Roles** (`src/server/permissions.ts`, una sola tabla): *propietario* (todo), *gestor* (crea/edita/borra datos de cocina, inventario, compras y finanzas), *solo lectura* (consulta, Brandium AI, comparador e informes). Lo que no está listado y modifica datos exige "gestor". Siempre queda al menos un propietario activo.
 - **Actividad**: cada cambio hecho con éxito, cada acceso y cada intento fallido se anota con usuario, fecha y acción. No se guarda el contenido enviado ni las lecturas. La tabla está protegida con disparadores contra UPDATE/DELETE.
 - **Negocio y objetivos**: nombre, datos fiscales, IVA y Food Cost por defecto (se proponen en formularios nuevos, no reescriben datos) y objetivo de ingresos mensuales (se muestra en Finanzas).
 - **Copia de seguridad**: descarga una copia consistente (`VACUUM INTO`) con todo, incluidos usuarios. **Restaurar** valida el fichero (cabecera, integridad, tablas de Brandium, versión no más nueva) y lo deja preparado; se aplica **al reiniciar el servidor**, guardando antes la base actual como `*.pre-restore-*.bak` y cerrando todas las sesiones.
-- Pruebas en `tests/accounts.test.ts`.
+- Pruebas en `tests/accounts.test.ts` y `tests/auth-s3.test.ts` (y `tests/auth.postgres.test.ts` sobre PostgreSQL real).
 
 ## Límites conocidos
 
 Fase 7:
 - **Sin HTTPS propio**: el login protege el acceso, pero la contraseña viaja en claro si se sirve por HTTP. Para exponerlo fuera de tu red, ponlo detrás de un proxy con TLS (la cookie pasa a `Secure` con `X-Forwarded-Proto: https`) y no cambies `HOST` sin eso.
-- El límite de intentos es en memoria (se reinicia con el servidor) y usa la IP del socket: detrás de un proxy, todos comparten IP. No hay doble factor ni recuperación de contraseña por correo: la restablece el propietario.
+- El límite de intentos usa la IP del socket: detrás de un proxy, todos comparten IP (el límite por correo+IP sigue aplicando). No hay doble factor. La verificación/recuperación por correo necesitan un proveedor real configurado (Resend/Postmark) con dominio verificado.
 - La restauración exige **reiniciar el servidor**; no se hace en caliente. Los usuarios y el registro vuelven al estado de la copia.
 - Los movimientos de inventario siguen sin guardar el usuario en su campo `actor`: quién los hizo consta en el registro de actividad, no en el libro.
 - Para el rol "solo lectura" la interfaz oculta los botones de edición, pero la garantía real es el servidor (responde 403).

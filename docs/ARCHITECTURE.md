@@ -25,7 +25,7 @@ Navegador (web/)  ──HTTP/JSON──▶  src/server (rutas, permisos, auditor
 | Motor | `src/shared/engine/` | Decimal BigInt (12 decimales), unidades, costes de cocina, compras, finanzas, reglas del asesor. Funciones puras, compartidas por servidor, navegador y demo. |
 | Validación | `src/shared/validation*.ts` | Valida y normaliza la entrada; autoritativa en el servidor. |
 | Tipos de cuentas | `src/shared/accounts.ts` | Roles, usuarios, sesiones, ajustes, auditoría. |
-| Datos | `src/data/` | Interfaz `Repository` (asíncrona) y `AccountsStore`; implementación SQLite (`sqlite.ts`, `SCHEMA_VERSION = 4`); restauración de copias (`restore.ts`). |
+| Datos | `src/data/` | Interfaz `Repository` (asíncrona) y `AccountsStore`; implementación SQLite (`sqlite.ts`, `SCHEMA_VERSION = 5`); restauración de copias (`restore.ts`). |
 | Servicios | `src/services/` | Lógica de negocio; devuelven `ServiceResult` con estados 400/401/403/404/409/429. |
 | HTTP | `src/server/http.ts` | Tabla de rutas `add(método, ruta, manejador)` (59 rutas). Cadena: autenticar → rol requerido → ruta → auditoría. |
 | Permisos | `src/server/permissions.ts` | `requiredRole(método, ruta)`: owner / manager / viewer. |
@@ -37,15 +37,16 @@ Navegador (web/)  ──HTTP/JSON──▶  src/server (rutas, permisos, auditor
 
 ## Seguridad existente
 
-scrypt para contraseñas; sesiones en base de datos (se guarda el SHA-256 del token); cookie `HttpOnly` + `SameSite=Strict`
-(`Secure` si hay TLS); caducidad por inactividad (12 h) y absoluta (7 d); bloqueo tras 5 intentos fallidos (en memoria del
-proceso); comprobación de `Origin` en escrituras; CSP restrictiva, `X-Frame-Options: DENY`, `nosniff`; auditoría con
-triggers de inmutabilidad.
+Argon2id para contraseñas (scrypt heredado verifica y se re-hashea); registro con verificación de correo y
+recuperación con tokens de un solo uso; sesiones en base de datos (se guarda el SHA-256 del token) con rotación;
+cookie `HttpOnly` + `SameSite=Strict` (`Secure` siempre en producción); CSRF double-submit en mutaciones
+autenticadas; caducidad por inactividad (12 h) y absoluta (7 d); límites persistentes en BD tras 5 intentos
+fallidos; comprobación de `Origin` en escrituras; CSP restrictiva, `X-Frame-Options: DENY`, `nosniff`; auditoría con
+triggers de inmutabilidad. Detalle en `docs/AUTH.md` (S3).
 
 ## Limitaciones conocidas (resumen; detalle en la auditoría)
 
-Varias empresas por instalación (S2, `docs/MULTITENANT.md`); sin suscripciones, correo ni integraciones; sesiones y bloqueo de login no
-compartibles entre instancias; copia de seguridad = archivo SQLite completo solo con una empresa (con varias, infraestructura); IVA fijado a 0/4/10/21 %; Brandium AI es un
+Varias empresas por instalación (S2, `docs/MULTITENANT.md`); sin suscripciones ni integraciones; el correo real exige proveedor configurado (Resend/Postmark, S3); copia de seguridad = archivo SQLite completo solo con una empresa (con varias, infraestructura); IVA fijado a 0/4/10/21 %; Brandium AI es un
 asistente de reglas, sin LLM; la demo no está verificada contra la implementación SQLite mediante pruebas de contrato.
 
 ## Archivos generados

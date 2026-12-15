@@ -78,3 +78,15 @@ explícitos. Los datos previos viven en la empresa histórica. El candado asesor
 **Consecuencia:** el aislamiento no depende solo del código: aunque una consulta olvide el filtro, la RLS y las FK compuestas
 impiden leer o relacionar datos de otra empresa. SQLite y la demo aplican el mismo modelo sin RLS (consultas por `tenant_id`).
 Detalle completo en `docs/MULTITENANT.md`.
+
+## ADR-016 · Autenticación propia con Argon2id y correo transaccional (S3)
+**Contexto:** había login del primer propietario con scrypt y bloqueo en memoria, pero no registro público,
+verificación ni recuperación. **Decisión:** autenticación propia sin proveedor de identidad externo: Argon2id
+(m=65536, t=3, p=4, OWASP) con verificación compatible de scrypt y re-hash transparente; tokens de correo de un
+solo uso guardados como SHA-256 (verificación 24 h, recuperación 1 h); límites persistentes en `auth_events`
+con claves hasheadas; CSRF double-submit además de SameSite=Strict y Origin; rotación de sesión al entrar y al
+cambiar la contraseña; correo por HTTP con Resend o Postmark según entorno, modo `dev` prohibido en producción
+y fallo explícito si en producción no hay proveedor. `auth_tokens`/`auth_events` sin RLS, como `users`/`sessions`
+(identidad global previa a elegir empresa). **Consecuencia:** el registro solo da acceso creando empresa propia
+o con invitación (rol invitado, sin escalada) y tras verificar el correo; enviar correo real exige credenciales
+del proveedor y dominio verificado, pendientes de configurar. Detalle en `docs/AUTH.md`.
