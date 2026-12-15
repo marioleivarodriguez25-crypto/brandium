@@ -11,6 +11,10 @@ import type { AccountsStore } from './accountsStore.ts';
 import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
 import { currentTenantId } from '../tenancy/context.ts';
+import type {
+  BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
+} from '../billing/store.ts';
+import type { BillingInterval, PlanId, SubscriptionStatus } from '../shared/billing.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -19,7 +23,7 @@ import { currentTenantId } from '../tenancy/context.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -274,6 +278,95 @@ CREATE TABLE IF NOT EXISTS auth_events (
 CREATE INDEX IF NOT EXISTS idx_auth_events_key_at ON auth_events(key, at);
 CREATE INDEX IF NOT EXISTS idx_auth_events_at ON auth_events(at);
 `;
+
+/** Migración v6 (S4): facturación Stripe. Representación sincronizada; Stripe manda.
+ *  Sin RLS en SQLite: el aislamiento lo aplican las consultas acotadas por tenant_id.
+ *  En PostgreSQL manda la migración 0004 con RLS + FORCE. billing_events es global
+ *  (idempotencia de webhooks, que llegan sin sesión) y billing_plans es catálogo. */
+const MIGRATION_V6_TABLES = `
+CREATE TABLE IF NOT EXISTS billing_plans (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  monthly_price_cents INTEGER NOT NULL CHECK (monthly_price_cents >= 0),
+  currency TEXT NOT NULL DEFAULT 'eur',
+  max_locations INTEGER NOT NULL CHECK (max_locations >= 1),
+  max_users INTEGER CHECK (max_users IS NULL OR max_users >= 1),
+  purchasable INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_customers (
+  tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  stripe_customer_id TEXT NOT NULL UNIQUE,
+  email TEXT,
+  name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  stripe_subscription_id TEXT NOT NULL UNIQUE,
+  stripe_customer_id TEXT NOT NULL,
+  stripe_price_id TEXT,
+  plan_id TEXT CHECK (plan_id IS NULL OR plan_id IN ('esencial','profesional','grupo')),
+  interval TEXT CHECK (interval IS NULL OR interval IN ('month','year')),
+  status TEXT NOT NULL CHECK (status IN ('trialing','active','past_due','unpaid','canceled','incomplete','incomplete_expired','paused')),
+  current_period_start TEXT,
+  current_period_end TEXT,
+  trial_start TEXT,
+  trial_end TEXT,
+  cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+  cancel_at TEXT,
+  canceled_at TEXT,
+  payment_failed_at TEXT,
+  last_event_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_tenant ON subscriptions(tenant_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS subscription_events (
+  stripe_event_id TEXT PRIMARY KEY,
+  type TEXT NOT NULL,
+  tenant_id TEXT REFERENCES tenants(id) ON DELETE SET NULL,
+  event_created_at TEXT NOT NULL,
+  processed_at TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('processed','ignored','duplicate','stale','error')),
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_events_tenant ON subscription_events(tenant_id, processed_at DESC);
+CREATE TABLE IF NOT EXISTS payment_records (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  stripe_invoice_id TEXT NOT NULL UNIQUE,
+  stripe_subscription_id TEXT,
+  stripe_customer_id TEXT,
+  number TEXT,
+  status TEXT,
+  amount_due_cents INTEGER NOT NULL DEFAULT 0,
+  amount_paid_cents INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'eur',
+  period_start TEXT,
+  period_end TEXT,
+  hosted_invoice_url TEXT,
+  invoice_pdf_url TEXT,
+  paid_at TEXT,
+  last_event_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payment_records_tenant ON payment_records(tenant_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS billing_trials (
+  tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL CHECK (plan_id IN ('esencial','profesional','grupo')),
+  started_at TEXT NOT NULL,
+  ends_at TEXT NOT NULL,
+  email_hash TEXT NOT NULL,
+  converted_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_billing_trials_email ON billing_trials(email_hash);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -319,7 +412,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -413,6 +506,28 @@ export class SqliteRepository implements Repository, AccountsStore {
         this.db.exec('UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL');
         this.db.exec(MIGRATION_V5_TABLES);
         this.db.exec('PRAGMA user_version = 5');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 6) {
+      if (version >= 1) this.backupBeforeMigration(path, 6);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V6_TABLES);
+        // Catálogo de planes aprobados (49/79/99 € sin IVA): espejo de src/shared/billing.ts.
+        const now = new Date().toISOString();
+        const seed = this.db.prepare(
+          `INSERT OR REPLACE INTO billing_plans
+             (id, name, monthly_price_cents, currency, max_locations, max_users, purchasable, updated_at)
+           VALUES (?,?,?,?,?,?,?,?)`,
+        );
+        seed.run('esencial', 'Esencial', 4900, 'eur', 1, 2, 1, now);
+        seed.run('profesional', 'Profesional', 7900, 'eur', 1, 5, 1, now);
+        seed.run('grupo', 'Grupo', 9900, 'eur', 3, null, 0, now);
+        this.db.exec('PRAGMA user_version = 6');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -841,6 +956,193 @@ export class SqliteRepository implements Repository, AccountsStore {
       'UPDATE invitations SET email=?, role=?, status=?, expires_at=?, accepted_at=?, updated_at=? WHERE id=? AND tenant_id=?',
     ).run(inv.email, inv.role, inv.status, inv.expiresAt, inv.acceptedAt, inv.updatedAt, inv.id, inv.tenantId);
     return Number(res.changes) > 0;
+  }
+
+  // ───── Facturación (S4): representación sincronizada de Stripe ─────
+  // Todas las consultas de empresa se acotan por tenant_id del contexto validado.
+
+  private billingCustomerFrom(r: Row): BillingCustomerRecord {
+    return {
+      tenantId: r.tenant_id as string, stripeCustomerId: r.stripe_customer_id as string,
+      email: (r.email as string | null) ?? null, name: (r.name as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async getBillingCustomer(): Promise<BillingCustomerRecord | null> {
+    const r = this.db.prepare('SELECT * FROM billing_customers WHERE tenant_id = ?').get(this.tid()) as Row | undefined;
+    return r ? this.billingCustomerFrom(r) : null;
+  }
+  async upsertBillingCustomer(c: BillingCustomerRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO billing_customers (tenant_id, stripe_customer_id, email, name, created_at, updated_at)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(tenant_id) DO UPDATE SET stripe_customer_id=excluded.stripe_customer_id,
+         email=excluded.email, name=excluded.name, updated_at=excluded.updated_at`,
+    ).run(this.tid(), c.stripeCustomerId, c.email, c.name, c.createdAt, c.updatedAt);
+  }
+  async findTenantByStripeCustomer(stripeCustomerId: string): Promise<string | null> {
+    const r = this.db.prepare('SELECT tenant_id FROM billing_customers WHERE stripe_customer_id = ?')
+      .get(stripeCustomerId) as Row | undefined;
+    return r ? (r.tenant_id as string) : null;
+  }
+
+  private subscriptionFrom(r: Row): SubscriptionRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      stripeSubscriptionId: r.stripe_subscription_id as string,
+      stripeCustomerId: r.stripe_customer_id as string,
+      stripePriceId: (r.stripe_price_id as string | null) ?? null,
+      planId: (r.plan_id as PlanId | null) ?? null,
+      interval: (r.interval as BillingInterval | null) ?? null,
+      status: r.status as SubscriptionStatus,
+      currentPeriodStart: (r.current_period_start as string | null) ?? null,
+      currentPeriodEnd: (r.current_period_end as string | null) ?? null,
+      trialStart: (r.trial_start as string | null) ?? null,
+      trialEnd: (r.trial_end as string | null) ?? null,
+      cancelAtPeriodEnd: r.cancel_at_period_end === 1,
+      cancelAt: (r.cancel_at as string | null) ?? null,
+      canceledAt: (r.canceled_at as string | null) ?? null,
+      paymentFailedAt: (r.payment_failed_at as string | null) ?? null,
+      lastEventAt: (r.last_event_at as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async getCurrentSubscription(): Promise<SubscriptionRecord | null> {
+    // La vigente: primero las no terminales, luego la más reciente.
+    const r = this.db.prepare(
+      `SELECT * FROM subscriptions WHERE tenant_id = ?
+        ORDER BY CASE WHEN status IN ('canceled','incomplete_expired') THEN 1 ELSE 0 END,
+                 created_at DESC, rowid DESC LIMIT 1`,
+    ).get(this.tid()) as Row | undefined;
+    return r ? this.subscriptionFrom(r) : null;
+  }
+  async getSubscriptionByStripeId(stripeSubscriptionId: string): Promise<SubscriptionRecord | null> {
+    const r = this.db.prepare(
+      'SELECT * FROM subscriptions WHERE stripe_subscription_id = ? AND tenant_id = ?',
+    ).get(stripeSubscriptionId, this.tid()) as Row | undefined;
+    return r ? this.subscriptionFrom(r) : null;
+  }
+  async upsertSubscription(s: SubscriptionRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO subscriptions (id, tenant_id, stripe_subscription_id, stripe_customer_id, stripe_price_id,
+         plan_id, interval, status, current_period_start, current_period_end, trial_start, trial_end,
+         cancel_at_period_end, cancel_at, canceled_at, payment_failed_at, last_event_at, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(stripe_subscription_id) DO UPDATE SET
+         stripe_customer_id=excluded.stripe_customer_id, stripe_price_id=excluded.stripe_price_id,
+         plan_id=excluded.plan_id, interval=excluded.interval, status=excluded.status,
+         current_period_start=excluded.current_period_start, current_period_end=excluded.current_period_end,
+         trial_start=excluded.trial_start, trial_end=excluded.trial_end,
+         cancel_at_period_end=excluded.cancel_at_period_end, cancel_at=excluded.cancel_at,
+         canceled_at=excluded.canceled_at, payment_failed_at=excluded.payment_failed_at,
+         last_event_at=excluded.last_event_at, updated_at=excluded.updated_at
+       WHERE subscriptions.tenant_id = excluded.tenant_id`,
+    ).run(
+      s.id, this.tid(), s.stripeSubscriptionId, s.stripeCustomerId, s.stripePriceId, s.planId, s.interval,
+      s.status, s.currentPeriodStart, s.currentPeriodEnd, s.trialStart, s.trialEnd,
+      s.cancelAtPeriodEnd ? 1 : 0, s.cancelAt, s.canceledAt, s.paymentFailedAt, s.lastEventAt,
+      s.createdAt, s.updatedAt,
+    );
+  }
+
+  private paymentFrom(r: Row): PaymentRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      stripeInvoiceId: r.stripe_invoice_id as string,
+      stripeSubscriptionId: (r.stripe_subscription_id as string | null) ?? null,
+      stripeCustomerId: (r.stripe_customer_id as string | null) ?? null,
+      number: (r.number as string | null) ?? null,
+      status: (r.status as string | null) ?? null,
+      amountDueCents: Number(r.amount_due_cents), amountPaidCents: Number(r.amount_paid_cents),
+      currency: r.currency as string,
+      periodStart: (r.period_start as string | null) ?? null,
+      periodEnd: (r.period_end as string | null) ?? null,
+      hostedInvoiceUrl: (r.hosted_invoice_url as string | null) ?? null,
+      invoicePdfUrl: (r.invoice_pdf_url as string | null) ?? null,
+      paidAt: (r.paid_at as string | null) ?? null,
+      lastEventAt: (r.last_event_at as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async listPaymentRecords(limit = 24): Promise<PaymentRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM payment_records WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+    ).all(this.tid(), limit) as Row[]).map((r) => this.paymentFrom(r));
+  }
+  async upsertPaymentRecord(p: PaymentRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO payment_records (id, tenant_id, stripe_invoice_id, stripe_subscription_id, stripe_customer_id,
+         number, status, amount_due_cents, amount_paid_cents, currency, period_start, period_end,
+         hosted_invoice_url, invoice_pdf_url, paid_at, last_event_at, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(stripe_invoice_id) DO UPDATE SET
+         stripe_subscription_id=excluded.stripe_subscription_id, stripe_customer_id=excluded.stripe_customer_id,
+         number=excluded.number, status=excluded.status, amount_due_cents=excluded.amount_due_cents,
+         amount_paid_cents=excluded.amount_paid_cents, currency=excluded.currency,
+         period_start=excluded.period_start, period_end=excluded.period_end,
+         hosted_invoice_url=excluded.hosted_invoice_url, invoice_pdf_url=excluded.invoice_pdf_url,
+         paid_at=excluded.paid_at, last_event_at=excluded.last_event_at, updated_at=excluded.updated_at
+       WHERE payment_records.tenant_id = excluded.tenant_id`,
+    ).run(
+      p.id, this.tid(), p.stripeInvoiceId, p.stripeSubscriptionId, p.stripeCustomerId, p.number, p.status,
+      p.amountDueCents, p.amountPaidCents, p.currency, p.periodStart, p.periodEnd, p.hostedInvoiceUrl,
+      p.invoicePdfUrl, p.paidAt, p.lastEventAt, p.createdAt, p.updatedAt,
+    );
+  }
+
+  async recordBillingEvent(e: BillingEventRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `INSERT OR IGNORE INTO subscription_events
+         (stripe_event_id, type, tenant_id, event_created_at, processed_at, outcome, detail)
+       VALUES (?,?,?,?,?,?,?)`,
+    ).run(e.stripeEventId, e.type, e.tenantId, e.eventCreatedAt, e.processedAt, e.outcome, e.detail);
+    return Number(res.changes) > 0;
+  }
+  async updateBillingEventOutcome(
+    stripeEventId: string, outcome: BillingEventRecord['outcome'], detail: string, tenantId: string | null,
+  ): Promise<void> {
+    this.db.prepare(
+      'UPDATE subscription_events SET outcome = ?, detail = ?, tenant_id = COALESCE(?, tenant_id) WHERE stripe_event_id = ?',
+    ).run(outcome, detail, tenantId, stripeEventId);
+  }
+  async listBillingEvents(limit = 50): Promise<BillingEventRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM subscription_events ORDER BY processed_at DESC, rowid DESC LIMIT ?',
+    ).all(limit) as Row[]).map((r) => ({
+      stripeEventId: r.stripe_event_id as string, type: r.type as string,
+      tenantId: (r.tenant_id as string | null) ?? null,
+      eventCreatedAt: r.event_created_at as string, processedAt: r.processed_at as string,
+      outcome: r.outcome as BillingEventRecord['outcome'], detail: r.detail as string,
+    }));
+  }
+
+  private trialFrom(r: Row): TrialRecord {
+    return {
+      tenantId: r.tenant_id as string, planId: r.plan_id as PlanId,
+      startedAt: r.started_at as string, endsAt: r.ends_at as string,
+      emailHash: r.email_hash as string,
+      convertedAt: (r.converted_at as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async getTrial(): Promise<TrialRecord | null> {
+    const r = this.db.prepare('SELECT * FROM billing_trials WHERE tenant_id = ?').get(this.tid()) as Row | undefined;
+    return r ? this.trialFrom(r) : null;
+  }
+  async upsertTrial(t: TrialRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO billing_trials (tenant_id, plan_id, started_at, ends_at, email_hash, converted_at, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(tenant_id) DO UPDATE SET plan_id=excluded.plan_id, started_at=excluded.started_at,
+         ends_at=excluded.ends_at, email_hash=excluded.email_hash, converted_at=excluded.converted_at,
+         updated_at=excluded.updated_at`,
+    ).run(this.tid(), t.planId, t.startedAt, t.endsAt, t.emailHash, t.convertedAt, t.createdAt, t.updatedAt);
+  }
+  async trialExistsForEmailHash(emailHash: string, exceptTenantId: string): Promise<boolean> {
+    const r = this.db.prepare(
+      'SELECT COUNT(*) AS n FROM billing_trials WHERE email_hash = ? AND tenant_id <> ?',
+    ).get(emailHash, exceptTenantId) as Row;
+    return Number(r.n) > 0;
   }
 
   async backupTo(targetPath: string): Promise<void> {

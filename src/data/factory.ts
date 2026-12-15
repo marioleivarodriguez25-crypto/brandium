@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
+import type { BillingStore } from '../billing/store.ts';
 import { SqliteRepository } from './sqlite.ts';
 import { applyPendingRestore } from './restore.ts';
 import { BackupService, ManagedBackupService, type BackupPort } from '../services/backupService.ts';
@@ -18,6 +19,8 @@ export interface DataLayer {
   driver: DbDriver;
   repo: Repository;
   store: AccountsStore;
+  /** Persistencia de facturación (S4): el mismo repositorio cumple el contrato. */
+  billing: BillingStore;
   backup: BackupPort;
   /** Descripción sin credenciales, para el arranque. */
   describe: string;
@@ -47,7 +50,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     const restoredFrom = applyPendingRestore(dbPath);
     const repo = new SqliteRepository(dbPath);
     return {
-      driver, repo, store: repo, backup: new BackupService({ store: repo, dbPath }), describe: `SQLite ${dbPath}`,
+      driver, repo, store: repo, billing: repo, backup: new BackupService({ store: repo, dbPath }), describe: `SQLite ${dbPath}`,
       notice: restoredFrom ? `Copia de seguridad restaurada. La base anterior se guardó en ${restoredFrom}` : undefined,
       close: async () => { repo.close(); },
     };
@@ -75,7 +78,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     const repo = new PostgresRepository(pool);
     repo.setSchemaVersion(st.current);
     return {
-      driver, repo, store: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
+      driver, repo, store: repo, billing: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
       ...(notice ? { notice } : {}), close: () => repo.close(),
     };
   } catch (err) {

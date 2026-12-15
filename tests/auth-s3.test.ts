@@ -384,8 +384,9 @@ test('migración SQLite a v5: usuarios existentes verificados y tablas de auth c
     raw.close();
 
     const up = new SqliteRepository(path);
-    assert.equal(up.schemaVersion(), 5);
-    assert.equal(SCHEMA_VERSION, 5);
+    // S4 subió el esquema a v6 (facturación); la migración v5 sigue aplicándose igual.
+    assert.equal(up.schemaVersion(), SCHEMA_VERSION);
+    assert.equal(SCHEMA_VERSION, 6);
     const user = await up.findUserByEmail('ana@bar.es');
     assert.ok(user?.emailVerifiedAt, 'el usuario existente queda verificado');
     const auth2 = new AuthService({ store: up, hash: fastHash, verify: fastVerify });

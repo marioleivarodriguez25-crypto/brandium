@@ -9,6 +9,10 @@ import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from 
 import { tenantContext } from '../../tenancy/context.ts';
 import type { Repository } from '../repository.ts';
 import type { AccountsStore } from '../accountsStore.ts';
+import type {
+  BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
+} from '../../billing/store.ts';
+import type { BillingInterval, PlanId, SubscriptionStatus } from '../../shared/billing.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -91,7 +95,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -118,27 +122,31 @@ export class PostgresRepository implements Repository, AccountsStore {
    * y lo restaura al salir.
    */
   private async withPgContext<T>(
-    ctx: { tenantId: string | null; userId?: string | null; invitationTokenHash?: string | null },
+    ctx: { tenantId: string | null; userId?: string | null; invitationTokenHash?: string | null; stripeCustomerId?: string | null; trialEmailHash?: string | null },
     fn: () => Promise<T>,
   ): Promise<T> {
     const existing = this.ctx.getStore();
     if (existing) {
       const prev = (await existing.query(
         `SELECT current_setting('app.tenant_id', true) AS t, current_setting('app.user_id', true) AS u,
-                current_setting('app.invitation_token_hash', true) AS i`,
+                current_setting('app.invitation_token_hash', true) AS i,
+                current_setting('app.stripe_customer_id', true) AS sc,
+                current_setting('app.trial_email_hash', true) AS th`,
       )).rows[0] as Row;
-      const apply = async (c: { tenantId: string | null; userId?: string | null; invitationTokenHash?: string | null }): Promise<void> => {
+      const apply = async (c: { tenantId: string | null; userId?: string | null; invitationTokenHash?: string | null; stripeCustomerId?: string | null; trialEmailHash?: string | null }): Promise<void> => {
         await existing.query(
           `SELECT set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true),
-                  set_config('app.invitation_token_hash', $3, true)`,
-          [c.tenantId ?? '', c.userId ?? '', c.invitationTokenHash ?? ''],
+                  set_config('app.invitation_token_hash', $3, true),
+                  set_config('app.stripe_customer_id', $4, true),
+                  set_config('app.trial_email_hash', $5, true)`,
+          [c.tenantId ?? '', c.userId ?? '', c.invitationTokenHash ?? '', c.stripeCustomerId ?? '', c.trialEmailHash ?? ''],
         );
       };
       await apply(ctx);
       try {
         return await fn();
       } finally {
-        await apply({ tenantId: (prev.t as string) || null, userId: (prev.u as string) || null, invitationTokenHash: (prev.i as string) || null });
+        await apply({ tenantId: (prev.t as string) || null, userId: (prev.u as string) || null, invitationTokenHash: (prev.i as string) || null, stripeCustomerId: (prev.sc as string) || null, trialEmailHash: (prev.th as string) || null });
       }
     }
     const client = await this.pool.connect();
@@ -147,8 +155,10 @@ export class PostgresRepository implements Repository, AccountsStore {
       await client.query('BEGIN');
       await client.query(
         `SELECT set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true),
-                set_config('app.invitation_token_hash', $3, true)`,
-        [ctx.tenantId ?? '', ctx.userId ?? '', ctx.invitationTokenHash ?? ''],
+                set_config('app.invitation_token_hash', $3, true),
+                set_config('app.stripe_customer_id', $4, true),
+                set_config('app.trial_email_hash', $5, true)`,
+        [ctx.tenantId ?? '', ctx.userId ?? '', ctx.invitationTokenHash ?? '', ctx.stripeCustomerId ?? '', ctx.trialEmailHash ?? ''],
       );
       const result = await this.ctx.run(client, fn);
       await client.query('COMMIT');
@@ -951,6 +961,207 @@ export class PostgresRepository implements Repository, AccountsStore {
         [inv.email, inv.role, inv.status, inv.expiresAt, inv.acceptedAt, inv.updatedAt, inv.id],
       );
       return r.length > 0;
+    });
+  }
+
+  // ───── Facturación (S4): representación sincronizada de Stripe, con RLS ─────
+
+  private static toBillingCustomer(r: Row): BillingCustomerRecord {
+    return {
+      tenantId: s(r.tenant_id), stripeCustomerId: s(r.stripe_customer_id),
+      email: sn(r.email), name: sn(r.name), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+  async getBillingCustomer(): Promise<BillingCustomerRecord | null> {
+    const r = await this.q(
+      `SELECT tenant_id::text AS tenant_id, stripe_customer_id, email, name,
+              ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at
+         FROM billing_customers WHERE tenant_id = brandium_current_tenant()`);
+    return r[0] ? PostgresRepository.toBillingCustomer(r[0]) : null;
+  }
+  async upsertBillingCustomer(c: BillingCustomerRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO billing_customers (tenant_id, stripe_customer_id, email, name, created_at, updated_at)
+       VALUES (brandium_current_tenant(),$1,$2,$3,$4::timestamptz,$5::timestamptz)
+       ON CONFLICT (tenant_id) DO UPDATE SET stripe_customer_id = EXCLUDED.stripe_customer_id,
+         email = EXCLUDED.email, name = EXCLUDED.name, updated_at = EXCLUDED.updated_at`,
+      [c.stripeCustomerId, c.email, c.name, c.createdAt, c.updatedAt]);
+  }
+  async findTenantByStripeCustomer(stripeCustomerId: string): Promise<string | null> {
+    // Webhook sin sesión: la política RLS solo deja ver la fila con el id exacto fijado.
+    return this.withPgContext({ tenantId: null, stripeCustomerId }, async () => {
+      const r = await this.q(
+        'SELECT tenant_id::text AS tenant_id FROM billing_customers WHERE stripe_customer_id = $1',
+        [stripeCustomerId]);
+      return r[0] ? s(r[0].tenant_id) : null;
+    });
+  }
+
+  private static readonly SUB_COLS = `id::text AS id, tenant_id::text AS tenant_id, stripe_subscription_id,
+    stripe_customer_id, stripe_price_id, plan_id, interval, status,
+    ${TS('current_period_start')} AS current_period_start, ${TS('current_period_end')} AS current_period_end,
+    ${TS('trial_start')} AS trial_start, ${TS('trial_end')} AS trial_end,
+    cancel_at_period_end::int AS cancel_at_period_end, ${TS('cancel_at')} AS cancel_at,
+    ${TS('canceled_at')} AS canceled_at, ${TS('payment_failed_at')} AS payment_failed_at,
+    ${TS('last_event_at')} AS last_event_at, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+
+  private static toSubscription(r: Row): SubscriptionRecord {
+    return {
+      id: s(r.id), tenantId: s(r.tenant_id), stripeSubscriptionId: s(r.stripe_subscription_id),
+      stripeCustomerId: s(r.stripe_customer_id), stripePriceId: sn(r.stripe_price_id),
+      planId: (sn(r.plan_id) as PlanId | null), interval: (sn(r.interval) as BillingInterval | null),
+      status: s(r.status) as SubscriptionStatus,
+      currentPeriodStart: sn(r.current_period_start), currentPeriodEnd: sn(r.current_period_end),
+      trialStart: sn(r.trial_start), trialEnd: sn(r.trial_end),
+      cancelAtPeriodEnd: b(r.cancel_at_period_end), cancelAt: sn(r.cancel_at),
+      canceledAt: sn(r.canceled_at), paymentFailedAt: sn(r.payment_failed_at),
+      lastEventAt: sn(r.last_event_at), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+  async getCurrentSubscription(): Promise<SubscriptionRecord | null> {
+    const r = await this.q(
+      `SELECT ${PostgresRepository.SUB_COLS} FROM subscriptions
+        WHERE tenant_id = brandium_current_tenant()
+        ORDER BY CASE WHEN status IN ('canceled','incomplete_expired') THEN 1 ELSE 0 END,
+                 created_at DESC LIMIT 1`);
+    return r[0] ? PostgresRepository.toSubscription(r[0]) : null;
+  }
+  async getSubscriptionByStripeId(stripeSubscriptionId: string): Promise<SubscriptionRecord | null> {
+    const r = await this.q(
+      `SELECT ${PostgresRepository.SUB_COLS} FROM subscriptions
+        WHERE stripe_subscription_id = $1 AND tenant_id = brandium_current_tenant()`,
+      [stripeSubscriptionId]);
+    return r[0] ? PostgresRepository.toSubscription(r[0]) : null;
+  }
+  async upsertSubscription(sub: SubscriptionRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO subscriptions (id, tenant_id, stripe_subscription_id, stripe_customer_id, stripe_price_id,
+         plan_id, interval, status, current_period_start, current_period_end, trial_start, trial_end,
+         cancel_at_period_end, cancel_at, canceled_at, payment_failed_at, last_event_at, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz,
+               $10::timestamptz,$11::timestamptz,$12::boolean,$13::timestamptz,$14::timestamptz,
+               $15::timestamptz,$16::timestamptz,$17::timestamptz,$18::timestamptz)
+       ON CONFLICT (stripe_subscription_id) DO UPDATE SET
+         stripe_customer_id = EXCLUDED.stripe_customer_id, stripe_price_id = EXCLUDED.stripe_price_id,
+         plan_id = EXCLUDED.plan_id, interval = EXCLUDED.interval, status = EXCLUDED.status,
+         current_period_start = EXCLUDED.current_period_start, current_period_end = EXCLUDED.current_period_end,
+         trial_start = EXCLUDED.trial_start, trial_end = EXCLUDED.trial_end,
+         cancel_at_period_end = EXCLUDED.cancel_at_period_end, cancel_at = EXCLUDED.cancel_at,
+         canceled_at = EXCLUDED.canceled_at, payment_failed_at = EXCLUDED.payment_failed_at,
+         last_event_at = EXCLUDED.last_event_at, updated_at = EXCLUDED.updated_at
+       WHERE subscriptions.tenant_id = EXCLUDED.tenant_id`,
+      [sub.id, sub.stripeSubscriptionId, sub.stripeCustomerId, sub.stripePriceId, sub.planId, sub.interval,
+        sub.status, sub.currentPeriodStart, sub.currentPeriodEnd, sub.trialStart, sub.trialEnd,
+        sub.cancelAtPeriodEnd, sub.cancelAt, sub.canceledAt, sub.paymentFailedAt, sub.lastEventAt,
+        sub.createdAt, sub.updatedAt]);
+  }
+
+  private static readonly PAY_COLS = `id::text AS id, tenant_id::text AS tenant_id, stripe_invoice_id,
+    stripe_subscription_id, stripe_customer_id, number, status,
+    amount_due_cents::int AS amount_due_cents, amount_paid_cents::int AS amount_paid_cents, currency,
+    ${TS('period_start')} AS period_start, ${TS('period_end')} AS period_end,
+    hosted_invoice_url, invoice_pdf_url, ${TS('paid_at')} AS paid_at,
+    ${TS('last_event_at')} AS last_event_at, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+
+  private static toPayment(r: Row): PaymentRecord {
+    return {
+      id: s(r.id), tenantId: s(r.tenant_id), stripeInvoiceId: s(r.stripe_invoice_id),
+      stripeSubscriptionId: sn(r.stripe_subscription_id), stripeCustomerId: sn(r.stripe_customer_id),
+      number: sn(r.number), status: sn(r.status),
+      amountDueCents: n(r.amount_due_cents), amountPaidCents: n(r.amount_paid_cents),
+      currency: s(r.currency), periodStart: sn(r.period_start), periodEnd: sn(r.period_end),
+      hostedInvoiceUrl: sn(r.hosted_invoice_url), invoicePdfUrl: sn(r.invoice_pdf_url),
+      paidAt: sn(r.paid_at), lastEventAt: sn(r.last_event_at),
+      createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+  async listPaymentRecords(limit = 24): Promise<PaymentRecord[]> {
+    const r = await this.q(
+      `SELECT ${PostgresRepository.PAY_COLS} FROM payment_records
+        WHERE tenant_id = brandium_current_tenant() ORDER BY created_at DESC LIMIT $1::int`, [limit]);
+    return r.map(PostgresRepository.toPayment);
+  }
+  async upsertPaymentRecord(p: PaymentRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO payment_records (id, tenant_id, stripe_invoice_id, stripe_subscription_id, stripe_customer_id,
+         number, status, amount_due_cents, amount_paid_cents, currency, period_start, period_end,
+         hosted_invoice_url, invoice_pdf_url, paid_at, last_event_at, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5,$6,$7::int,$8::int,$9,
+               $10::timestamptz,$11::timestamptz,$12,$13,$14::timestamptz,$15::timestamptz,
+               $16::timestamptz,$17::timestamptz)
+       ON CONFLICT (stripe_invoice_id) DO UPDATE SET
+         stripe_subscription_id = EXCLUDED.stripe_subscription_id,
+         stripe_customer_id = EXCLUDED.stripe_customer_id, number = EXCLUDED.number,
+         status = EXCLUDED.status, amount_due_cents = EXCLUDED.amount_due_cents,
+         amount_paid_cents = EXCLUDED.amount_paid_cents, currency = EXCLUDED.currency,
+         period_start = EXCLUDED.period_start, period_end = EXCLUDED.period_end,
+         hosted_invoice_url = EXCLUDED.hosted_invoice_url, invoice_pdf_url = EXCLUDED.invoice_pdf_url,
+         paid_at = EXCLUDED.paid_at, last_event_at = EXCLUDED.last_event_at, updated_at = EXCLUDED.updated_at
+       WHERE payment_records.tenant_id = EXCLUDED.tenant_id`,
+      [p.id, p.stripeInvoiceId, p.stripeSubscriptionId, p.stripeCustomerId, p.number, p.status,
+        p.amountDueCents, p.amountPaidCents, p.currency, p.periodStart, p.periodEnd,
+        p.hostedInvoiceUrl, p.invoicePdfUrl, p.paidAt, p.lastEventAt, p.createdAt, p.updatedAt]);
+  }
+
+  async recordBillingEvent(e: BillingEventRecord): Promise<boolean> {
+    const r = await this.qg(
+      `INSERT INTO subscription_events (stripe_event_id, type, tenant_id, event_created_at, processed_at, outcome, detail)
+       VALUES ($1,$2,$3::uuid,$4::timestamptz,$5::timestamptz,$6,$7)
+       ON CONFLICT (stripe_event_id) DO NOTHING RETURNING stripe_event_id`,
+      [e.stripeEventId, e.type, e.tenantId, e.eventCreatedAt, e.processedAt, e.outcome, e.detail]);
+    return r.length > 0;
+  }
+  async updateBillingEventOutcome(
+    stripeEventId: string, outcome: BillingEventRecord['outcome'], detail: string, tenantId: string | null,
+  ): Promise<void> {
+    await this.qg(
+      `UPDATE subscription_events SET outcome = $2, detail = $3,
+         tenant_id = COALESCE($4::uuid, tenant_id) WHERE stripe_event_id = $1`,
+      [stripeEventId, outcome, detail.slice(0, 500), tenantId]);
+  }
+  async listBillingEvents(limit = 50): Promise<BillingEventRecord[]> {
+    const r = await this.qg(
+      `SELECT stripe_event_id, type, tenant_id::text AS tenant_id,
+              ${TS('event_created_at')} AS event_created_at, ${TS('processed_at')} AS processed_at,
+              outcome, detail
+         FROM subscription_events ORDER BY processed_at DESC LIMIT $1::int`, [limit]);
+    return r.map((x) => ({
+      stripeEventId: s(x.stripe_event_id), type: s(x.type), tenantId: sn(x.tenant_id),
+      eventCreatedAt: s(x.event_created_at), processedAt: s(x.processed_at),
+      outcome: s(x.outcome) as BillingEventRecord['outcome'], detail: s(x.detail),
+    }));
+  }
+
+  private static toTrial(r: Row): TrialRecord {
+    return {
+      tenantId: s(r.tenant_id), planId: s(r.plan_id) as PlanId,
+      startedAt: s(r.started_at), endsAt: s(r.ends_at), emailHash: s(r.email_hash),
+      convertedAt: sn(r.converted_at), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+    };
+  }
+  async getTrial(): Promise<TrialRecord | null> {
+    const r = await this.q(
+      `SELECT tenant_id::text AS tenant_id, plan_id, ${TS('started_at')} AS started_at,
+              ${TS('ends_at')} AS ends_at, email_hash, ${TS('converted_at')} AS converted_at,
+              ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at
+         FROM billing_trials WHERE tenant_id = brandium_current_tenant()`);
+    return r[0] ? PostgresRepository.toTrial(r[0]) : null;
+  }
+  async upsertTrial(t: TrialRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO billing_trials (tenant_id, plan_id, started_at, ends_at, email_hash, converted_at, created_at, updated_at)
+       VALUES (brandium_current_tenant(),$1,$2::timestamptz,$3::timestamptz,$4,$5::timestamptz,$6::timestamptz,$7::timestamptz)
+       ON CONFLICT (tenant_id) DO UPDATE SET plan_id = EXCLUDED.plan_id, started_at = EXCLUDED.started_at,
+         ends_at = EXCLUDED.ends_at, email_hash = EXCLUDED.email_hash,
+         converted_at = EXCLUDED.converted_at, updated_at = EXCLUDED.updated_at`,
+      [t.planId, t.startedAt, t.endsAt, t.emailHash, t.convertedAt, t.createdAt, t.updatedAt]);
+  }
+  async trialExistsForEmailHash(emailHash: string, exceptTenantId: string): Promise<boolean> {
+    return this.withPgContext({ tenantId: null, trialEmailHash: emailHash }, async () => {
+      const r = await this.q(
+        'SELECT count(*)::int AS n FROM billing_trials WHERE email_hash = $1 AND tenant_id <> $2::uuid',
+        [emailHash, exceptTenantId]);
+      return n(r[0]!.n) > 0;
     });
   }
 
