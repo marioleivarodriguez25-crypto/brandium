@@ -29,10 +29,11 @@ export const PERMISSIONS = [
     'billing:write', // contratar, cambiar de plan, cancelar/reactivar, portal de Stripe (S4)
     'privacy:manage', // gestionar solicitudes de derechos e incidentes de la empresa (S6)
     'privacy:export', // exportar los datos de la empresa y solicitar su eliminación (S6)
+    'beta:manage', // ver y gestionar todo el feedback beta de la empresa (S8)
 ];
 export const ROLE_PERMISSIONS = {
     owner: PERMISSIONS,
-    admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read', 'billing:read', 'billing:write', 'privacy:manage', 'privacy:export'],
+    admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read', 'billing:read', 'billing:write', 'privacy:manage', 'privacy:export', 'beta:manage'],
     manager: ['business:read', 'business:write', 'billing:read'],
     employee: ['business:read', 'billing:read'],
 };

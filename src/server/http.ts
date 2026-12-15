@@ -16,6 +16,7 @@ import type { BackupPort } from '../services/backupService.ts';
 import type { BillingService } from '../services/billingService.ts';
 import type { ExperienceService } from '../services/experienceService.ts';
 import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
+import type { BetaService } from '../services/betaService.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
@@ -36,6 +37,8 @@ export interface AdminServices {
   experience?: ExperienceService;
   /** Centro de privacidad RGPD (S6): documentos, derechos, cookies, incidentes, exportación. */
   privacy?: PrivacyService;
+  /** Beta privada (S8): feedback por empresa y métricas internas de activación. */
+  beta?: BetaService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -488,6 +491,20 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
           return json(c, 500, { error: 'Error procesando el webhook' });
         }
       });
+    }
+
+    // Beta privada (S8): feedback del piloto dentro de su empresa y métricas
+    // internas de activación. Sin registro de prospectos ni métricas globales:
+    // exigirían un rol de plataforma que aún no existe (docs/BETA.md).
+    if (admin.beta) {
+      const beta = admin.beta;
+      const bctx2 = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/beta/feedback', async (c) => json(c, 200, await beta.listFeedback(bctx2(c))));
+      add('POST', '/api/beta/feedback', async (c) =>
+        sendResult(c.res, await beta.createFeedback(bctx2(c), await readJson(c.req)), 201));
+      add('PUT', '/api/beta/feedback/:id', async (c) =>
+        sendResult(c.res, await beta.updateFeedback(bctx2(c), c.id, await readJson(c.req))));
+      add('GET', '/api/beta/metrics', async (c) => json(c, 200, await beta.metrics(bctx2(c))));
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;
