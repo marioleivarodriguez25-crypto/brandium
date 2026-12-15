@@ -39,7 +39,7 @@ const LOCK_WINDOW_MS = 15 * 60 * 1000;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export const toPublic = (u: UserRecord): PublicUser => ({
-  id: u.id, email: u.email, name: u.name, role: u.role, active: u.active, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt,
+  id: u.id, email: u.email, name: u.name, role: u.role, active: u.active, emailVerified: u.emailVerifiedAt !== null, emailVerifiedAt: u.emailVerifiedAt, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt,
 });
 
 const sha = (token: string): string => createHash('sha256').update(token).digest('hex');
@@ -225,7 +225,7 @@ export class AuthService {
     if (await this.store.findUserByEmail(v.email)) return fail(409, 'Ya existe un usuario con ese correo', { errors: { email: 'Ya existe un usuario con ese correo' } });
     const now = this.now().toISOString();
     const user: UserRecord = {
-      id: randomUUID(), email: v.email, name: v.name, role: v.role, passwordHash: await this.hash(v.password), active: true, createdAt: now, updatedAt: now, lastLoginAt: null,
+      id: randomUUID(), email: v.email, name: v.name, role: v.role, passwordHash: await this.hash(v.password), active: true, emailVerifiedAt: now, createdAt: now, updatedAt: now, lastLoginAt: null,
     };
     await this.store.createUser(user);
     return ok(user);

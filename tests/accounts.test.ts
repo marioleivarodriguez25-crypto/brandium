@@ -16,7 +16,8 @@ import { AuthService } from '../src/services/authService.ts';
 import { AuditService } from '../src/services/auditService.ts';
 import { SettingsService } from '../src/services/settingsService.ts';
 import { BackupService } from '../src/services/backupService.ts';
-import { hashPassword, verifyPassword } from '../src/services/passwords.ts';
+import { hashPassword, needsRehash, verifyPassword } from '../src/services/passwords.ts';
+import { scryptSync } from 'node:crypto';
 import type { ServiceResult } from '../src/services/result.ts';
 import { createApp } from '../src/server/http.ts';
 import { requiredRole } from '../src/server/permissions.ts';
@@ -44,14 +45,21 @@ const owner = { name: 'Ana', email: 'ana@bar.es', password: PW };
 
 // ───────────── Contraseñas ─────────────
 
-test('scrypt: verifica, rechaza y no repite el hash', async () => {
+test('argon2id: verifica, rechaza y no repite el hash; scrypt heredado sigue verificando', async () => {
   const a = await hashPassword(PW);
   const b = await hashPassword(PW);
   assert.notEqual(a, b);
-  assert.ok(a.startsWith('scrypt$'));
+  assert.ok(a.startsWith('$argon2id$v=19$m=65536,t=3,p=4$'), a);
   assert.ok(await verifyPassword(PW, a));
   assert.ok(!(await verifyPassword(PW + 'x', a)));
   assert.ok(!(await verifyPassword(PW, 'basura')));
+  assert.equal(needsRehash(a), false);
+  // Hash heredado de las fases anteriores (scrypt): verifica y pide re-hash a Argon2id.
+  const salt = Buffer.from('sal-heredada-123');
+  const legacy = `scrypt$16384$8$1$${salt.toString('base64')}$${scryptSync(PW.normalize('NFKC'), salt, 32, { N: 16384, r: 8, p: 1 }).toString('base64')}`;
+  assert.ok(await verifyPassword(PW, legacy));
+  assert.ok(!(await verifyPassword(PW + 'x', legacy)));
+  assert.equal(needsRehash(legacy), true);
 });
 
 // ───────────── Alta, login y sesiones ─────────────

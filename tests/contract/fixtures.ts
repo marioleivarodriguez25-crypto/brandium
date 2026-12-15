@@ -43,7 +43,7 @@ export const finance = (o: Partial<FinanceEntry> = {}): FinanceEntry => ({
 });
 
 export const user = (o: Partial<UserRecord> = {}): UserRecord => ({
-  id: uuid(), email: `u${uuid().slice(0, 8)}@example.com`, name: 'Usuario', role: 'owner', passwordHash: 'scrypt$x', active: true,
+  id: uuid(), email: `u${uuid().slice(0, 8)}@example.com`, name: 'Usuario', role: 'owner', passwordHash: 'scrypt$x', active: true, emailVerifiedAt: T0,
   createdAt: T0, updatedAt: T0, lastLoginAt: null, ...o,
 });
 
