@@ -15,7 +15,12 @@ export type Requirement = 'public' | 'authenticated' | Permission;
 export function requiredPermission(method: string, pathname: string): Requirement {
   const path = pathname.replace(/\/+$/, '') || '/';
   if (path === '/api/health') return 'public';
-  if (path === '/api/auth/status' || path === '/api/auth/login' || path === '/api/auth/setup') return 'public';
+  // Públicos solo los de autenticación imprescindibles sin sesión (S3): estado, alta del
+  // primer propietario, login, registro, verificación y recuperación de contraseña.
+  if (path === '/api/auth/status' || path === '/api/auth/login' || path === '/api/auth/setup'
+    || path === '/api/auth/register' || path === '/api/auth/verify-email'
+    || path === '/api/auth/resend-verification' || path === '/api/auth/forgot-password'
+    || path === '/api/auth/reset-password') return 'public';
   if (path.startsWith('/api/auth/')) return 'authenticated'; // logout, password: cualquier usuario autenticado
   // Empresas: listar/crear/cambiar/aceptar invitación solo exige sesión; la membresía se valida en el servicio.
   if (path === '/api/tenants' || path === '/api/tenants/switch' || path === '/api/invitations/accept') return 'authenticated';

@@ -8,7 +8,7 @@ import type {
 import type { UnitCode } from '../shared/engine/units.ts';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
-import type { AuditEntry, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 
@@ -19,7 +19,7 @@ import { currentTenantId } from '../tenancy/context.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -253,6 +253,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_token ON invitations(token_has
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending ON invitations(tenant_id, lower(email)) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_invitations_tenant ON invitations(tenant_id, status);
 `;
+
+/** Migración v5 (S3): verificación de correo, tokens de un solo uso y límites persistentes.
+ *  Identidad global (sin tenant_id), como users/sessions. */
+const MIGRATION_V5_TABLES = `
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  purpose    TEXT NOT NULL CHECK (purpose IN ('verify_email','password_reset')),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  used_at    TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id, purpose);
+CREATE TABLE IF NOT EXISTS auth_events (
+  key TEXT NOT NULL,
+  at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_events_key_at ON auth_events(key, at);
+CREATE INDEX IF NOT EXISTS idx_auth_events_at ON auth_events(at);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -377,6 +398,21 @@ export class SqliteRepository implements Repository, AccountsStore {
       try {
         this.migrateV4();
         this.db.exec('PRAGMA user_version = 4');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 5) {
+      if (version >= 1) this.backupBeforeMigration(path, 5);
+      this.db.exec('BEGIN');
+      try {
+        this.addColumn('users', 'email_verified_at', 'TEXT');
+        // Los usuarios anteriores a S3 quedan verificados (ya entraban con su contraseña).
+        this.db.exec('UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL');
+        this.db.exec(MIGRATION_V5_TABLES);
+        this.db.exec('PRAGMA user_version = 5');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -555,7 +591,7 @@ export class SqliteRepository implements Repository, AccountsStore {
   private userFrom(r: Row): UserRecord {
     return {
       id: r.id as string, email: r.email as string, name: r.name as string, role: r.role as Role,
-      passwordHash: r.password_hash as string, active: r.active === 1,
+      passwordHash: r.password_hash as string, active: r.active === 1, emailVerifiedAt: (r.email_verified_at as string | null) ?? null,
       createdAt: r.created_at as string, updatedAt: r.updated_at as string, lastLoginAt: (r.last_login_at as string | null) ?? null,
     };
   }
@@ -578,10 +614,11 @@ export class SqliteRepository implements Repository, AccountsStore {
     const r = this.db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(email) as Row | undefined;
     return r ? this.userFrom(r) : null;
   }
-  async createUser(u: UserRecord): Promise<void> {
+  async createUser(u: UserRecord, opts?: { skipMembership?: boolean }): Promise<void> {
     this.db
-      .prepare('INSERT INTO users (id, email, name, role, password_hash, active, created_at, updated_at, last_login_at) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(u.id, u.email, u.name, u.role, u.passwordHash, u.active ? 1 : 0, u.createdAt, u.updatedAt, u.lastLoginAt);
+      .prepare('INSERT INTO users (id, email, name, role, password_hash, active, email_verified_at, created_at, updated_at, last_login_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(u.id, u.email, u.name, u.role, u.passwordHash, u.active ? 1 : 0, u.emailVerifiedAt, u.createdAt, u.updatedAt, u.lastLoginAt);
+    if (opts?.skipMembership) return; // registro público: la membresía llega con su empresa/invitación
     // El alta se hace dentro de una empresa: el usuario queda como miembro de la empresa activa.
     await this.upsertMembership({
       tenantId: this.tid(), userId: u.id,
@@ -591,8 +628,8 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
   async updateUser(u: UserRecord): Promise<boolean> {
     const res = this.db
-      .prepare('UPDATE users SET email=?, name=?, role=?, password_hash=?, active=?, updated_at=?, last_login_at=? WHERE id=?')
-      .run(u.email, u.name, u.role, u.passwordHash, u.active ? 1 : 0, u.updatedAt, u.lastLoginAt, u.id);
+      .prepare('UPDATE users SET email=?, name=?, role=?, password_hash=?, active=?, email_verified_at=?, updated_at=?, last_login_at=? WHERE id=?')
+      .run(u.email, u.name, u.role, u.passwordHash, u.active ? 1 : 0, u.emailVerifiedAt, u.updatedAt, u.lastLoginAt, u.id);
     return Number(res.changes) > 0;
   }
   async countActiveOwners(): Promise<number> {
@@ -625,6 +662,47 @@ export class SqliteRepository implements Repository, AccountsStore {
   }
   async deleteExpiredSessions(nowIso: string): Promise<void> {
     this.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowIso);
+  }
+
+  private sessionFrom(r: Row): SessionRecord {
+    return { id: r.id as string, userId: r.user_id as string, ...((r.active_tenant_id as string | null) ? { activeTenantId: r.active_tenant_id as string } : {}), createdAt: r.created_at as string, expiresAt: r.expires_at as string, lastSeenAt: r.last_seen_at as string };
+  }
+  async listUserSessions(userId: string): Promise<SessionRecord[]> {
+    return (this.db.prepare('SELECT * FROM sessions WHERE user_id = ? ORDER BY created_at DESC').all(userId) as Row[])
+      .map((r) => this.sessionFrom(r));
+  }
+
+  // ───── Tokens de correo y límites persistentes (S3) ─────
+  async createAuthToken(t: AuthTokenRecord): Promise<void> {
+    this.db.prepare('INSERT INTO auth_tokens (id, user_id, purpose, token_hash, expires_at, used_at, created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(t.id, t.userId, t.purpose, t.tokenHash, t.expiresAt, t.usedAt, t.createdAt);
+  }
+  async getAuthTokenByHash(tokenHash: string): Promise<AuthTokenRecord | null> {
+    const r = this.db.prepare('SELECT * FROM auth_tokens WHERE token_hash = ?').get(tokenHash) as Row | undefined;
+    return r ? {
+      id: r.id as string, userId: r.user_id as string, purpose: r.purpose as AuthTokenPurpose,
+      tokenHash: r.token_hash as string, expiresAt: r.expires_at as string,
+      usedAt: (r.used_at as string | null) ?? null, createdAt: r.created_at as string,
+    } : null;
+  }
+  async consumeAuthToken(id: string, usedAt: string): Promise<boolean> {
+    return Number(this.db.prepare('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(usedAt, id).changes) > 0;
+  }
+  async invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, usedAt: string, exceptId?: string): Promise<void> {
+    this.db.prepare('UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL AND (? IS NULL OR id <> ?)')
+      .run(usedAt, userId, purpose, exceptId ?? null, exceptId ?? null);
+  }
+  async recordAuthEvent(keyHash: string, atIso: string): Promise<void> {
+    this.db.prepare('INSERT INTO auth_events (key, at) VALUES (?,?)').run(keyHash, atIso);
+  }
+  async countAuthEvents(keyHash: string, sinceIso: string): Promise<number> {
+    return Number((this.db.prepare('SELECT COUNT(*) AS n FROM auth_events WHERE key = ? AND at > ?').get(keyHash, sinceIso) as Row).n);
+  }
+  async pruneAuthEvents(beforeIso: string): Promise<void> {
+    this.db.prepare('DELETE FROM auth_events WHERE at <= ?').run(beforeIso);
+  }
+  async clearAuthEvents(keyHash: string): Promise<void> {
+    this.db.prepare('DELETE FROM auth_events WHERE key = ?').run(keyHash);
   }
 
   async getSettings(): Promise<Record<string, string>> {

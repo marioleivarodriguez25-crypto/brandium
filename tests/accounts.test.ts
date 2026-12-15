@@ -16,7 +16,8 @@ import { AuthService } from '../src/services/authService.ts';
 import { AuditService } from '../src/services/auditService.ts';
 import { SettingsService } from '../src/services/settingsService.ts';
 import { BackupService } from '../src/services/backupService.ts';
-import { hashPassword, verifyPassword } from '../src/services/passwords.ts';
+import { hashPassword, needsRehash, verifyPassword } from '../src/services/passwords.ts';
+import { scryptSync } from 'node:crypto';
 import type { ServiceResult } from '../src/services/result.ts';
 import { createApp } from '../src/server/http.ts';
 import { requiredRole } from '../src/server/permissions.ts';
@@ -44,14 +45,21 @@ const owner = { name: 'Ana', email: 'ana@bar.es', password: PW };
 
 // ───────────── Contraseñas ─────────────
 
-test('scrypt: verifica, rechaza y no repite el hash', async () => {
+test('argon2id: verifica, rechaza y no repite el hash; scrypt heredado sigue verificando', async () => {
   const a = await hashPassword(PW);
   const b = await hashPassword(PW);
   assert.notEqual(a, b);
-  assert.ok(a.startsWith('scrypt$'));
+  assert.ok(a.startsWith('$argon2id$v=19$m=65536,t=3,p=4$'), a);
   assert.ok(await verifyPassword(PW, a));
   assert.ok(!(await verifyPassword(PW + 'x', a)));
   assert.ok(!(await verifyPassword(PW, 'basura')));
+  assert.equal(needsRehash(a), false);
+  // Hash heredado de las fases anteriores (scrypt): verifica y pide re-hash a Argon2id.
+  const salt = Buffer.from('sal-heredada-123');
+  const legacy = `scrypt$16384$8$1$${salt.toString('base64')}$${scryptSync(PW.normalize('NFKC'), salt, 32, { N: 16384, r: 8, p: 1 }).toString('base64')}`;
+  assert.ok(await verifyPassword(PW, legacy));
+  assert.ok(!(await verifyPassword(PW + 'x', legacy)));
+  assert.equal(needsRehash(legacy), true);
 });
 
 // ───────────── Alta, login y sesiones ─────────────
@@ -156,15 +164,17 @@ test('siempre queda un propietario activo y nadie se desactiva a sí mismo', asy
   repo.close();
 });
 
-test('contraseñas: cambio propio exige la actual y cierra las demás sesiones; el reseteo cierra todas', async () => {
+test('contraseñas: cambio propio exige la actual, rota la sesión y cierra las demás; el reseteo cierra todas', async () => {
   const { auth, repo } = setup();
   const o = must(await auth.setup(owner));
   const other = must(await auth.login({ email: 'ana@bar.es', password: PW }));
   const ctx = (await auth.authenticate(o.token))!;
   assert.ok(failed(await auth.changeOwnPassword(ctx, { currentPassword: 'no-es-esa', newPassword: 'Nueva-clave-2027' })).errors?.currentPassword);
   assert.ok(failed(await auth.changeOwnPassword(ctx, { currentPassword: PW, newPassword: PW })).errors?.newPassword);
-  must(await auth.changeOwnPassword(ctx, { currentPassword: PW, newPassword: 'Nueva-clave-2027' }));
-  assert.ok(await auth.authenticate(o.token), 'la sesión actual sigue');
+  const rotated = must(await auth.changeOwnPassword(ctx, { currentPassword: PW, newPassword: 'Nueva-clave-2027' }));
+  assert.notEqual(rotated.token, o.token, 'la sesión actual rota');
+  assert.equal(await auth.authenticate(o.token), null, 'el token anterior deja de valer');
+  assert.ok(await auth.authenticate(rotated.token), 'la sesión nueva sigue');
   assert.equal(await auth.authenticate(other.token), null, 'las demás se cierran');
   assert.equal(failed(await auth.login({ email: 'ana@bar.es', password: PW })).status, 401);
   assert.ok((await auth.login({ email: 'ana@bar.es', password: 'Nueva-clave-2027' })).ok);
@@ -254,10 +264,18 @@ before(async () => {
 });
 after(() => { server.close(); repo.close(); rmSync(dir, { recursive: true, force: true }); });
 
+const csrfOf = (cookie: string): string =>
+  /(?:^|;\s*)brandium_csrf=([^;]+)/.exec(cookie)?.[1] ?? '';
 async function call(method: string, path: string, body?: unknown, cookie = '') {
+  const csrf = csrfOf(cookie);
   const res = await fetch(url + path, {
     method,
-    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}) },
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+      // CSRF (S3): las mutaciones autenticadas llevan la cabecera desde la cookie.
+      ...(csrf && method !== 'GET' ? { 'x-csrf-token': csrf } : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const t = await res.text();
@@ -265,7 +283,8 @@ async function call(method: string, path: string, body?: unknown, cookie = '') {
   try { json = t ? JSON.parse(t) : null; } catch { /* no JSON */ }
   return { status: res.status, json, headers: res.headers, text: t };
 }
-const cookieOf = (r: { headers: Headers }) => (r.headers.get('set-cookie') ?? '').split(';')[0]!;
+const cookieOf = (r: { headers: Headers }) =>
+  r.headers.getSetCookie().map((c) => c.split(';')[0]!).join('; ');
 const tomato = { name: 'Tomate', category: 'Verdura', supplier: '', purchasePrice: '2', purchaseQuantity: '1', purchaseUnit: 'kg', consumptionUnit: 'g', wastePct: '0' };
 
 test('HTTP: sin usuarios todo exige crear el propietario; después, iniciar sesión', async () => {
@@ -324,7 +343,7 @@ test('HTTP: cada rol ve y hace solo lo suyo', async () => {
   // La API de usuarios no filtra hashes
   const list = await call('GET', '/api/users', undefined, o);
   assert.equal(list.status, 200);
-  assert.ok(!/passwordHash|scrypt\$|password_hash/.test(list.text));
+  assert.ok(!/passwordHash|scrypt\$|argon2|password_hash/.test(list.text));
   // Una cookie falsa no vale
   assert.equal((await call('GET', '/api/ingredients', undefined, 'brandium_session=inventado')).status, 401);
 });
@@ -364,7 +383,7 @@ test('HTTP: ajustes, contraseña propia y cierre de sesión', async () => {
 
 test('HTTP: peticiones de otro origen que modifican datos se rechazan aunque haya sesión', async () => {
   const o = cookieOf(await call('POST', '/api/auth/login', { email: owner.email, password: 'Nueva-clave-2027' }));
-  const res = await fetch(`${url}/api/ingredients`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: o, Origin: 'http://evil.example' }, body: JSON.stringify(tomato) });
+  const res = await fetch(`${url}/api/ingredients`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: o, 'x-csrf-token': csrfOf(o), Origin: 'http://evil.example' }, body: JSON.stringify(tomato) });
   assert.equal(res.status, 403);
 });
 
@@ -382,25 +401,25 @@ test('copia de seguridad: descarga válida, sin tablas ajenas y restauración pr
   assert.ok((check.counts?.ingredients ?? 0) >= 1);
 
   // Se rechaza lo que no es una copia
-  const junk = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'Content-Type': 'application/octet-stream' }, body: Buffer.from('esto no es sqlite, es texto cualquiera que ocupa más de dieciséis bytes') });
+  const junk = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'x-csrf-token': csrfOf(o), 'Content-Type': 'application/octet-stream' }, body: Buffer.from('esto no es sqlite, es texto cualquiera que ocupa más de dieciséis bytes') });
   assert.equal(junk.status, 400);
-  const wrongType = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'Content-Type': 'application/json' }, body: '{}' });
+  const wrongType = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'x-csrf-token': csrfOf(o), 'Content-Type': 'application/json' }, body: '{}' });
   assert.equal(wrongType.status, 415);
   assert.ok(!existsSync(pendingPath(join(dir, 'b.db'))), 'lo rechazado no deja nada preparado');
 
   // Una base SQLite válida pero ajena (sin tablas de Brandium) tampoco
   const foreign = join(dir, 'ajena.db');
   const f = new DatabaseSync(foreign); f.exec('CREATE TABLE x(a)'); f.close();
-  const rf = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'Content-Type': 'application/octet-stream' }, body: readFileSync(foreign) });
+  const rf = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'x-csrf-token': csrfOf(o), 'Content-Type': 'application/octet-stream' }, body: readFileSync(foreign) });
   assert.equal(rf.status, 400);
 
   // Copia válida: se prepara, se puede cancelar y se aplica al arrancar
-  const st = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'Content-Type': 'application/octet-stream' }, body: data });
+  const st = await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'x-csrf-token': csrfOf(o), 'Content-Type': 'application/octet-stream' }, body: data });
   assert.equal(st.status, 202);
   assert.equal((await call('GET', '/api/backup/status', undefined, o)).json.pending !== null, true);
   assert.equal((await call('DELETE', '/api/restore', undefined, o)).json.cancelled, true);
   assert.equal((await call('GET', '/api/backup/status', undefined, o)).json.pending, null);
-  assert.equal((await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'Content-Type': 'application/octet-stream' }, body: data })).status, 202);
+  assert.equal((await fetch(`${url}/api/restore`, { method: 'POST', headers: { Cookie: o, 'x-csrf-token': csrfOf(o), 'Content-Type': 'application/octet-stream' }, body: data })).status, 202);
 });
 
 test('restauración al arrancar: sustituye la base, guarda la anterior y cierra sesiones', async () => {

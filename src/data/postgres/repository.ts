@@ -4,7 +4,7 @@ import type {
   Recipe, RecipeLine, Supplier,
 } from '../../shared/types.ts';
 import type { UnitCode } from '../../shared/engine/units.ts';
-import type { AuditEntry, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../../shared/tenancy.ts';
 import { tenantContext } from '../../tenancy/context.ts';
 import type { Repository } from '../repository.ts';
@@ -55,7 +55,8 @@ const PUR_COLS = `id::text AS id, supplier_id::text AS supplier_id, ${DT('date')
   ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
 const FIN_COLS = `id::text AS id, kind, ${DT('date')} AS date, category, description, net::text AS net, vat_pct::text AS vat_pct,
   payment_method, notes, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
-const USER_COLS = `id::text AS id, email, name, role, password_hash, active::int AS active, ${TS('created_at')} AS created_at,
+const USER_COLS = `id::text AS id, email, name, role, password_hash, active::int AS active,
+  ${TS('email_verified_at')} AS email_verified_at, ${TS('created_at')} AS created_at,
   ${TS('updated_at')} AS updated_at, ${TS('last_login_at')} AS last_login_at`;
 
 type Row = Record<string, unknown>;
@@ -612,7 +613,7 @@ export class PostgresRepository implements Repository, AccountsStore {
 
   private static toUser(r: Row): UserRecord {
     return {
-      id: s(r.id), email: s(r.email), name: s(r.name), role: s(r.role) as Role, passwordHash: s(r.password_hash), active: b(r.active),
+      id: s(r.id), email: s(r.email), name: s(r.name), role: s(r.role) as Role, passwordHash: s(r.password_hash), active: b(r.active), emailVerifiedAt: sn(r.email_verified_at),
       createdAt: s(r.created_at), updatedAt: s(r.updated_at), lastLoginAt: sn(r.last_login_at),
     };
   }
@@ -623,6 +624,7 @@ export class PostgresRepository implements Repository, AccountsStore {
     // Solo los miembros de la empresa activa: nunca se exponen usuarios de otras empresas.
     return (await this.q(
       `SELECT u.id::text AS id, u.email, u.name, u.role, u.password_hash, u.active::int AS active,
+              ${TS('u.email_verified_at')} AS email_verified_at,
               ${TS('u.created_at')} AS created_at, ${TS('u.updated_at')} AS updated_at, ${TS('u.last_login_at')} AS last_login_at
          FROM users u
          JOIN memberships m ON m.user_id = u.id AND m.tenant_id = brandium_current_tenant()
@@ -638,12 +640,13 @@ export class PostgresRepository implements Repository, AccountsStore {
     const r = await this.qg(`SELECT ${USER_COLS} FROM users WHERE lower(email) = lower($1) LIMIT 1`, [email]);
     return r[0] ? PostgresRepository.toUser(r[0]) : null;
   }
-  async createUser(u: UserRecord): Promise<void> {
+  async createUser(u: UserRecord, opts?: { skipMembership?: boolean }): Promise<void> {
     await this.qg(
-      `INSERT INTO users (id, email, name, role, password_hash, active, created_at, updated_at, last_login_at)
-       VALUES ($1::uuid,$2,$3,$4,$5,$6::boolean,$7::timestamptz,$8::timestamptz,$9::timestamptz)`,
-      [u.id, u.email, u.name, u.role, u.passwordHash, u.active, u.createdAt, u.updatedAt, u.lastLoginAt],
+      `INSERT INTO users (id, email, name, role, password_hash, active, email_verified_at, created_at, updated_at, last_login_at)
+       VALUES ($1::uuid,$2,$3,$4,$5,$6::boolean,$7::timestamptz,$8::timestamptz,$9::timestamptz,$10::timestamptz)`,
+      [u.id, u.email, u.name, u.role, u.passwordHash, u.active, u.emailVerifiedAt, u.createdAt, u.updatedAt, u.lastLoginAt],
     );
+    if (opts?.skipMembership) return; // registro público: la membresía llega con su empresa/invitación
     // El alta se hace dentro de una empresa: el usuario queda como miembro de la empresa activa.
     const ctx = tenantContext();
     await this.upsertMembership({
@@ -655,9 +658,9 @@ export class PostgresRepository implements Repository, AccountsStore {
   async updateUser(u: UserRecord): Promise<boolean> {
     if (!isUuid(u.id)) return false;
     const r = await this.qg(
-      `UPDATE users SET email=$1, name=$2, role=$3, password_hash=$4, active=$5::boolean, updated_at=$6::timestamptz,
-         last_login_at=$7::timestamptz WHERE id=$8::uuid RETURNING id`,
-      [u.email, u.name, u.role, u.passwordHash, u.active, u.updatedAt, u.lastLoginAt, u.id],
+      `UPDATE users SET email=$1, name=$2, role=$3, password_hash=$4, active=$5::boolean, email_verified_at=$6::timestamptz,
+         updated_at=$7::timestamptz, last_login_at=$8::timestamptz WHERE id=$9::uuid RETURNING id`,
+      [u.email, u.name, u.role, u.passwordHash, u.active, u.emailVerifiedAt, u.updatedAt, u.lastLoginAt, u.id],
     );
     return r.length > 0;
   }
@@ -694,6 +697,63 @@ export class PostgresRepository implements Repository, AccountsStore {
   }
   async deleteExpiredSessions(nowIso: string): Promise<void> {
     await this.qg('DELETE FROM sessions WHERE expires_at < $1::timestamptz', [nowIso]);
+  }
+
+  async listUserSessions(userId: string): Promise<SessionRecord[]> {
+    if (!isUuid(userId)) return [];
+    const rows = await this.qg(
+      `SELECT id, user_id::text AS user_id, active_tenant_id::text AS active_tenant_id, ${TS('created_at')} AS created_at, ${TS('expires_at')} AS expires_at, ${TS('last_seen_at')} AS last_seen_at
+         FROM sessions WHERE user_id = $1::uuid ORDER BY created_at DESC`, [userId]);
+    return rows.map((x) => ({
+      id: s(x.id), userId: s(x.user_id), ...(sn(x.active_tenant_id) ? { activeTenantId: sn(x.active_tenant_id) } : {}),
+      createdAt: s(x.created_at), expiresAt: s(x.expires_at), lastSeenAt: s(x.last_seen_at),
+    }));
+  }
+
+  // ───── Tokens de correo y límites persistentes (S3, identidad global sin RLS) ─────
+  async createAuthToken(t: AuthTokenRecord): Promise<void> {
+    await this.qg(
+      `INSERT INTO auth_tokens (id, user_id, purpose, token_hash, expires_at, used_at, created_at)
+       VALUES ($1::uuid,$2::uuid,$3,$4,$5::timestamptz,$6::timestamptz,$7::timestamptz)`,
+      [t.id, t.userId, t.purpose, t.tokenHash, t.expiresAt, t.usedAt, t.createdAt],
+    );
+  }
+  async getAuthTokenByHash(tokenHash: string): Promise<AuthTokenRecord | null> {
+    const r = await this.qg(
+      `SELECT id::text AS id, user_id::text AS user_id, purpose, token_hash, ${TS('expires_at')} AS expires_at,
+              ${TS('used_at')} AS used_at, ${TS('created_at')} AS created_at
+         FROM auth_tokens WHERE token_hash = $1`, [tokenHash]);
+    const x = r[0];
+    return x ? {
+      id: s(x.id), userId: s(x.user_id), purpose: s(x.purpose) as AuthTokenPurpose, tokenHash: s(x.token_hash),
+      expiresAt: s(x.expires_at), usedAt: sn(x.used_at), createdAt: s(x.created_at),
+    } : null;
+  }
+  async consumeAuthToken(id: string, usedAt: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const r = await this.qg(
+      'UPDATE auth_tokens SET used_at = $2::timestamptz WHERE id = $1::uuid AND used_at IS NULL RETURNING id',
+      [id, usedAt]);
+    return r.length > 0;
+  }
+  async invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, usedAt: string, exceptId?: string): Promise<void> {
+    if (!isUuid(userId)) return;
+    await this.qg(
+      `UPDATE auth_tokens SET used_at = $3::timestamptz
+        WHERE user_id = $1::uuid AND purpose = $2 AND used_at IS NULL AND ($4::uuid IS NULL OR id <> $4::uuid)`,
+      [userId, purpose, usedAt, exceptId ?? null]);
+  }
+  async recordAuthEvent(keyHash: string, atIso: string): Promise<void> {
+    await this.qg('INSERT INTO auth_events (key, at) VALUES ($1, $2::timestamptz)', [keyHash, atIso]);
+  }
+  async countAuthEvents(keyHash: string, sinceIso: string): Promise<number> {
+    return n((await this.qg('SELECT count(*)::int AS n FROM auth_events WHERE key = $1 AND at > $2::timestamptz', [keyHash, sinceIso]))[0]!.n);
+  }
+  async pruneAuthEvents(beforeIso: string): Promise<void> {
+    await this.qg('DELETE FROM auth_events WHERE at <= $1::timestamptz', [beforeIso]);
+  }
+  async clearAuthEvents(keyHash: string): Promise<void> {
+    await this.qg('DELETE FROM auth_events WHERE key = $1', [keyHash]);
   }
 
   async getSettings(): Promise<Record<string, string>> {

@@ -8,6 +8,7 @@ import { AdvisorService } from '../services/advisorService.ts';
 import { ReportsService } from '../services/reportsService.ts';
 import { PurchasingService } from '../services/purchasingService.ts';
 import { AuthService } from '../services/authService.ts';
+import { mailerFromEnv } from '../services/mailer.ts';
 import { AuditService } from '../services/auditService.ts';
 import { SettingsService } from '../services/settingsService.ts';
 import { createApp } from './http.ts';
@@ -31,8 +32,18 @@ const purchasing = new PurchasingService({ repo });
 const finance = new FinanceService({ repo });
 const reports = new ReportsService({ kitchen: service, purchasing, finance });
 const advisor = new AdvisorService({ repo, kitchen: service, purchasing, finance });
+// Correo transaccional (S3): proveedor por entorno; una configuración inválida
+// (p. ej. MAIL_PROVIDER=dev en producción o falta la clave) impide arrancar.
+let mail;
+try {
+  mail = mailerFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+if (mail.notice) console.log(mail.notice);
 const admin = {
-  auth: new AuthService({ store: data.store }),
+  auth: new AuthService({ store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl }),
   settings: new SettingsService(data.store),
   audit: new AuditService(data.store),
   backup: data.backup,

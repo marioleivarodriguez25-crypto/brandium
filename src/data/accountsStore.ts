@@ -1,4 +1,4 @@
-import type { AuditEntry, SessionRecord, UserRecord } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord } from '../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../shared/tenancy.ts';
 
 /**
@@ -10,7 +10,12 @@ export interface AccountsStore {
   listUsers(): Promise<UserRecord[]>;
   getUser(id: string): Promise<UserRecord | null>;
   findUserByEmail(email: string): Promise<UserRecord | null>;
-  createUser(user: UserRecord): Promise<void>;
+  /**
+   * Crea el usuario y, salvo `skipMembership`, su membresía en la empresa activa del
+   * contexto con el rol heredado equivalente. El registro público (S3) usa
+   * `skipMembership`: la membresía la crea después con la empresa nueva o la invitación.
+   */
+  createUser(user: UserRecord, opts?: { skipMembership?: boolean }): Promise<void>;
   updateUser(user: UserRecord): Promise<boolean>;
   countActiveOwners(): Promise<number>;
 
@@ -41,6 +46,27 @@ export interface AccountsStore {
   /** Borra todas las sesiones de un usuario salvo (opcionalmente) una. */
   deleteUserSessions(userId: string, exceptId?: string): Promise<void>;
   deleteExpiredSessions(nowIso: string): Promise<void>;
+  /** Sesiones vivas de un usuario (configuración de seguridad, S3). */
+  listUserSessions(userId: string): Promise<SessionRecord[]>;
+
+  // ───── Tokens de correo y límites persistentes (S3) ─────
+  // Identidad global, como users/sessions: sin tenant_id ni RLS (la verificación y la
+  // recuperación ocurren antes de elegir empresa). Ver docs/AUTH.md.
+  createAuthToken(token: AuthTokenRecord): Promise<void>;
+  getAuthTokenByHash(tokenHash: string): Promise<AuthTokenRecord | null>;
+  /** Consume el token de forma atómica: true solo si estaba sin usar. */
+  consumeAuthToken(id: string, usedAt: string): Promise<boolean>;
+  /** Invalida los tokens sin usar de un usuario y propósito (salvo, opcionalmente, uno). */
+  invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, usedAt: string, exceptId?: string): Promise<void>;
+  /**
+   * Eventos para rate-limit persistente (fallos de login, registro, recuperación…).
+   * La clave llega ya hasheada (SHA-256) desde el servicio: no se guardan correos ni IPs en claro.
+   */
+  recordAuthEvent(keyHash: string, atIso: string): Promise<void>;
+  countAuthEvents(keyHash: string, sinceIso: string): Promise<number>;
+  pruneAuthEvents(beforeIso: string): Promise<void>;
+  /** Borra los eventos de una clave (p. ej. fallos de login tras entrar bien). */
+  clearAuthEvents(keyHash: string): Promise<void>;
 
   getSettings(): Promise<Record<string, string>>;
   setSettings(values: Record<string, string>, updatedAt: string): Promise<void>;

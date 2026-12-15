@@ -21,6 +21,8 @@ const redirect = {
       return { path: sh(map[a.path] ?? 'empty.ts') };
     });
     b.onResolve({ filter: /backupService\.ts$/ }, () => ({ path: join(here, 'demoBackup.ts') }));
+    // Argon2id es nativo: en la demo se sustituye por un shim (la demo inyecta su propio hash).
+    b.onResolve({ filter: /^argon2$/ }, () => ({ path: sh('argon2.ts') }));
   },
 };
 await build({ entryPoints: [join(here, 'entry.ts')], bundle: true, format: 'esm', target: 'es2022', minify: true, outfile: join(out, 'server.js'), plugins: [redirect], legalComments: 'none' });

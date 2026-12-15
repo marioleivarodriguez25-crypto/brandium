@@ -13,6 +13,9 @@ export interface UserRecord {
   role: Role;
   passwordHash: string;
   active: boolean;
+  /** Cuándo verificó su correo (S3). Null = sin verificar: no puede iniciar sesión.
+   *  Los usuarios anteriores a S3 y el primer propietario nacen verificados. */
+  emailVerifiedAt: string | null;
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
@@ -28,6 +31,9 @@ export interface PublicUser {
   /** Rol real en la empresa activa (S2): owner/admin/manager/employee. */
   tenantRole?: string;
   active: boolean;
+  /** Estado de verificación del correo (S3), para la configuración de seguridad. */
+  emailVerified: boolean;
+  emailVerifiedAt: string | null;
   createdAt: string;
   lastLoginAt: string | null;
 }
@@ -40,6 +46,24 @@ export interface SessionRecord {
   createdAt: string;
   expiresAt: string;
   lastSeenAt: string;
+}
+
+/** Para qué sirve un token de autenticación enviado por correo (S3). */
+export type AuthTokenPurpose = 'verify_email' | 'password_reset';
+
+/**
+ * Token de un solo uso (verificación de correo o recuperación de contraseña).
+ * En la base solo vive el SHA-256 del token; el token en claro solo viaja en el correo.
+ */
+export interface AuthTokenRecord {
+  id: string;
+  userId: string;
+  purpose: AuthTokenPurpose;
+  tokenHash: string;
+  expiresAt: string;
+  /** Cuándo se consumió o se invalidó. Null = todavía utilizable (si no ha caducado). */
+  usedAt: string | null;
+  createdAt: string;
 }
 
 export interface AuditEntry {

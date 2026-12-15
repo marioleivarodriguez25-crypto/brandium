@@ -322,6 +322,40 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       assert.equal(await r.getSession(s4.id), null);
     });
 
+    test('tokens de auth y eventos de límite (S3): un solo uso, invalidación y recuento', async () => {
+      const u = f.user(); await r.createUser(u, { skipMembership: true });
+      const t1 = f.authToken(u.id); const t2 = f.authToken(u.id);
+      const reset = f.authToken(u.id, { purpose: 'password_reset' });
+      for (const t of [t1, t2, reset]) await r.createAuthToken(t);
+      assert.deepEqual(await r.getAuthTokenByHash(t1.tokenHash), t1);
+      assert.equal(await r.getAuthTokenByHash('nada'), null);
+      await rejects(r.createAuthToken(f.authToken(u.id, { tokenHash: t1.tokenHash })), /UNIQUE/i);
+      await rejects(r.createAuthToken(f.authToken(f.uuid())), /FOREIGN KEY/i);
+      // Consumir es atómico y de un solo uso.
+      assert.equal(await r.consumeAuthToken(t1.id, '2026-03-01T11:00:00.000Z'), true);
+      assert.equal(await r.consumeAuthToken(t1.id, '2026-03-01T12:00:00.000Z'), false);
+      // Invalidar los de un propósito no toca los demás ni los ya usados.
+      await r.invalidateAuthTokens(u.id, 'verify_email', '2026-03-01T13:00:00.000Z');
+      assert.equal((await r.getAuthTokenByHash(t2.tokenHash))!.usedAt, '2026-03-01T13:00:00.000Z');
+      assert.equal((await r.getAuthTokenByHash(t1.tokenHash))!.usedAt, '2026-03-01T11:00:00.000Z');
+      assert.equal((await r.getAuthTokenByHash(reset.tokenHash))!.usedAt, null);
+      // Eventos: recuento por ventana, limpieza por antigüedad y por clave.
+      const key = `contract-${f.uuid()}`;
+      await r.recordAuthEvent(key, '2026-03-01T10:00:00.000Z');
+      await r.recordAuthEvent(key, '2026-03-01T10:05:00.000Z');
+      await r.recordAuthEvent(key, '2026-03-01T10:10:00.000Z');
+      assert.equal(await r.countAuthEvents(key, '2026-03-01T09:00:00.000Z'), 3);
+      assert.equal(await r.countAuthEvents(key, '2026-03-01T10:06:00.000Z'), 1);
+      await r.pruneAuthEvents('2026-03-01T10:05:00.000Z');
+      assert.equal(await r.countAuthEvents(key, '2026-03-01T09:00:00.000Z'), 1);
+      await r.clearAuthEvents(key);
+      assert.equal(await r.countAuthEvents(key, '2026-03-01T09:00:00.000Z'), 0);
+      // Sesiones del usuario.
+      const s1 = f.session(u.id); await r.createSession(s1);
+      assert.deepEqual((await r.listUserSessions(u.id)).map((x) => x.id), [s1.id]);
+      assert.deepEqual(await r.listUserSessions(f.uuid()), []);
+    });
+
     test('ajustes: alta, actualización parcial y valores con caracteres especiales', async () => {
       await r.setSettings({ 'contract.a': '1', 'contract.b': "x'y" }, '2026-03-01T00:00:00.000Z');
       await r.setSettings({ 'contract.a': '2' }, '2026-03-02T00:00:00.000Z');

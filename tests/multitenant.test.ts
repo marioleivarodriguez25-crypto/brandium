@@ -50,10 +50,18 @@ before(async () => {
 });
 after(() => { server.close(); repo.close(); rmSync(dir, { recursive: true, force: true }); });
 
+const csrfOf = (cookie: string): string =>
+  /(?:^|;\s*)brandium_csrf=([^;]+)/.exec(cookie)?.[1] ?? '';
 async function call(method: string, path: string, body?: unknown, cookie = '') {
+  const csrf = csrfOf(cookie);
   const res = await fetch(url + path, {
     method,
-    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}) },
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+      // CSRF (S3): las mutaciones autenticadas llevan la cabecera desde la cookie.
+      ...(csrf && method !== 'GET' ? { 'x-csrf-token': csrf } : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const t = await res.text();
@@ -61,7 +69,8 @@ async function call(method: string, path: string, body?: unknown, cookie = '') {
   try { json = t ? JSON.parse(t) : null; } catch { /* no JSON */ }
   return { status: res.status, json, headers: res.headers, text: t };
 }
-const cookieOf = (r: { headers: Headers }) => (r.headers.get('set-cookie') ?? '').split(';')[0]!;
+const cookieOf = (r: { headers: Headers }) =>
+  r.headers.getSetCookie().map((c) => c.split(';')[0]!).join('; ');
 
 let ana = ''; // propietaria de la empresa histórica y de la segunda
 let secondTenantId = '';

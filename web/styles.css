@@ -441,6 +441,11 @@ tr.row-total td { border-top: 1px solid var(--border); font-weight: 600; }
 .auth-card { width: min(440px, 100%); display: flex; flex-direction: column; gap: 14px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 28px; }
 .auth-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
 .auth-title { font-size: 22px; margin: 0; }
+.auth-links { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; }
+.auth-switch { display: flex; gap: 8px; }
+.auth-switch .btn { flex: 1; }
+.section-title { font-size: 16px; margin: 12px 0 0; }
+.session-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .user-chip { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
 .user-chip .user-name { color: var(--text); font-weight: 600; font-size: 13px; }
 .user-chip .user-role { margin-bottom: 4px; }

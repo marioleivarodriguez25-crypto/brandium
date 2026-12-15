@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier } from '../../src/shared/types.ts';
-import type { SessionRecord, UserRecord } from '../../src/shared/accounts.ts';
+import type { AuthTokenRecord, SessionRecord, UserRecord } from '../../src/shared/accounts.ts';
 
 const T0 = '2026-03-01T10:00:00.000Z';
 export const uuid = (): string => randomUUID();
@@ -43,10 +43,15 @@ export const finance = (o: Partial<FinanceEntry> = {}): FinanceEntry => ({
 });
 
 export const user = (o: Partial<UserRecord> = {}): UserRecord => ({
-  id: uuid(), email: `u${uuid().slice(0, 8)}@example.com`, name: 'Usuario', role: 'owner', passwordHash: 'scrypt$x', active: true,
+  id: uuid(), email: `u${uuid().slice(0, 8)}@example.com`, name: 'Usuario', role: 'owner', passwordHash: 'scrypt$x', active: true, emailVerifiedAt: T0,
   createdAt: T0, updatedAt: T0, lastLoginAt: null, ...o,
 });
 
 export const session = (userId: string, o: Partial<SessionRecord> = {}): SessionRecord => ({
   id: uuid().replace(/-/g, '') + uuid().replace(/-/g, ''), userId, createdAt: T0, expiresAt: '2026-04-01T10:00:00.000Z', lastSeenAt: T0, ...o,
+});
+
+export const authToken = (userId: string, o: Partial<AuthTokenRecord> = {}): AuthTokenRecord => ({
+  id: uuid(), userId, purpose: 'verify_email', tokenHash: uuid().replace(/-/g, '') + uuid().replace(/-/g, ''),
+  expiresAt: '2026-03-02T10:00:00.000Z', usedAt: null, createdAt: T0, ...o,
 });

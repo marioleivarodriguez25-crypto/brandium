@@ -1,7 +1,7 @@
 import type {
   FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
 } from '../src/shared/types.ts';
-import type { AuditEntry, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
 import { currentTenantId } from '../src/tenancy/context.ts';
@@ -33,6 +33,8 @@ interface State {
 interface Global {
   users: UserRecord[];
   sessions: SessionRecord[];
+  authTokens: AuthTokenRecord[];
+  authEvents: Array<{ key: string; at: string }>;
   tenants: Tenant[];
   memberships: Membership[];
   invitations: Invitation[];
@@ -44,7 +46,7 @@ const empty = (): State => ({
 });
 
 const emptyGlobal = (): Global => ({
-  users: [], sessions: [],
+  users: [], sessions: [], authTokens: [], authEvents: [],
   tenants: [{
     id: DEFAULT_TENANT_ID, name: DEFAULT_TENANT_NAME, legalName: null, status: 'active', config: {},
     createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
@@ -264,9 +266,10 @@ export class MemoryRepository implements Repository, AccountsStore {
   }
   async getUser(id: string) { const u = this.g.users.find((x) => x.id === id); return u ? clone(u) : null; }
   async findUserByEmail(email: string) { const u = this.g.users.find((x) => x.email.toLowerCase() === email.toLowerCase()); return u ? clone(u) : null; }
-  async createUser(u: UserRecord) {
+  async createUser(u: UserRecord, opts?: { skipMembership?: boolean }) {
     if (this.g.users.some((x) => x.email.toLowerCase() === u.email.toLowerCase())) throw new Error('UNIQUE constraint failed: users.email');
     this.g.users.push(clone(u));
+    if (opts?.skipMembership) return;
     // El alta se hace dentro de una empresa: el usuario queda como miembro de la empresa activa.
     await this.upsertMembership({
       tenantId: currentTenantId(), userId: u.id,
@@ -286,6 +289,32 @@ export class MemoryRepository implements Repository, AccountsStore {
   async deleteSession(id: string) { this.g.sessions = this.g.sessions.filter((x) => x.id !== id); }
   async deleteUserSessions(userId: string, exceptId?: string) { this.g.sessions = this.g.sessions.filter((x) => x.userId !== userId || x.id === exceptId); }
   async deleteExpiredSessions(nowIso: string) { this.g.sessions = this.g.sessions.filter((x) => x.expiresAt >= nowIso); }
+  async listUserSessions(userId: string) {
+    return clone(this.g.sessions.filter((x) => x.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async createAuthToken(t: AuthTokenRecord) {
+    if (!this.g.users.some((u) => u.id === t.userId)) throw new Error('FOREIGN KEY constraint failed');
+    if (this.g.authTokens.some((x) => x.tokenHash === t.tokenHash)) throw new Error('UNIQUE constraint failed: auth_tokens.token_hash');
+    this.g.authTokens.push(clone(t));
+  }
+  async getAuthTokenByHash(tokenHash: string) { const t = this.g.authTokens.find((x) => x.tokenHash === tokenHash); return t ? clone(t) : null; }
+  async consumeAuthToken(id: string, usedAt: string) {
+    const t = this.g.authTokens.find((x) => x.id === id && !x.usedAt);
+    if (!t) return false;
+    t.usedAt = usedAt;
+    return true;
+  }
+  async invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, usedAt: string, exceptId?: string) {
+    for (const t of this.g.authTokens) {
+      if (t.userId === userId && t.purpose === purpose && !t.usedAt && t.id !== exceptId) t.usedAt = usedAt;
+    }
+  }
+  async recordAuthEvent(keyHash: string, atIso: string) { this.g.authEvents.push({ key: keyHash, at: atIso }); }
+  async countAuthEvents(keyHash: string, sinceIso: string) {
+    return this.g.authEvents.filter((e) => e.key === keyHash && e.at > sinceIso).length;
+  }
+  async pruneAuthEvents(beforeIso: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.at > beforeIso); }
+  async clearAuthEvents(keyHash: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.key !== keyHash); }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
   async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, tenantId: currentTenantId(), id: ++this.s.auditSeq }); }
@@ -351,6 +380,6 @@ export class MemoryRepository implements Repository, AccountsStore {
     return true;
   }
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 4; }
+  schemaVersion(): number { return 5; }
   close(): void { /* nada que cerrar */ }
 }

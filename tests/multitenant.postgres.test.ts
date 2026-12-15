@@ -203,7 +203,7 @@ describe('multi-tenant en PostgreSQL real', { skip }, () => {
       await asTenant(DEFAULT_TENANT_ID, async () => {
         await src.createUser({
           id: userId, email: 'importada@bar.es', name: 'Importada', role: 'owner',
-          passwordHash: 'fast:x', active: true, createdAt: now, updatedAt: now, lastLoginAt: null,
+          passwordHash: 'fast:x', active: true, emailVerifiedAt: now, createdAt: now, updatedAt: now, lastLoginAt: null,
         });
         const ing = ingredient('Lechuga importada');
         await src.createIngredient(ing);
