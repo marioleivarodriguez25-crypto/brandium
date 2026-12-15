@@ -458,3 +458,18 @@ tr.row-total td { border-top: 1px solid var(--border); font-weight: 600; }
 /* Solo lectura: se ocultan las acciones que cambian datos (el servidor las rechaza igualmente). */
 body[data-role="viewer"] #view .row-actions,
 body[data-role="viewer"] #view .btn-primary:not([data-ro]) { display: none; }
+
+/* ───────── Facturación y planes (S4) ───────── */
+.plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--gap); align-items: stretch; }
+.plan-card { display: flex; flex-direction: column; gap: 12px; }
+.plan-card .btn { margin-top: auto; }
+.plan-highlighted { border-color: var(--green); box-shadow: 0 0 0 1px var(--green-soft); }
+.plan-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.plan-head h3 { margin-right: auto; }
+.plan-price { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
+.plan-price .muted { font-size: 13px; font-weight: 400; }
+.plan-features { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; color: var(--muted); font-size: 14px; }
+.plan-features li::before { content: "✓"; color: var(--green); font-weight: 700; margin-right: 8px; }
+.plan-soon { margin-left: 8px; font-size: 10.5px; }
+.plan-interval { max-width: 240px; }
+.small { font-size: 13px; }

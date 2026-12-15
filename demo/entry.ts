@@ -16,6 +16,9 @@ import { AuditService } from '../src/services/auditService.ts';
 import { SettingsService } from '../src/services/settingsService.ts';
 import { BackupService } from './demoBackup.ts';
 import { createApp } from '../src/server/http.ts';
+import { BillingService } from '../src/services/billingService.ts';
+import { demoBillingConfig } from '../src/billing/config.ts';
+import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
 
 // Buffer mínimo (solo lo que usa la capa HTTP: concat y toString utf8).
 class Buf extends Uint8Array {
@@ -49,7 +52,14 @@ const auth = new AuthService({
   store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}`,
   mailer: new DevLogMailer(), appBaseUrl: '',
 });
-const admin = { auth, settings: new SettingsService(repo), audit: new AuditService(repo), backup: new BackupService() };
+// Facturación en la demo: planes visibles, pagos imposibles (sin claves de Stripe).
+const billing = new BillingService({
+  store: repo,
+  stripe: new UnconfiguredStripeClient(),
+  config: demoBillingConfig(),
+  countMembers: async (tenantId) => (await repo.listMembers(tenantId)).length,
+});
+const admin = { auth, settings: new SettingsService(repo), audit: new AuditService(repo), backup: new BackupService(), billing };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

@@ -13,6 +13,9 @@ import { AuditService } from '../services/auditService.ts';
 import { SettingsService } from '../services/settingsService.ts';
 import { createApp } from './http.ts';
 import { setStrictTenantContext } from '../tenancy/context.ts';
+import { BillingService } from '../services/billingService.ts';
+import { billingConfigFromEnv } from '../billing/config.ts';
+import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 
 // Sirviendo peticiones con cuentas, ningún dato de empresa se toca sin empresa activa validada.
 setStrictTenantContext(true);
@@ -42,11 +45,40 @@ try {
   process.exit(1);
 }
 if (mail.notice) console.log(mail.notice);
+// Facturación (S4): Stripe solo en modo test y solo por entorno. Una configuración
+// inválida (p. ej. clave de producción) impide arrancar; sin claves, los pagos
+// quedan apagados y el panel lo indica, sin bloquear el resto de la aplicación.
+let billingConfig;
+try {
+  billingConfig = billingConfigFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+for (const warning of billingConfig.warnings) console.log(`AVISO facturación: ${warning}`);
+console.log(billingConfig.mode === 'test'
+  ? 'Facturación: Stripe en modo TEST (sin cobros reales).'
+  : 'Facturación: sin configurar (no se cobra nada). Ver docs/BILLING.md.');
+const billing = new BillingService({
+  store: data.billing,
+  stripe: stripeClientFromConfig(billingConfig),
+  config: billingConfig,
+  countMembers: async (tenantId) => (await data.store.listMembers(tenantId)).length,
+  listOwnedTenantIds: async (userId) =>
+    (await data.store.listMembershipsForUser(userId))
+      .filter((m) => m.role === 'owner')
+      .map((m) => m.tenant.id),
+});
 const admin = {
-  auth: new AuthService({ store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl }),
+  auth: new AuthService({
+    store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl,
+    assertCanAddMember: (tenantId) => billing.assertCanAddMember(tenantId),
+    assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
+  }),
   settings: new SettingsService(data.store),
   audit: new AuditService(data.store),
   backup: data.backup,
+  billing,
 };
 const server = createApp(service, resolve(root, 'web'), purchasing, finance, reports, advisor, admin);
 

@@ -21,6 +21,9 @@ const redirect = {
       return { path: sh(map[a.path] ?? 'empty.ts') };
     });
     b.onResolve({ filter: /backupService\.ts$/ }, () => ({ path: join(here, 'demoBackup.ts') }));
+    // El SDK de Stripe es de servidor: en la demo la facturación va sin claves y
+    // nunca se construye el cliente real; el shim evita empaquetar el SDK.
+    b.onResolve({ filter: /^stripe$/ }, () => ({ path: sh('stripe.ts') }));
     // Argon2id es nativo: en la demo se sustituye por un shim (la demo inyecta su propio hash).
     b.onResolve({ filter: /^argon2$/ }, () => ({ path: sh('argon2.ts') }));
   },

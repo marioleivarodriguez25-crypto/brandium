@@ -44,7 +44,7 @@ const ROUTES = [
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', page: (c, m) => reports.mount(c, m[1]) },
   { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },
-  { pattern: /^\/settings\/(business|users|companies|account|activity|backup)$/, nav: 'settings', page: (c, m) => settings.mount(c, m[1]) },
+  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup)$/, nav: 'settings', page: (c, m) => settings.mount(c, m[1]) },
 ];
 
 const sidebar = document.getElementById('sidebar');

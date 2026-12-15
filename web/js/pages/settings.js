@@ -7,6 +7,7 @@ import * as account from './settingsAccount.js';
 import * as activity from './settingsActivity.js';
 import * as backup from './settingsBackup.js';
 import * as companies from './settingsCompanies.js';
+import * as billing from './settingsBilling.js';
 
 const TABS = [
   { id: 'business', label: 'Negocio y objetivos', mod: business },
@@ -14,6 +15,7 @@ const TABS = [
   { id: 'users', label: 'Usuarios y permisos', mod: users, minRole: 'admin' },
   { id: 'account', label: 'Mi cuenta', mod: account },
   { id: 'activity', label: 'Actividad', mod: activity, minRole: 'admin' },
+  { id: 'billing', label: 'Facturación', mod: billing },
   { id: 'backup', label: 'Copia de seguridad', mod: backup, minRole: 'owner' },
 ];
 

@@ -24,6 +24,9 @@ export interface AuthDeps {
   appBaseUrl?: string;
   /** Registro de errores de envío (nunca recibe tokens ni enlaces). */
   logError?: (msg: string) => void;
+  /** Límites del plan (S4): se inyectan desde facturación; sin ellos no se limita nada. */
+  assertCanAddMember?: (tenantId: string) => Promise<ServiceResult<{ ok: true }>>;
+  assertCanCreateLocation?: (userId: string) => Promise<ServiceResult<{ ok: true }>>;
 }
 
 export interface AuthContext {
@@ -92,10 +95,17 @@ export class AuthService {
   private readonly appBaseUrl: string;
   private readonly logError: (msg: string) => void;
   readonly tenants: TenantService;
+  private readonly assertCanAddMember: AuthDeps['assertCanAddMember'];
 
   constructor(deps: AuthDeps) {
     this.store = deps.store;
-    this.tenants = new TenantService({ store: deps.store, ...(deps.now ? { now: deps.now } : {}) });
+    this.tenants = new TenantService({
+      store: deps.store,
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.assertCanAddMember ? { assertCanAddMember: deps.assertCanAddMember } : {}),
+      ...(deps.assertCanCreateLocation ? { assertCanCreateLocation: deps.assertCanCreateLocation } : {}),
+    });
+    this.assertCanAddMember = deps.assertCanAddMember;
     this.now = deps.now ?? (() => new Date());
     this.hash = deps.hash ?? hashPassword;
     this.verify = deps.verify ?? verifyPassword;
@@ -540,6 +550,10 @@ export class AuthService {
     const tenantRole: TenantRole = rawRole === 'admin' ? 'admin' : toTenantRole(v.value.role);
     if (ctx && ctx.role !== 'owner' && (tenantRole === 'owner' || tenantRole === 'admin')) {
       return fail(403, 'Solo el propietario puede crear propietarios o administradores');
+    }
+    if (ctx && this.assertCanAddMember) {
+      const limit = await this.assertCanAddMember(ctx.tenantId);
+      if (!limit.ok) return limit;
     }
     // Alta por un administrador de la empresa: la cuenta nace verificada (la crea
     // alguien con permiso y le entrega la contraseña; no hay correo que verificar).

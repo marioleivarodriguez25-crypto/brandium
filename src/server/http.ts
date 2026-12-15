@@ -13,6 +13,8 @@ import type { AuthContext, AuthService } from '../services/authService.ts';
 import type { AuditService } from '../services/auditService.ts';
 import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
+import type { BillingService } from '../services/billingService.ts';
+import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
 import { runWithTenant } from '../tenancy/context.ts';
@@ -25,6 +27,8 @@ export interface AdminServices {
   settings: SettingsService;
   audit: AuditService;
   backup: BackupPort;
+  /** Facturación Stripe (S4). Sin él no hay rutas /api/billing (solo pruebas antiguas). */
+  billing?: BillingService;
 }
 
 const COOKIE = 'brandium_session';
@@ -112,6 +116,22 @@ async function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
     if (size > max) throw new HttpError(413, 'Fichero demasiado grande');
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+const MAX_WEBHOOK_BYTES = 1024 * 1024;
+
+/** Cuerpo crudo sin parsear: la firma del webhook de Stripe se verifica sobre estos bytes. */
+async function readRawBody(req: IncomingMessage, max: number): Promise<Buffer> {
+  const declared = Number(req.headers['content-length'] ?? '0');
+  if (declared > max) throw new HttpError(413, 'Cuerpo de la petición demasiado grande');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new HttpError(413, 'Cuerpo de la petición demasiado grande');
     chunks.push(chunk as Buffer);
   }
   return Buffer.concat(chunks);
@@ -350,6 +370,45 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     });
     add('POST', '/api/restore', async (c) => sendResult(c.res, await backup.stageRestore(await readRaw(c.req, MAX_RESTORE_BYTES)), 202));
     add('DELETE', '/api/restore', async (c) => sendResult(c.res, backup.cancelRestore()));
+
+    // Facturación y suscripciones (S4). El webhook es público: lo autentica la firma
+    // de Stripe sobre el cuerpo crudo, no la sesión ni el CSRF. El pago nunca se
+    // confirma por la URL de éxito de Checkout, solo por webhook firmado.
+    if (admin.billing) {
+      const billing = admin.billing;
+      const bctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/billing', async (c) => sendResult(c.res, await billing.overview(bctx(c))));
+      add('GET', '/api/billing/plans', async (c) => json(c, 200, { plans: billing.planViews() }));
+      add('POST', '/api/billing/checkout', async (c) =>
+        sendResult(c.res, await billing.checkout(bctx(c), c.auth!.user, c.auth!.tenant.name, await readJson(c.req))));
+      add('POST', '/api/billing/change-plan', async (c) =>
+        sendResult(c.res, await billing.changePlan(bctx(c), await readJson(c.req))));
+      add('POST', '/api/billing/portal', async (c) => sendResult(c.res, await billing.portal(bctx(c))));
+      add('POST', '/api/billing/cancel', async (c) => sendResult(c.res, await billing.cancel(bctx(c))));
+      add('POST', '/api/billing/reactivate', async (c) => sendResult(c.res, await billing.reactivate(bctx(c))));
+      add('POST', '/api/billing/trial', async (c) =>
+        sendResult(c.res, await billing.startTrial(bctx(c), c.auth!.user, await readJson(c.req, true))));
+      add('GET', '/api/billing/invoices', async (c) => sendResult(c.res, await billing.invoices(bctx(c))));
+      add('GET', '/api/billing/payment-methods', async (c) => sendResult(c.res, await billing.paymentMethods(bctx(c))));
+      add('POST', '/api/billing/webhook', async (c) => {
+        const raw = await readRawBody(c.req, MAX_WEBHOOK_BYTES);
+        const signature = c.req.headers['stripe-signature'];
+        try {
+          const result = await billing.handleWebhook(raw, typeof signature === 'string' ? signature : undefined);
+          json(c, 200, { received: true, outcome: result.outcome });
+        } catch (err) {
+          if (err instanceof StripeApiError && err.code === 'invalid_signature') {
+            return json(c, 400, { error: 'Firma de webhook no válida', code: 'invalid_signature' });
+          }
+          if (err instanceof StripeApiError) {
+            return json(c, 503, { error: err.message, code: err.code ?? 'stripe_error' });
+          }
+          // Error interno procesando: 500 para que Stripe reintente (es idempotente).
+          console.error('[billing] error procesando webhook:', err instanceof Error ? err.message : err);
+          return json(c, 500, { error: 'Error procesando el webhook' });
+        }
+      });
+    }
   }
 
   // Inventario
