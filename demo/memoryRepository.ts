@@ -13,6 +13,7 @@ import type {
   CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
   PrivacyStore, SecurityIncidentRecord,
 } from '../src/privacy/store.ts';
+import type { BetaStore, FeedbackRecord } from '../src/beta/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -40,6 +41,7 @@ interface State {
   privacyRequestEvents: PrivacyRequestEventRecord[];
   cookieConsents: CookieConsentRecord[];
   securityIncidents: SecurityIncidentRecord[];
+  betaFeedback: FeedbackRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -61,7 +63,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -74,7 +76,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -558,7 +560,25 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
 
+  // ───── Beta privada (S8): estado por empresa, sin mezcla entre tenants ─────
+  async createFeedback(r: FeedbackRecord) {
+    this.s.betaFeedback.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async listFeedback() {
+    return clone([...this.s.betaFeedback].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async getFeedback(id: string) {
+    const x = this.s.betaFeedback.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async updateFeedback(r: FeedbackRecord): Promise<boolean> {
+    const i = this.s.betaFeedback.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    this.s.betaFeedback[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
+  }
+
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 8; }
+  schemaVersion(): number { return 9; }
   close(): void { /* nada que cerrar */ }
 }

@@ -80,6 +80,11 @@ export const api = {
   notifications: (limit) => request('GET', `/api/notifications${limit ? `?limit=${encodeURIComponent(limit)}` : ''}`),
   markNotificationRead: (id) => request('POST', `/api/notifications/${encodeURIComponent(id)}/read`, {}),
   markAllNotificationsRead: () => request('POST', '/api/notifications/read-all', {}),
+  // Beta privada (S8): feedback por empresa y métricas de activación
+  betaFeedback: () => request('GET', '/api/beta/feedback'),
+  createBetaFeedback: (body) => request('POST', '/api/beta/feedback', body),
+  updateBetaFeedback: (id, body) => request('PUT', `/api/beta/feedback/${encodeURIComponent(id)}`, body),
+  betaMetrics: () => request('GET', '/api/beta/metrics'),
   updateProfile: (name) => request('PUT', '/api/auth/profile', { name }),
   closeAccount: (confirmName) => request('POST', '/api/account/close', { confirmName }),
   ingredients: () => request('GET', '/api/ingredients'),
