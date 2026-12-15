@@ -430,6 +430,14 @@ export class AuthService {
     return { token, maxAgeSec: SESSION_IDLE_MS / 1000 };
   }
 
+  /** Verificación de identidad para acciones sensibles (S6: eliminación de cuenta). */
+  async confirmPassword(userId: string, password: string): Promise<boolean> {
+    if (!password || password.length > PASSWORD_MAX) return false;
+    const user = await this.store.getUser(userId);
+    if (!user || !user.active) return false;
+    return this.verify(password, user.passwordHash);
+  }
+
   async logout(token: string | null): Promise<void> {
     if (token) await this.store.deleteSession(sha(token));
   }

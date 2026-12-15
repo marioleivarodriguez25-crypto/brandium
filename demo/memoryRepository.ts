@@ -9,6 +9,10 @@ import type { AccountsStore } from '../src/data/accountsStore.ts';
 import type {
   BillingCustomerRecord, BillingEventRecord, BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
 } from '../src/billing/store.ts';
+import type {
+  CookieConsentRecord, LegalAcceptanceRecord, PrivacyRequestEventRecord, PrivacyRequestRecord,
+  PrivacyStore, SecurityIncidentRecord,
+} from '../src/privacy/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -31,6 +35,11 @@ interface State {
   audit: AuditEntry[];
   auditSeq: number;
   notifications: NotificationRecord[];
+  legalAcceptances: LegalAcceptanceRecord[];
+  privacyRequests: PrivacyRequestRecord[];
+  privacyRequestEvents: PrivacyRequestEventRecord[];
+  cookieConsents: CookieConsentRecord[];
+  securityIncidents: SecurityIncidentRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -52,6 +61,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -64,7 +74,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -484,7 +494,71 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return this.g.billingTrials.some((t) => t.emailHash === emailHash && t.tenantId !== exceptTenantId);
   }
 
+  // ───── Privacidad (S6) ─────
+  async recordLegalAcceptance(r: LegalAcceptanceRecord): Promise<boolean> {
+    const exists = this.s.legalAcceptances.some((x) => x.userId === r.userId
+      && x.documentId === r.documentId && x.documentVersion === r.documentVersion && x.kind === r.kind);
+    if (exists) return false;
+    this.s.legalAcceptances.push({ ...clone(r), tenantId: currentTenantId() });
+    return true;
+  }
+  async listLegalAcceptances() {
+    return clone([...this.s.legalAcceptances].sort((a, b) => b.acceptedAt.localeCompare(a.acceptedAt)));
+  }
+  async createPrivacyRequest(r: PrivacyRequestRecord) {
+    this.s.privacyRequests.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async getPrivacyRequest(id: string) {
+    const x = this.s.privacyRequests.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async listPrivacyRequests() {
+    return clone([...this.s.privacyRequests].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async updatePrivacyRequest(r: PrivacyRequestRecord): Promise<boolean> {
+    const i = this.s.privacyRequests.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    this.s.privacyRequests[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
+  }
+  async addPrivacyRequestEvent(e: PrivacyRequestEventRecord) {
+    this.s.privacyRequestEvents.push({ ...clone(e), tenantId: currentTenantId() });
+  }
+  async listPrivacyRequestEvents(requestId: string) {
+    return clone(this.s.privacyRequestEvents.filter((e) => e.requestId === requestId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
+  }
+  async recordCookieConsent(r: CookieConsentRecord) {
+    this.s.cookieConsents.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async latestCookieConsent(userId: string) {
+    const rows = this.s.cookieConsents.filter((c) => c.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return rows[0] ? clone(rows[0]) : null;
+  }
+  async createSecurityIncident(r: SecurityIncidentRecord) {
+    this.s.securityIncidents.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async getSecurityIncident(id: string) {
+    const x = this.s.securityIncidents.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async listSecurityIncidents() {
+    return clone([...this.s.securityIncidents].sort((a, b) => b.detectedAt.localeCompare(a.detectedAt)));
+  }
+  async updateSecurityIncident(r: SecurityIncidentRecord): Promise<boolean> {
+    const i = this.s.securityIncidents.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    this.s.securityIncidents[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
+  }
+  async listCookieConsents(userId: string) {
+    return clone(this.s.cookieConsents.filter((c) => c.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+
+
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 7; }
+  schemaVersion(): number { return 8; }
   close(): void { /* nada que cerrar */ }
 }

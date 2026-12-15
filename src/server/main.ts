@@ -15,6 +15,7 @@ import { createApp } from './http.ts';
 import { setStrictTenantContext } from '../tenancy/context.ts';
 import { BillingService } from '../services/billingService.ts';
 import { ExperienceService } from '../services/experienceService.ts';
+import { PrivacyService } from '../services/privacyService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 
@@ -72,17 +73,22 @@ const billing = new BillingService({
 });
 const settings = new SettingsService(data.store);
 const audit = new AuditService(data.store);
-const admin = {
-  auth: new AuthService({
+const auth = new AuthService({
     store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl,
     assertCanAddMember: (tenantId) => billing.assertCanAddMember(tenantId),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
-  }),
+  });
+const admin = {
+  auth,
   settings,
   audit,
   experience: new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing }),
   backup: data.backup,
   billing,
+  privacy: new PrivacyService({
+    store: data.store, privacy: data.privacy, repo, settings, billing: data.billing,
+    confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
+  }),
 };
 const server = createApp(service, resolve(root, 'web'), purchasing, finance, reports, advisor, admin);
 

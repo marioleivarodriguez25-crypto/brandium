@@ -33,12 +33,14 @@ export const PERMISSIONS = [
   'tenant:admin', // renombrar/suspender la empresa, copias y restauración
   'billing:read', // ver plan, estado de la suscripción y facturas (S4)
   'billing:write', // contratar, cambiar de plan, cancelar/reactivar, portal de Stripe (S4)
+  'privacy:manage', // gestionar solicitudes de derechos e incidentes de la empresa (S6)
+  'privacy:export', // exportar los datos de la empresa y solicitar su eliminación (S6)
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
 export const ROLE_PERMISSIONS: Record<TenantRole, readonly Permission[]> = {
   owner: PERMISSIONS,
-  admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read', 'billing:read', 'billing:write'],
+  admin: ['business:read', 'business:write', 'settings:write', 'members:read', 'members:write', 'audit:read', 'billing:read', 'billing:write', 'privacy:manage', 'privacy:export'],
   manager: ['business:read', 'business:write', 'billing:read'],
   employee: ['business:read', 'billing:read'],
 };

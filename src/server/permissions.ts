@@ -47,6 +47,12 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/onboarding') return method === 'GET' ? 'business:read' : 'settings:write';
   if (path === '/api/notifications' || path.startsWith('/api/notifications/')) return 'authenticated';
   if (path === '/api/account/close') return 'tenant:admin';
+  // Privacidad (S6): documentos, preferencias y solicitudes propias, cualquier miembro;
+  // gestionar solicitudes/incidentes y exportar/eliminar datos, owner/admin.
+  if (path === '/api/privacy/export' || path === '/api/privacy/delete-account') return 'privacy:export';
+  if (path === '/api/privacy/incidents' || path.startsWith('/api/privacy/incidents/')) return 'privacy:manage';
+  if (path.startsWith('/api/privacy/requests/') && method !== 'GET') return 'privacy:manage';
+  if (path === '/api/privacy' || path.startsWith('/api/privacy/')) return 'authenticated';
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';
