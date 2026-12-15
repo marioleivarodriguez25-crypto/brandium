@@ -23,7 +23,10 @@ export interface PublicUser {
   id: string;
   email: string;
   name: string;
+  /** Rol efectivo heredado (owner/manager/viewer) derivado del rol en la empresa activa. */
   role: Role;
+  /** Rol real en la empresa activa (S2): owner/admin/manager/employee. */
+  tenantRole?: string;
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;
@@ -32,6 +35,8 @@ export interface PublicUser {
 export interface SessionRecord {
   id: string; // SHA-256 del token (el token en claro solo vive en la cookie)
   userId: string;
+  /** Empresa activa elegida en esta sesión (S2). El servidor la revalida contra las membresías en cada petición. */
+  activeTenantId?: string | null;
   createdAt: string;
   expiresAt: string;
   lastSeenAt: string;
@@ -39,6 +44,8 @@ export interface SessionRecord {
 
 export interface AuditEntry {
   id: number;
+  /** Empresa a la que pertenece el registro (S2). Null solo en registros globales anteriores a S2. */
+  tenantId?: string | null;
   at: string;
   userId: string | null;
   userName: string;

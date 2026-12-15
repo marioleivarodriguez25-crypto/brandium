@@ -14,7 +14,7 @@ function screen(title, lead, form) {
 
 const password = (autocomplete) => h('input', { class: 'input', type: 'password', autocomplete, maxlength: '200' });
 
-/** Muestra la pantalla de acceso. `onDone(user)` se llama cuando hay sesión. */
+/** Muestra la pantalla de acceso. `onDone({user, tenant, memberships})` se llama cuando hay sesión. */
 export function showAuth(root, { setupRequired, notice }, onDone) {
   const f = setupRequired
     ? {
@@ -36,7 +36,7 @@ export function showAuth(root, { setupRequired, notice }, onDone) {
     const body = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.control.value]));
     try {
       const res = setupRequired ? await api.setup(body) : await api.login(body);
-      onDone(res.user);
+      onDone(res);
     } catch (err) {
       if (!(err instanceof ApiError)) throw err;
       if (!applyErrors(f, err.fields)) {

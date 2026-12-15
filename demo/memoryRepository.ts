@@ -3,6 +3,8 @@ import type {
 } from '../src/shared/types.ts';
 import type { AuditEntry, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
+import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
+import { currentTenantId } from '../src/tenancy/context.ts';
 import type { AccountsStore } from '../src/data/accountsStore.ts';
 
 /**
@@ -13,6 +15,7 @@ import type { AccountsStore } from '../src/data/accountsStore.ts';
 const clone = <T>(v: T): T => structuredClone(v);
 const nocase = (a: string, b: string): number => a.toLowerCase().localeCompare(b.toLowerCase(), 'es');
 
+/** Datos de UNA empresa: cada tenant tiene su propio estado, sin mezcla posible. */
 interface State {
   ingredients: Ingredient[];
   recipes: Recipe[];
@@ -21,31 +24,57 @@ interface State {
   movements: InventoryMovement[];
   purchases: Purchase[];
   finance: FinanceEntry[];
-  users: UserRecord[];
-  sessions: SessionRecord[];
   settings: Record<string, string>;
   audit: AuditEntry[];
   auditSeq: number;
 }
 
+/** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
+interface Global {
+  users: UserRecord[];
+  sessions: SessionRecord[];
+  tenants: Tenant[];
+  memberships: Membership[];
+  invitations: Invitation[];
+}
+
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
-  users: [], sessions: [], settings: {}, audit: [], auditSeq: 0,
+  settings: {}, audit: [], auditSeq: 0,
+});
+
+const emptyGlobal = (): Global => ({
+  users: [], sessions: [],
+  tenants: [{
+    id: DEFAULT_TENANT_ID, name: DEFAULT_TENANT_NAME, legalName: null, status: 'active', config: {},
+    createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
+  }],
+  memberships: [], invitations: [],
 });
 
 export class MemoryRepository implements Repository, AccountsStore {
-  private s: State = empty();
+  private tenants = new Map<string, State>();
+  private g: Global = emptyGlobal();
   private depth = 0;
+
+  /** Estado de la empresa activa del contexto. */
+  private get s(): State {
+    const id = currentTenantId();
+    let state = this.tenants.get(id);
+    if (!state) { state = empty(); this.tenants.set(id, state); }
+    return state;
+  }
 
   // ───── Transacciones ─────
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     if (this.depth > 0) return fn();
-    const snapshot = clone(this.s);
+    const snapshot = clone({ tenants: [...this.tenants.entries()], g: this.g });
     this.depth++;
     try {
       return await fn();
     } catch (err) {
-      this.s = snapshot;
+      this.tenants = new Map(snapshot.tenants);
+      this.g = snapshot.g;
       throw err;
     } finally {
       this.depth--;
@@ -228,28 +257,38 @@ export class MemoryRepository implements Repository, AccountsStore {
   }
 
   // ───── Cuentas ─────
-  async countUsers() { return this.s.users.length; }
-  async listUsers() { return clone([...this.s.users].sort((a, b) => Number(b.active) - Number(a.active) || nocase(a.name, b.name))); }
-  async getUser(id: string) { const u = this.s.users.find((x) => x.id === id); return u ? clone(u) : null; }
-  async findUserByEmail(email: string) { const u = this.s.users.find((x) => x.email.toLowerCase() === email.toLowerCase()); return u ? clone(u) : null; }
+  async countUsers() { return this.g.users.length; }
+  async listUsers() {
+    const memberIds = new Set(this.g.memberships.filter((m) => m.tenantId === currentTenantId()).map((m) => m.userId));
+    return clone(this.g.users.filter((u) => memberIds.has(u.id)).sort((a, b) => Number(b.active) - Number(a.active) || nocase(a.name, b.name)));
+  }
+  async getUser(id: string) { const u = this.g.users.find((x) => x.id === id); return u ? clone(u) : null; }
+  async findUserByEmail(email: string) { const u = this.g.users.find((x) => x.email.toLowerCase() === email.toLowerCase()); return u ? clone(u) : null; }
   async createUser(u: UserRecord) {
-    if (this.s.users.some((x) => x.email.toLowerCase() === u.email.toLowerCase())) throw new Error('UNIQUE constraint failed: users.email');
-    this.s.users.push(clone(u));
+    if (this.g.users.some((x) => x.email.toLowerCase() === u.email.toLowerCase())) throw new Error('UNIQUE constraint failed: users.email');
+    this.g.users.push(clone(u));
+    // El alta se hace dentro de una empresa: el usuario queda como miembro de la empresa activa.
+    await this.upsertMembership({
+      tenantId: currentTenantId(), userId: u.id,
+      role: u.role === 'owner' ? 'owner' : u.role === 'manager' ? 'manager' : 'employee',
+      createdAt: u.createdAt, updatedAt: u.updatedAt,
+    });
   }
-  async updateUser(u: UserRecord) { const i = this.s.users.findIndex((x) => x.id === u.id); if (i < 0) return false; this.s.users[i] = clone(u); return true; }
-  async countActiveOwners() { return this.s.users.filter((u) => u.role === 'owner' && u.active).length; }
+  async updateUser(u: UserRecord) { const i = this.g.users.findIndex((x) => x.id === u.id); if (i < 0) return false; this.g.users[i] = clone(u); return true; }
+  async countActiveOwners() { return this.countTenantOwners(currentTenantId()); }
   async createSession(x: SessionRecord) {
-    if (!this.s.users.some((u) => u.id === x.userId)) throw new Error('FOREIGN KEY constraint failed');
-    this.s.sessions.push(clone(x));
+    if (!this.g.users.some((u) => u.id === x.userId)) throw new Error('FOREIGN KEY constraint failed');
+    this.g.sessions.push(clone(x));
   }
-  async getSession(id: string) { const x = this.s.sessions.find((s) => s.id === id); return x ? clone(x) : null; }
-  async touchSession(id: string, lastSeenAt: string, expiresAt: string) { const x = this.s.sessions.find((s) => s.id === id); if (x) { x.lastSeenAt = lastSeenAt; x.expiresAt = expiresAt; } }
-  async deleteSession(id: string) { this.s.sessions = this.s.sessions.filter((x) => x.id !== id); }
-  async deleteUserSessions(userId: string, exceptId?: string) { this.s.sessions = this.s.sessions.filter((x) => x.userId !== userId || x.id === exceptId); }
-  async deleteExpiredSessions(nowIso: string) { this.s.sessions = this.s.sessions.filter((x) => x.expiresAt >= nowIso); }
+  async getSession(id: string) { const x = this.g.sessions.find((s) => s.id === id); return x ? clone(x) : null; }
+  async setSessionTenant(sessionId: string, tenantId: string | null) { const x = this.g.sessions.find((s) => s.id === sessionId); if (x) x.activeTenantId = tenantId; }
+  async touchSession(id: string, lastSeenAt: string, expiresAt: string) { const x = this.g.sessions.find((s) => s.id === id); if (x) { x.lastSeenAt = lastSeenAt; x.expiresAt = expiresAt; } }
+  async deleteSession(id: string) { this.g.sessions = this.g.sessions.filter((x) => x.id !== id); }
+  async deleteUserSessions(userId: string, exceptId?: string) { this.g.sessions = this.g.sessions.filter((x) => x.userId !== userId || x.id === exceptId); }
+  async deleteExpiredSessions(nowIso: string) { this.g.sessions = this.g.sessions.filter((x) => x.expiresAt >= nowIso); }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
-  async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, id: ++this.s.auditSeq }); }
+  async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, tenantId: currentTenantId(), id: ++this.s.auditSeq }); }
   async listAudit(f: { limit: number; beforeId?: number; userId?: string; q?: string }) {
     const q = f.q?.toLowerCase();
     return clone(
@@ -260,7 +299,58 @@ export class MemoryRepository implements Repository, AccountsStore {
         .slice(0, f.limit),
     );
   }
+
+  // ───── Empresas, membresías e invitaciones (S2) ─────
+  async countTenants() { return this.g.tenants.length; }
+  async createTenant(tenant: Tenant) {
+    if (this.g.tenants.some((x) => x.id === tenant.id)) throw new Error('UNIQUE constraint failed: tenants.id');
+    this.g.tenants.push(clone(tenant));
+  }
+  async getTenant(id: string) { const x = this.g.tenants.find((t) => t.id === id); return x ? clone(x) : null; }
+  async updateTenant(tenant: Tenant) { const i = this.g.tenants.findIndex((x) => x.id === tenant.id); if (i < 0) return false; this.g.tenants[i] = clone(tenant); return true; }
+  private membershipViews(list: Membership[]): MembershipView[] {
+    return list.flatMap((m) => {
+      const tenant = this.g.tenants.find((t) => t.id === m.tenantId);
+      const user = this.g.users.find((u) => u.id === m.userId);
+      if (!tenant || !user) return [];
+      return [{ tenant: clone(tenant), userId: user.id, email: user.email, name: user.name, role: m.role, active: user.active, createdAt: m.createdAt }];
+    }).sort((a, b) => nocase(a.tenant.name, b.tenant.name) || Number(b.active) - Number(a.active) || nocase(a.name, b.name));
+  }
+  async listMembershipsForUser(userId: string) { return this.membershipViews(this.g.memberships.filter((m) => m.userId === userId)); }
+  async listMembers(tenantId: string) { return this.membershipViews(this.g.memberships.filter((m) => m.tenantId === tenantId)); }
+  async getMembership(tenantId: string, userId: string) {
+    const m = this.g.memberships.find((x) => x.tenantId === tenantId && x.userId === userId);
+    return m ? clone(m) : null;
+  }
+  async upsertMembership(m: Membership) {
+    const i = this.g.memberships.findIndex((x) => x.tenantId === m.tenantId && x.userId === m.userId);
+    if (i >= 0) this.g.memberships[i] = { ...this.g.memberships[i]!, role: m.role, updatedAt: m.updatedAt };
+    else this.g.memberships.push(clone(m));
+  }
+  async deleteMembership(tenantId: string, userId: string) {
+    const n = this.g.memberships.length;
+    this.g.memberships = this.g.memberships.filter((x) => !(x.tenantId === tenantId && x.userId === userId));
+    return this.g.memberships.length < n;
+  }
+  async countTenantOwners(tenantId: string) {
+    return this.g.memberships.filter((m) => m.tenantId === tenantId && m.role === 'owner'
+      && this.g.users.some((u) => u.id === m.userId && u.active)).length;
+  }
+  async createInvitation(inv: Invitation) {
+    if (this.g.invitations.some((x) => x.tokenHash === inv.tokenHash)) throw new Error('UNIQUE constraint failed: invitations.token_hash');
+    this.g.invitations.push(clone(inv));
+  }
+  async getInvitationByTokenHash(tokenHash: string) { const x = this.g.invitations.find((i) => i.tokenHash === tokenHash); return x ? clone(x) : null; }
+  async listInvitations(tenantId: string) {
+    return clone(this.g.invitations.filter((i) => i.tenantId === tenantId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async updateInvitation(inv: Invitation) {
+    const i = this.g.invitations.findIndex((x) => x.id === inv.id && x.tenantId === inv.tenantId);
+    if (i < 0) return false;
+    this.g.invitations[i] = clone(inv);
+    return true;
+  }
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 3; }
+  schemaVersion(): number { return 4; }
   close(): void { /* nada que cerrar */ }
 }

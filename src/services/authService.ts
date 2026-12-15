@@ -4,6 +4,12 @@ import { PASSWORD_MAX, PASSWORD_MIN, ROLES, type PublicUser, type Role, type Use
 import type { FieldErrors } from '../shared/types.ts';
 import { dummyHash, hashPassword, verifyPassword } from './passwords.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import { runWithTenant, tenantContext } from '../tenancy/context.ts';
+import { DEFAULT_TENANT_ID } from '../shared/tenancy.ts';
+import { TENANT_ROLES, type MembershipView, type Tenant, type TenantContext, type TenantRole } from '../shared/tenancy.ts';
+import { TenantService } from './tenantService.ts';
+
+export const toTenantRole = (role: Role): TenantRole => (role === 'owner' ? 'owner' : role === 'manager' ? 'manager' : 'employee');
 
 export interface AuthDeps {
   store: AccountsStore;
@@ -16,7 +22,14 @@ export interface AuthDeps {
 export interface AuthContext {
   user: PublicUser;
   sessionId: string;
+  /** Empresa activa validada contra las membresías, y rol del usuario en ella. */
+  tenant: Tenant;
+  tenantRole: TenantRole;
+  memberships: MembershipView[];
 }
+
+export const toLegacyRole = (role: TenantRole): Role =>
+  role === 'owner' ? 'owner' : role === 'employee' ? 'viewer' : 'manager';
 
 const SESSION_IDLE_MS = 12 * 60 * 60 * 1000; // caduca tras 12 h sin actividad
 const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000; // y como mucho a los 7 días
@@ -50,9 +63,11 @@ export class AuthService {
   private readonly hash: (p: string) => Promise<string>;
   private readonly verify: (p: string, h: string) => Promise<boolean>;
   private readonly failures = new Map<string, number[]>();
+  readonly tenants: TenantService;
 
   constructor(deps: AuthDeps) {
     this.store = deps.store;
+    this.tenants = new TenantService({ store: deps.store, ...(deps.now ? { now: deps.now } : {}) });
     this.now = deps.now ?? (() => new Date());
     this.hash = deps.hash ?? hashPassword;
     this.verify = deps.verify ?? verifyPassword;
@@ -64,17 +79,25 @@ export class AuthService {
 
   // ───── Alta del primer propietario ─────
 
-  async setup(input: unknown, ip = ''): Promise<ServiceResult<{ token: string; user: PublicUser; maxAgeSec: number }>> {
+  async setup(input: unknown, ip = ''): Promise<ServiceResult<{ token: string; user: PublicUser; maxAgeSec: number; tenant: Tenant | null; memberships: MembershipView[] }>> {
     if (!(await this.setupRequired())) return fail(409, 'La aplicación ya está configurada. Inicia sesión.');
     const v = this.validateNewUser(input, false);
     if (!v.ok) return fail(400, 'Revisa los datos', { errors: v.errors });
-    const user = await this.insertUser({ ...v.value, role: 'owner' });
+    // El primer propietario nace en la empresa histórica (la única que existe en una instalación nueva).
+    const user = await runWithTenant({ tenantId: DEFAULT_TENANT_ID, userId: null, role: 'owner' },
+      () => this.insertUser({ ...v.value, role: 'owner' }));
     if (!user.ok) return user;
     void ip;
     const entered = { ...user.value, lastLoginAt: this.now().toISOString() };
     await this.store.updateUser(entered);
-    const session = await this.openSession(user.value.id);
-    return ok({ ...session, user: toPublic(entered) });
+    const active = await this.tenants.resolveActive(user.value.id, null);
+    const session = await this.openSession(user.value.id, active?.tenant.id ?? null);
+    return ok({
+      ...session,
+      user: { ...toPublic(entered), ...(active ? { role: toLegacyRole(active.role), tenantRole: active.role } : {}) },
+      tenant: active?.tenant ?? null,
+      memberships: await this.tenants.listMine(user.value.id),
+    });
   }
 
   // ───── Inicio y cierre de sesión ─────
@@ -90,7 +113,7 @@ export class AuthService {
     return list;
   }
 
-  async login(input: unknown, ip = ''): Promise<ServiceResult<{ token: string; user: PublicUser; maxAgeSec: number }>> {
+  async login(input: unknown, ip = ''): Promise<ServiceResult<{ token: string; user: PublicUser; maxAgeSec: number; tenant: Tenant | null; memberships: MembershipView[] }>> {
     const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
     const email = typeof raw.email === 'string' ? raw.email.trim() : '';
     const password = typeof raw.password === 'string' ? raw.password : '';
@@ -113,15 +136,21 @@ export class AuthService {
     await this.store.deleteExpiredSessions(this.now().toISOString());
     const updated = { ...user, lastLoginAt: this.now().toISOString() };
     await this.store.updateUser(updated);
-    const session = await this.openSession(user.id);
-    return ok({ ...session, user: toPublic(updated) });
+    const active = await this.tenants.resolveActive(user.id, null);
+    const session = await this.openSession(user.id, active?.tenant.id ?? null);
+    return ok({
+      ...session,
+      user: { ...toPublic(updated), ...(active ? { role: toLegacyRole(active.role), tenantRole: active.role } : {}) },
+      tenant: active?.tenant ?? null,
+      memberships: await this.tenants.listMine(user.id),
+    });
   }
 
-  private async openSession(userId: string): Promise<{ token: string; maxAgeSec: number }> {
+  private async openSession(userId: string, activeTenantId: string | null = null): Promise<{ token: string; maxAgeSec: number }> {
     const token = randomBytes(32).toString('base64url');
     const now = this.now();
     await this.store.createSession({
-      id: sha(token), userId, createdAt: now.toISOString(), lastSeenAt: now.toISOString(), expiresAt: new Date(now.getTime() + SESSION_IDLE_MS).toISOString(),
+      id: sha(token), userId, activeTenantId, createdAt: now.toISOString(), lastSeenAt: now.toISOString(), expiresAt: new Date(now.getTime() + SESSION_IDLE_MS).toISOString(),
     });
     return { token, maxAgeSec: SESSION_IDLE_MS / 1000 };
   }
@@ -151,7 +180,19 @@ export class AuthService {
       const next = Math.min(now.getTime() + SESSION_IDLE_MS, absolute);
       await this.store.touchSession(id, now.toISOString(), new Date(next).toISOString());
     }
-    return { user: toPublic(user), sessionId: id };
+    // Empresa activa: se revalida contra las membresías en CADA petición. Si la guardada ya no
+    // vale (retirado, suspendida), se cae a otra empresa activa; sin ninguna, no hay acceso.
+    const memberships = await this.tenants.listMine(user.id);
+    const active = await this.tenants.resolveActive(user.id, session.activeTenantId ?? null);
+    if (!active) return null;
+    if (session.activeTenantId !== active.tenant.id) await this.store.setSessionTenant(id, active.tenant.id);
+    return {
+      user: { ...toPublic(user), role: toLegacyRole(active.role), tenantRole: active.role },
+      sessionId: id,
+      tenant: active.tenant,
+      tenantRole: active.role,
+      memberships,
+    };
   }
 
   // ───── Usuarios (gestión por el propietario) ─────
@@ -169,8 +210,12 @@ export class AuthService {
     const password = validatePassword(raw.password, email, errors);
     let role: Role = 'owner';
     if (withRole) {
-      if (typeof raw.role !== 'string' || !(ROLES as readonly string[]).includes(raw.role)) errors.role = 'El rol no es válido';
-      else role = raw.role as Role;
+      const value = raw.role;
+      if (typeof value !== 'string' || (!(ROLES as readonly string[]).includes(value) && !(TENANT_ROLES as readonly string[]).includes(value))) {
+        errors.role = 'El rol no es válido';
+      } else if (value === 'admin') role = 'manager';
+      else if (value === 'employee') role = 'viewer';
+      else role = value as Role;
     }
     if (Object.keys(errors).length) return { ok: false, errors };
     return { ok: true, value: { name, email, password, role } };
@@ -187,14 +232,33 @@ export class AuthService {
   }
 
   async listUsers(): Promise<PublicUser[]> {
-    return (await this.store.listUsers()).map(toPublic);
+    const users = await this.store.listUsers();
+    const members = await this.store.listMembers(tenantContext().tenantId);
+    const roleByUser = new Map(members.map((m) => [m.userId, m.role]));
+    return users.map((u) => {
+      const tenantRole = roleByUser.get(u.id);
+      return { ...toPublic(u), ...(tenantRole ? { role: toLegacyRole(tenantRole), tenantRole } : {}) };
+    });
   }
 
-  async createUser(input: unknown): Promise<ServiceResult<PublicUser>> {
+  async createUser(input: unknown, ctx?: TenantContext): Promise<ServiceResult<PublicUser>> {
     const v = this.validateNewUser(input, true);
     if (!v.ok) return fail(400, 'Revisa los datos', { errors: v.errors });
+    // Solo el propietario puede crear otro propietario o un administrador.
+    const rawRole = (input as Record<string, unknown>).role;
+    const tenantRole: TenantRole = rawRole === 'admin' ? 'admin' : toTenantRole(v.value.role);
+    if (ctx && ctx.role !== 'owner' && (tenantRole === 'owner' || tenantRole === 'admin')) {
+      return fail(403, 'Solo el propietario puede crear propietarios o administradores');
+    }
     const r = await this.insertUser(v.value);
-    return r.ok ? ok(toPublic(r.value)) : r;
+    if (!r.ok) return r;
+    // insertUser ya creó la membresía con el rol heredado; se ajusta al rol de empresa exacto.
+    const tenantId = ctx?.tenantId ?? tenantContext().tenantId;
+    const membership = await this.store.getMembership(tenantId, r.value.id);
+    if (membership && membership.role !== tenantRole) {
+      await this.store.upsertMembership({ ...membership, role: tenantRole, updatedAt: this.now().toISOString() });
+    }
+    return ok({ ...toPublic(r.value), tenantRole });
   }
 
   /** Cambia nombre, rol o estado. No permite dejar la aplicación sin propietario activo. */
@@ -211,8 +275,12 @@ export class AuthService {
       else next.name = name;
     }
     if (raw.role !== undefined) {
-      if (typeof raw.role !== 'string' || !(ROLES as readonly string[]).includes(raw.role)) errors.role = 'El rol no es válido';
-      else next.role = raw.role as Role;
+      const value = raw.role;
+      if (typeof value !== 'string' || (!(ROLES as readonly string[]).includes(value) && !(TENANT_ROLES as readonly string[]).includes(value))) {
+        errors.role = 'El rol no es válido';
+      } else if (value === 'admin') next.role = 'manager';
+      else if (value === 'employee') next.role = 'viewer';
+      else next.role = value as Role;
     }
     if (raw.active !== undefined) {
       if (typeof raw.active !== 'boolean') errors.active = 'El estado no es válido';
@@ -226,6 +294,13 @@ export class AuthService {
     }
     next.updatedAt = this.now().toISOString();
     await this.store.updateUser(next);
+    // El rol en la empresa activa sigue al rol de la cuenta (la membresía manda en permisos).
+    const ctx = tenantContext();
+    const membership = await this.store.getMembership(ctx.tenantId, id);
+    if (membership) {
+      const exact: TenantRole = raw.role === 'admin' ? 'admin' : toTenantRole(next.role);
+      await this.store.upsertMembership({ ...membership, role: exact, updatedAt: next.updatedAt });
+    }
     // Un cambio de rol o una desactivación cierra sus sesiones: así el permiso nuevo se aplica ya.
     if (next.role !== user.role || !next.active) await this.store.deleteUserSessions(id);
     return ok(toPublic(next));

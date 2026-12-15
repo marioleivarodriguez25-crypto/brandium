@@ -14,7 +14,7 @@ import * as suppliers from './pages/suppliersTab.js';
 import * as settings from './pages/settings.js';
 import { showAuth } from './pages/auth.js';
 import { api } from './api.js';
-import { ROLE_LABELS, refreshSettings, session, setUser } from './session.js';
+import { TENANT_ROLE_LABELS, refreshSettings, session, setSession } from './session.js';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', href: '#/' },
@@ -44,7 +44,7 @@ const ROUTES = [
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', page: (c, m) => reports.mount(c, m[1]) },
   { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },
-  { pattern: /^\/settings\/(business|users|account|activity|backup)$/, nav: 'settings', page: (c, m) => settings.mount(c, m[1]) },
+  { pattern: /^\/settings\/(business|users|companies|account|activity|backup)$/, nav: 'settings', page: (c, m) => settings.mount(c, m[1]) },
 ];
 
 const sidebar = document.getElementById('sidebar');
@@ -66,8 +66,18 @@ function renderSidebar(activeId) {
     ),
     session.user
       ? h('div', { class: 'sidebar-foot user-chip' },
+          session.tenant ? h('div', { class: 'user-name' }, session.tenant.name) : null,
+          session.memberships.length > 1
+            ? h('select', {
+                class: 'input tenant-select', 'aria-label': 'Empresa activa',
+                onChange: async (e) => {
+                  try { await api.switchTenant(e.target.value); location.hash = '#/'; location.reload(); }
+                  catch { location.reload(); }
+                },
+              }, session.memberships.map((m) => h('option', { value: m.tenant.id, selected: m.tenant.id === session.tenant?.id ? true : null }, m.tenant.name)))
+            : null,
           h('div', { class: 'user-name' }, session.user.name),
-          h('div', { class: 'user-role' }, ROLE_LABELS[session.user.role] ?? session.user.role),
+          h('div', { class: 'user-role' }, TENANT_ROLE_LABELS[session.tenantRole] ?? session.user.role),
           h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onClick: logout }, 'Cerrar sesión'))
       : h('div', { class: 'sidebar-foot' }, 'Fase 7 · Configuración'),
   );
@@ -194,7 +204,7 @@ async function boot() {
     return;
   }
   if (st.user) {
-    setUser(st.user);
+    setSession(st);
     await refreshSettings();
     return startApp();
   }
@@ -202,8 +212,8 @@ async function boot() {
   try { notice = sessionStorage.getItem('brandium:notice') ?? ''; sessionStorage.removeItem('brandium:notice'); } catch { /* sin almacenamiento */ }
   const root = document.getElementById('auth');
   root.hidden = false;
-  showAuth(root, { setupRequired: st.setupRequired, notice }, async (user) => {
-    setUser(user);
+  showAuth(root, { setupRequired: st.setupRequired, notice }, async (res) => {
+    setSession(res?.user ? res : { user: res });
     await refreshSettings();
     startApp();
   });

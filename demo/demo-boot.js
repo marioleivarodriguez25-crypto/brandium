@@ -26,7 +26,7 @@ window.__BRANDIUM_DEMO__ = {
       b.innerHTML = '<span><strong></strong><small></small></span><span>Entrar →</span>';
       b.querySelector('strong').textContent = a.label;
       b.querySelector('small').textContent = `${a.email} · ${a.note}`;
-      b.addEventListener('click', async () => onDone((await api.login({ email: a.email, password: PASSWORD })).user));
+      b.addEventListener('click', async () => onDone(await api.login({ email: a.email, password: PASSWORD })));
       box.append(b);
     }
     root.querySelector('.auth-card')?.append(box);

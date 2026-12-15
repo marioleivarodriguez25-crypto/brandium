@@ -11,6 +11,10 @@ import { AuthService } from '../services/authService.ts';
 import { AuditService } from '../services/auditService.ts';
 import { SettingsService } from '../services/settingsService.ts';
 import { createApp } from './http.ts';
+import { setStrictTenantContext } from '../tenancy/context.ts';
+
+// Sirviendo peticiones con cuentas, ningún dato de empresa se toca sin empresa activa validada.
+setStrictTenantContext(true);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');

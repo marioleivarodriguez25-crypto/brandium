@@ -448,7 +448,7 @@ test('restauración al arrancar: sustituye la base, guarda la anterior y cierra 
   }
 });
 
-test('migración a v3: conserva datos, crea cuentas vacías y deja copia previa', async () => {
+test('migración a v4: conserva datos, crea cuentas y empresa histórica, y deja copia previa', async () => {
   const d = mkdtempSync(join(tmpdir(), 'brandium-mig3-'));
   try {
     const path = join(d, 'b.db');
@@ -461,7 +461,7 @@ test('migración a v3: conserva datos, crea cuentas vacías y deja copia previa'
     const up = new SqliteRepository(path);
     assert.equal((await up.listIngredients()).length, 1);
     assert.equal(await up.countUsers(), 0);
-    assert.equal(up.schemaVersion(), 3);
+    assert.equal(up.schemaVersion(), SCHEMA_VERSION);
     up.close();
     assert.ok(readdirSync(d).some((f) => f.includes('.pre-v3-') && f.endsWith('.bak')));
   } finally {

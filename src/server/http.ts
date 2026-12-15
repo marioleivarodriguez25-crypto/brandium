@@ -13,7 +13,9 @@ import type { AuditService } from '../services/auditService.ts';
 import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
-import { hasRole, isReadOnlyPost, requiredRole } from './permissions.ts';
+import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
+import { runWithTenant } from '../tenancy/context.ts';
+import { DEFAULT_TENANT_ID } from '../shared/tenancy.ts';
 import { describeRequest } from './auditLabels.ts';
 
 /** Servicios de cuentas y administración (Fase 7). Si no se pasan, la API funciona sin autenticación (solo pruebas). */
@@ -75,7 +77,7 @@ function sendResult<T>(res: ServerResponse, result: ServiceResult<T>, successSta
     if (successStatus === 204) return sendJson(res, 204, null);
     return sendJson(res, successStatus, result.value);
   }
-  sendJson(res, result.status, { error: result.error, errors: result.errors, recipes: result.recipes, items: result.items });
+  sendJson(res, result.status, { error: result.error, code: result.code, errors: result.errors, recipes: result.recipes, items: result.items });
 }
 
 async function readJson(req: IncomingMessage, optional = false): Promise<unknown> {
@@ -194,12 +196,18 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     const who = (c: Ctx) => c.auth?.user ?? null;
     const sessionResult = async (c: Ctx, result: Awaited<ReturnType<AuthService['login']>>, action: string, status: number) => {
       if (!result.ok) return sendResult(c.res, result);
-      await audit.record({ user: result.value.user, action });
-      sendJson(c.res, status, { user: result.value.user }, { 'Set-Cookie': sessionCookie(c.req, result.value.token, result.value.maxAgeSec) });
+      const tenantId = result.value.tenant?.id ?? DEFAULT_TENANT_ID;
+      await runWithTenant({ tenantId, userId: result.value.user.id, role: 'owner' },
+        () => audit.record({ user: result.value.user, action }));
+      sendJson(c.res, status, { user: result.value.user, tenant: result.value.tenant, memberships: result.value.memberships },
+        { 'Set-Cookie': sessionCookie(c.req, result.value.token, result.value.maxAgeSec) });
     };
 
     add('GET', '/api/auth/status', async (c) => {
-      json(c, 200, { authEnabled: true, setupRequired: await auth.setupRequired(), user: c.auth?.user ?? null });
+      json(c, 200, {
+        authEnabled: true, setupRequired: await auth.setupRequired(), user: c.auth?.user ?? null,
+        tenant: c.auth?.tenant ?? null, tenantRole: c.auth?.tenantRole ?? null, memberships: c.auth?.memberships ?? [],
+      });
     });
     add('POST', '/api/auth/setup', async (c) => sessionResult(c, await auth.setup(await readJson(c.req), c.ip), 'Alta del propietario', 201));
     add('POST', '/api/auth/login', async (c) => {
@@ -207,7 +215,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       const result = await auth.login(body, c.ip);
       if (!result.ok && result.status === 401) {
         const email = typeof (body as { email?: unknown } | null)?.email === 'string' ? ((body as { email: string }).email).slice(0, 80) : '';
-        await audit.record({ user: null, userName: 'Sin identificar', action: 'Intento de acceso fallido', detail: email });
+        await runWithTenant({ tenantId: DEFAULT_TENANT_ID, userId: null, role: 'employee' },
+          () => audit.record({ user: null, userName: 'Sin identificar', action: 'Intento de acceso fallido', detail: email }));
       }
       return sessionResult(c, result, 'Inicio de sesión', 200);
     });
@@ -225,9 +234,29 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     add('PUT', '/api/settings', async (c) => sendResult(c.res, await settings.update(await readJson(c.req))));
 
     add('GET', '/api/users', async (c) => json(c, 200, await auth.listUsers()));
-    add('POST', '/api/users', async (c) => sendResult(c.res, await auth.createUser(await readJson(c.req)), 201));
+    add('POST', '/api/users', async (c) => sendResult(c.res, await auth.createUser(await readJson(c.req), { tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole }), 201));
     add('PUT', '/api/users/:id', async (c) => sendResult(c.res, await auth.updateUser(c.id, await readJson(c.req), c.auth!.user.id)));
     add('POST', '/api/users/:id/password', async (c) => sendResult(c.res, await auth.resetPassword(c.id, await readJson(c.req))));
+
+    // Empresas (S2): la activa sale de la sesión validada, nunca de un id suelto del cliente.
+    const tctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+    add('GET', '/api/tenants', async (c) => json(c, 200, {
+      tenant: c.auth!.tenant, tenantRole: c.auth!.tenantRole, memberships: await auth.tenants.listMine(c.auth!.user.id),
+    }));
+    add('POST', '/api/tenants', async (c) => sendResult(c.res, await auth.tenants.create(c.auth!.user, await readJson(c.req)), 201));
+    add('POST', '/api/tenants/switch', async (c) => {
+      const body = (await readJson(c.req)) as { tenantId?: unknown } | null;
+      sendResult(c.res, await auth.tenants.switchTenant(c.auth!.sessionId, c.auth!.user.id, body?.tenantId));
+    });
+    add('GET', '/api/tenants/current', async (c) => json(c, 200, { tenant: c.auth!.tenant, tenantRole: c.auth!.tenantRole }));
+    add('PUT', '/api/tenants/current', async (c) => sendResult(c.res, await auth.tenants.updateActive(tctx(c), await readJson(c.req))));
+    add('GET', '/api/tenants/current/members', async (c) => sendResult(c.res, await auth.tenants.members(tctx(c))));
+    add('PUT', '/api/tenants/current/members/:id', async (c) => sendResult(c.res, await auth.tenants.changeMemberRole(tctx(c), c.id, await readJson(c.req))));
+    add('DELETE', '/api/tenants/current/members/:id', async (c) => sendResult(c.res, await auth.tenants.removeMember(tctx(c), c.id)));
+    add('GET', '/api/tenants/current/invitations', async (c) => sendResult(c.res, await auth.tenants.invitations(tctx(c))));
+    add('POST', '/api/tenants/current/invitations', async (c) => sendResult(c.res, await auth.tenants.invite(tctx(c), await readJson(c.req)), 201));
+    add('DELETE', '/api/tenants/current/invitations/:id', async (c) => sendResult(c.res, await auth.tenants.revokeInvitation(tctx(c), c.id)));
+    add('POST', '/api/invitations/accept', async (c) => sendResult(c.res, await auth.tenants.acceptInvitation(c.auth!.user, await readJson(c.req))));
 
     add('GET', '/api/audit', async (c) => {
       const q = c.query;
@@ -395,13 +424,18 @@ async function handleApi(routes: Route[], req: IncomingMessage, res: ServerRespo
   let authCtx: AuthContext | null = null;
   if (admin) {
     authCtx = await admin.auth.authenticate(token);
-    const needed = requiredRole(method, url.pathname);
+    const needed = requiredPermission(method, url.pathname);
     if (needed !== 'public') {
       if (!authCtx) {
         if (await admin.auth.setupRequired()) return sendJson(res, 401, { error: 'Falta crear el usuario propietario', code: 'setup_required' });
         return sendJson(res, 401, { error: 'Inicia sesión para continuar', code: 'auth_required' });
       }
-      if (!hasRole(authCtx.user.role, needed)) return sendJson(res, 403, { error: 'Tu rol no permite esta acción', code: 'forbidden' });
+      if (!canAccess(authCtx.tenantRole, needed)) return sendJson(res, 403, { error: 'Tu rol no permite esta acción', code: 'forbidden' });
+      // Empresa suspendida: solo se puede consultar/cambiar de empresa o cerrar sesión.
+      const tenantFree = needed === 'authenticated';
+      if (authCtx.tenant.status !== 'active' && !tenantFree) {
+        return sendJson(res, 403, { error: 'Esta empresa está suspendida', code: 'tenant_suspended' });
+      }
     }
   }
 
@@ -411,11 +445,20 @@ async function handleApi(routes: Route[], req: IncomingMessage, res: ServerRespo
     if (!m) continue;
     pathExists = true;
     if (route.method !== method) continue;
-    await route.handler({ req, res, id: m.id, query: url.searchParams, auth: authCtx, token, ip });
-    // Registro de actividad: solo operaciones que cambian datos y han salido bien. No se guarda el cuerpo.
-    if (admin && authCtx && method !== 'GET' && res.statusCode < 400 && !isReadOnlyPost(method, url.pathname) && !url.pathname.startsWith('/api/auth/')) {
-      const d = describeRequest(method, route.segments);
-      await admin.audit.record({ user: authCtx.user, action: d.action, entity: d.entity, entityId: m.id || null });
+    // Todo el trabajo de la petición corre con el contexto de la empresa activa validada:
+    // repositorios y RLS reciben siempre ese tenant, nunca uno elegido por el cliente.
+    const run = async (): Promise<void> => {
+      await route.handler({ req, res, id: m.id, query: url.searchParams, auth: authCtx, token, ip });
+      // Registro de actividad: solo operaciones que cambian datos y han salido bien. No se guarda el cuerpo.
+      if (admin && authCtx && method !== 'GET' && res.statusCode < 400 && !isReadOnlyPost(method, url.pathname) && !url.pathname.startsWith('/api/auth/')) {
+        const d = describeRequest(method, route.segments);
+        await admin.audit.record({ user: authCtx.user, action: d.action, entity: d.entity, entityId: m.id || null });
+      }
+    };
+    if (authCtx) {
+      await runWithTenant({ tenantId: authCtx.tenant.id, userId: authCtx.user.id, role: authCtx.tenantRole }, run);
+    } else {
+      await run();
     }
     return;
   }

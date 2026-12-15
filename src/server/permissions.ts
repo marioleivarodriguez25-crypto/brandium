@@ -1,31 +1,57 @@
 import type { Role } from '../shared/accounts.ts';
 import { ROLE_RANK } from '../shared/accounts.ts';
+import { hasPermission, type Permission, type TenantRole } from '../shared/tenancy.ts';
 
 /**
- * Qué rol mínimo exige cada petición. Se decide por método y ruta, en un solo sitio, para que
- * añadir una ruta nueva sin pensar en permisos no la deje abierta: lo desconocido exige "gestor"
- * si modifica datos y "lector" si solo lee.
+ * Qué permiso exige cada petición, decidido por método y ruta en un solo sitio para que
+ * añadir una ruta nueva sin pensar en permisos no la deje abierta: lo desconocido exige
+ * escritura de negocio si modifica datos y lectura si solo lee. El rol que cuenta es el
+ * de la empresa activa (owner/admin/manager/employee), no un rol global.
  */
 const READ_ONLY_POSTS = new Set(['/api/ai/ask', '/api/ai/scenario', '/api/compare']);
 
-export type Requirement = 'public' | Role;
+export type Requirement = 'public' | 'authenticated' | Permission;
 
-export function requiredRole(method: string, pathname: string): Requirement {
+export function requiredPermission(method: string, pathname: string): Requirement {
   const path = pathname.replace(/\/+$/, '') || '/';
   if (path === '/api/health') return 'public';
   if (path === '/api/auth/status' || path === '/api/auth/login' || path === '/api/auth/setup') return 'public';
-  if (path.startsWith('/api/auth/')) return 'viewer'; // logout, me, password: cualquier usuario autenticado
-  // Zona de administración: solo el propietario (incluye lecturas: copias, registro y usuarios)
-  if (path === '/api/users' || path.startsWith('/api/users/')) return 'owner';
-  if (path === '/api/audit' || path === '/api/backup' || path.startsWith('/api/backup/') || path === '/api/restore') return 'owner';
-  if (path === '/api/demo') return 'owner';
-  if (path === '/api/settings') return method === 'GET' ? 'viewer' : 'owner';
-  if (method === 'GET' || method === 'HEAD') return 'viewer';
-  if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'viewer';
-  return 'manager';
+  if (path.startsWith('/api/auth/')) return 'authenticated'; // logout, password: cualquier usuario autenticado
+  // Empresas: listar/crear/cambiar/aceptar invitación solo exige sesión; la membresía se valida en el servicio.
+  if (path === '/api/tenants' || path === '/api/tenants/switch' || path === '/api/invitations/accept') return 'authenticated';
+  if (path === '/api/tenants/current') return method === 'GET' ? 'business:read' : 'tenant:admin';
+  if (path === '/api/tenants/current/members' || path === '/api/tenants/current/invitations') {
+    return method === 'GET' ? 'members:read' : 'members:write';
+  }
+  if (path.startsWith('/api/tenants/current/')) return 'members:write';
+  // Administración de la empresa activa.
+  if (path === '/api/users') return method === 'GET' ? 'members:read' : 'members:write';
+  if (path.startsWith('/api/users/')) return 'members:write';
+  if (path === '/api/audit') return 'audit:read';
+  if (path === '/api/backup' || path.startsWith('/api/backup/') || path === '/api/restore') return 'tenant:admin';
+  if (path === '/api/demo') return 'tenant:admin';
+  if (path === '/api/settings') return method === 'GET' ? 'business:read' : 'settings:write';
+  if (method === 'GET' || method === 'HEAD') return 'business:read';
+  if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
+  return 'business:write';
+}
+
+export const canAccess = (role: TenantRole, needed: Requirement): boolean =>
+  needed === 'public' || needed === 'authenticated' || hasPermission(role, needed);
+
+/** Peticiones que no cambian nada aunque usen POST: no se anotan en el registro de actividad. */
+export const isReadOnlyPost = (method: string, pathname: string): boolean =>
+  method === 'POST' && READ_ONLY_POSTS.has(pathname.replace(/\/+$/, ''));
+
+// ───── Compatibilidad con la tabla anterior (roles heredados) ─────
+export type LegacyRequirement = 'public' | Role;
+
+export function requiredRole(method: string, pathname: string): LegacyRequirement {
+  const needed = requiredPermission(method, pathname);
+  if (needed === 'public') return 'public';
+  if (needed === 'authenticated' || needed === 'business:read') return 'viewer';
+  if (needed === 'business:write') return 'manager';
+  return 'owner';
 }
 
 export const hasRole = (role: Role, needed: Role): boolean => ROLE_RANK[role] >= ROLE_RANK[needed];
-
-/** Peticiones que no cambian nada aunque usen POST: no se anotan en el registro de actividad. */
-export const isReadOnlyPost = (method: string, pathname: string): boolean => method === 'POST' && READ_ONLY_POSTS.has(pathname.replace(/\/+$/, ''));

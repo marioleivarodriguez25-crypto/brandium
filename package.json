@@ -18,7 +18,8 @@
     "check:generated": "node scripts/check-generated.mjs",
     "scan:secrets": "node scripts/scan-secrets.mjs",
     "demo:build": "node demo/build.mjs demo/dist",
-    "ci": "npm run typecheck && npm run check:generated && npm test && npm run scan:secrets"
+    "ci": "npm run typecheck && npm run check:generated && npm test && npm run scan:secrets",
+    "db:import-sqlite": "node --no-warnings=ExperimentalWarning src/cli/db.ts import-sqlite"
   },
   "dependencies": {
     "pg": "8.13.1"

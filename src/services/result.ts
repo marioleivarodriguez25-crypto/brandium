@@ -5,8 +5,10 @@ export type ServiceResult<T> =
   | { ok: true; value: T }
   | {
       ok: false;
-      status: 400 | 401 | 403 | 404 | 409 | 429;
+      status: 400 | 401 | 403 | 404 | 409 | 410 | 429;
       error: string;
+      /** Código estable para el cliente (p. ej. not_a_member, tenant_suspended). */
+      code?: string;
       errors?: FieldErrors;
       /** Nombres de recetas que impiden la operación (borrados bloqueados). */
       recipes?: string[];
@@ -17,7 +19,7 @@ export type ServiceResult<T> =
 export const ok = <T>(value: T): ServiceResult<T> => ({ ok: true, value });
 
 export const fail = (
-  status: 400 | 401 | 403 | 404 | 409 | 429,
+  status: 400 | 401 | 403 | 404 | 409 | 410 | 429,
   error: string,
-  extra: { errors?: FieldErrors; recipes?: string[]; items?: string[] } = {},
+  extra: { errors?: FieldErrors; recipes?: string[]; items?: string[]; code?: string } = {},
 ): ServiceResult<never> => ({ ok: false, status, error, ...extra });
