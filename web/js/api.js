@@ -125,6 +125,18 @@ export const api = {
   createUser: (body) => request('POST', '/api/users', body),
   updateUser: (id, body) => request('PUT', `/api/users/${id}`, body),
   resetUserPassword: (id, body) => request('POST', `/api/users/${id}/password`, body),
+  // Empresas y miembros (S2)
+  tenants: () => request('GET', '/api/tenants'),
+  createTenant: (body) => request('POST', '/api/tenants', body),
+  switchTenant: (tenantId) => request('POST', '/api/tenants/switch', { tenantId }),
+  updateTenant: (body) => request('PUT', '/api/tenants/current', body),
+  members: () => request('GET', '/api/tenants/current/members'),
+  changeMemberRole: (userId, role) => request('PUT', `/api/tenants/current/members/${userId}`, { role }),
+  removeMember: (userId) => request('DELETE', `/api/tenants/current/members/${userId}`),
+  invitations: () => request('GET', '/api/tenants/current/invitations'),
+  invite: (body) => request('POST', '/api/tenants/current/invitations', body),
+  revokeInvitation: (id) => request('DELETE', `/api/tenants/current/invitations/${id}`),
+  acceptInvitation: (token) => request('POST', '/api/invitations/accept', { token }),
   audit: (params = {}) => {
     const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     return request('GET', `/api/audit${q.size ? `?${q}` : ''}`);

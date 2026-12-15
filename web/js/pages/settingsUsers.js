@@ -1,16 +1,17 @@
-// Usuarios y permisos (solo propietario).
+// Usuarios y permisos de la empresa activa (propietario y administrador).
 import { api, ApiError } from '../api.js';
 import { h, clear, icon, dateTime } from '../dom.js';
 import { applyErrors, field, select, textInput } from '../forms.js';
-import { ROLE_LABELS, session } from '../session.js';
+import { TENANT_ROLE_LABELS, session } from '../session.js';
 import { emptyState, errorState, loadingState, openDialog, toast } from '../ui.js';
 
 const ROLE_HELP = [
-  ['Propietario', 'Todo: usuarios, ajustes, copias de seguridad, actividad y datos de demostración.'],
-  ['Gestor', 'Crea, edita y borra datos de cocina, inventario, compras y finanzas. No administra usuarios ni copias.'],
-  ['Solo lectura', 'Consulta todo, usa Brandium AI y el comparador, y descarga informes. No cambia nada.'],
+  ['Propietario', 'Todo en esta empresa: miembros, ajustes, copias de seguridad, actividad y datos de demostración.'],
+  ['Administrador', 'Datos del negocio, ajustes, miembros (gestores y empleados) y actividad. No copias ni otros administradores.'],
+  ['Gestor', 'Crea, edita y borra datos de cocina, inventario, compras y finanzas. No administra miembros ni copias.'],
+  ['Empleado', 'Solo lectura: consulta todo, usa Brandium AI y el comparador, y descarga informes. No cambia nada.'],
 ];
-const roleOptions = Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label }));
+const roleOptions = Object.entries(TENANT_ROLE_LABELS).map(([value, label]) => ({ value, label }));
 const pw = (autocomplete) => h('input', { class: 'input', type: 'password', autocomplete, maxlength: '200' });
 
 export function mount(container) {
@@ -35,7 +36,7 @@ export function mount(container) {
             h('tbody', null, users.map((u) => h('tr', null,
               h('td', null, h('strong', null, u.name), u.id === session.user?.id ? h('span', { class: 'sub' }, 'Tú') : null),
               h('td', null, u.email),
-              h('td', null, h('span', { class: 'badge info' }, ROLE_LABELS[u.role])),
+              h('td', null, h('span', { class: 'badge info' }, TENANT_ROLE_LABELS[u.tenantRole] ?? u.role)),
               h('td', { class: 'num' }, u.lastLoginAt ? dateTime(u.lastLoginAt) : h('span', { class: 'muted' }, 'Nunca')),
               h('td', null, h('span', { class: `badge ${u.active ? 'good' : 'out'}` }, u.active ? 'Activo' : 'Desactivado')),
               h('td', null, h('div', { class: 'row-actions' },
@@ -72,7 +73,7 @@ export function mount(container) {
   function openEdit(u) {
     const f = {
       name: field({ label: 'Nombre', control: textInput(u.name, { maxlength: '80' }) }),
-      role: field({ label: 'Rol', hint: 'Al cambiar el rol se cierra su sesión para que el permiso nuevo se aplique ya.', control: select(roleOptions, u.role) }),
+      role: field({ label: 'Rol', hint: 'Al cambiar el rol se cierra su sesión para que el permiso nuevo se aplique ya.', control: select(roleOptions, u.tenantRole ?? 'employee') }),
       active: field({ label: 'Estado', hint: 'Un usuario desactivado no puede entrar, pero su historial se conserva.', control: select([{ value: 'true', label: 'Activo' }, { value: 'false', label: 'Desactivado' }], String(u.active)) }),
     };
     const form = h('form', { id: 'user-form', novalidate: true }, h('div', { class: 'form-grid' }, Object.values(f).map((x) => x.el)));
