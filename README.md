@@ -141,6 +141,22 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 - **Copia de seguridad**: descarga una copia consistente (`VACUUM INTO`) con todo, incluidos usuarios. **Restaurar** valida el fichero (cabecera, integridad, tablas de Brandium, versión no más nueva) y lo deja preparado; se aplica **al reiniciar el servidor**, guardando antes la base actual como `*.pre-restore-*.bak` y cerrando todas las sesiones.
 - Pruebas en `tests/accounts.test.ts` y `tests/auth-s3.test.ts` (y `tests/auth.postgres.test.ts` sobre PostgreSQL real).
 
+## Facturación y suscripciones (S4 · Stripe Billing, modo test)
+
+Planes aprobados el 15 dic 2026, sin IVA: **Esencial 49 €/mes** (1 local, 2 usuarios), **Profesional 79 €/mes**
+(el plan a empujar; 1 local, 5 usuarios, informes y Brandium AI) y **Grupo 99 €/mes** (hasta 3 locales,
+usuarios ilimitados; en lista de espera hasta que exista multilocal). Notificaciones, fianzas, importación
+CSV de ventas, multilocal y OCR están preparados como entitlements «próximamente», no se anuncian como
+disponibles. Fuente única de precios/límites: `src/shared/billing.ts`.
+
+Stripe Billing con el SDK oficial, **solo modo test** y solo por variables de entorno
+(`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_*`): sin claves no se cobra nada y el panel
+(Configuración → Facturación) lo indica sin bloquear la aplicación; una clave de producción impide
+arrancar. Checkout, Customer Portal, cambio de plan con prorrateo, cancelación al fin del periodo,
+prueba gratuita configurable (`TRIAL_DAYS`) y webhooks firmados idempotentes que son la única confirmación
+de pago. Detalle completo, incluidos los pasos que faltan para probar contra Stripe Test Mode real, en
+`docs/BILLING.md`. Pruebas en `tests/billing-s4.test.ts` y `tests/billing.postgres.test.ts`.
+
 ## Límites conocidos
 
 Fase 7:
