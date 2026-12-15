@@ -1,3 +1,5 @@
+-- OBSOLETO (S1): borrador anterior, sin uso. La fuente de verdad son src/data/postgres/migrations/ (ver docs/POSTGRES.md).
+-- Aquí los importes eran NUMERIC(14,4)/(18,6), que redondean en silencio.
 -- Brandium · esquema PostgreSQL (Fase 1: Kitchen)
 -- Equivale al esquema SQLite de src/data/sqlite.ts, con tipos nativos:
 --   · importes y cantidades en NUMERIC (exactos), nunca en REAL/DOUBLE;

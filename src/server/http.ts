@@ -11,7 +11,7 @@ import type { ServiceResult } from '../services/result.ts';
 import type { AuthContext, AuthService } from '../services/authService.ts';
 import type { AuditService } from '../services/auditService.ts';
 import type { SettingsService } from '../services/settingsService.ts';
-import type { BackupService } from '../services/backupService.ts';
+import type { BackupPort } from '../services/backupService.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { hasRole, isReadOnlyPost, requiredRole } from './permissions.ts';
 import { describeRequest } from './auditLabels.ts';
@@ -21,7 +21,7 @@ export interface AdminServices {
   auth: AuthService;
   settings: SettingsService;
   audit: AuditService;
-  backup: BackupService;
+  backup: BackupPort;
 }
 
 const COOKIE = 'brandium_session';
@@ -244,6 +244,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
 
     add('GET', '/api/backup/status', async (c) => json(c, 200, backup.status()));
     add('GET', '/api/backup', async (c) => {
+      if (!backup.status().downloadAvailable) return json(c, 409, { error: 'La descarga de copias no está disponible con esta base de datos.' });
       const file = await backup.createBackup();
       await audit.record({ user: who(c), action: 'Descargar copia de seguridad', entity: 'copia de seguridad', detail: file.filename });
       c.res.writeHead(200, {
