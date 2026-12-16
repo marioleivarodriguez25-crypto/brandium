@@ -145,8 +145,8 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 
 Planes aprobados el 15 dic 2026, sin IVA: **Esencial 49 €/mes** (1 local, 2 usuarios), **Profesional 79 €/mes**
 (el plan a empujar; 1 local, 5 usuarios, informes y Brandium AI) y **Grupo 99 €/mes** (hasta 3 locales,
-usuarios ilimitados; en lista de espera hasta que exista multilocal). Fianzas, importación
-CSV de ventas, multilocal y OCR están preparados como entitlements «próximamente», no se anuncian como
+usuarios ilimitados; en lista de espera hasta que exista multilocal). Fianzas,
+multilocal y OCR están preparados como entitlements «próximamente», no se anuncian como
 disponibles (las notificaciones ya existen desde S5). Fuente única de precios/límites: `src/shared/billing.ts`.
 
 Stripe Billing con el SDK oficial, **solo modo test** y solo por variables de entorno
@@ -238,3 +238,15 @@ guiones de captación preparados (sin enviar) en [docs/COMERCIAL.md](docs/COMERC
 **Recomendación S8: NO LISTO PARA BETA con establecimientos reales** hasta hosting/dominio/HTTPS,
 correo real, Stripe test validado, revisión legal y decisión sobre el repositorio público.
 Sin contactar locales, sin pagos reales y sin lanzamiento público.
+
+## Ventas (Brandium Sales)
+
+Registro manual de ventas/devoluciones por plato e importación del TPV en CSV/Excel con
+plantillas descargables, vista previa con errores/duplicados/pendientes y correspondencias
+nombre del TPV → receta guardadas. Cada registro vinculado a una receta de Kitchen congela su
+coste por ración (coste histórico): el panel muestra facturación bruta, base imponible e IVA
+separados, unidades, coste estimado y **margen bruto estimado** (nunca beneficio neto), con
+comparativa frente al periodo anterior, evolución diaria/semanal/mensual, rentabilidad y
+clasificaciones por plato y cinco informes CSV descargables. Los productos sin vincular cuentan
+en facturación pero no en coste ni margen. El empleado solo consulta; escribir exige gestor en
+adelante. Guía completa en [docs/SALES.md](docs/SALES.md).

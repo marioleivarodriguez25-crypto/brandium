@@ -14,6 +14,7 @@ import type {
   PrivacyStore, SecurityIncidentRecord,
 } from '../src/privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../src/beta/store.ts';
+import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../src/sales/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -42,6 +43,9 @@ interface State {
   cookieConsents: CookieConsentRecord[];
   securityIncidents: SecurityIncidentRecord[];
   betaFeedback: FeedbackRecord[];
+  salesRecords: SaleRecord[];
+  salesMappings: SaleProductMapping[];
+  salesHistory: SaleHistoryEntry[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -63,7 +67,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -76,7 +80,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -149,7 +153,16 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     this.s.recipes[idx] = clone(r);
     return true;
   }
-  async deleteRecipe(id: string) { const n = this.s.recipes.length; this.s.recipes = this.s.recipes.filter((x) => x.id !== id); return this.s.recipes.length < n; }
+  async deleteRecipe(id: string) {
+    const n = this.s.recipes.length;
+    this.s.recipes = this.s.recipes.filter((x) => x.id !== id);
+    if (this.s.recipes.length === n) return false;
+    // Como las FK reales: la venta conserva su snapshot y queda sin vincular;
+    // la correspondencia TPV→receta desaparece con la receta.
+    for (const sale of this.s.salesRecords) if (sale.recipeId === id) sale.recipeId = null;
+    this.s.salesMappings = this.s.salesMappings.filter((m) => m.recipeId !== id);
+    return true;
+  }
 
   // ───── Existencias ─────
   async setIngredientStock(id: string, stockBase: string, updatedAt: string) {
@@ -578,7 +591,64 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return true;
   }
 
+  // ───── Brandium Sales: estado por empresa, sin mezcla entre tenants ─────
+  async createSale(r: SaleRecord) {
+    if (r.recipeId && !this.s.recipes.some((x) => x.id === r.recipeId)) throw new Error('FOREIGN KEY constraint failed');
+    if (r.externalId && !r.deletedAt && this.s.salesRecords.some(
+      (x) => x.externalId === r.externalId && !x.deletedAt)) throw new Error('UNIQUE constraint failed: sales_records_external');
+    this.s.salesRecords.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async getSale(id: string, includeDeleted = false) {
+    const x = this.s.salesRecords.find((r) => r.id === id && (includeDeleted || !r.deletedAt));
+    return x ? clone(x) : null;
+  }
+  async listSales(filter: SaleListFilter = {}) {
+    return clone(this.s.salesRecords
+      .filter((r) => (filter.includeDeleted || !r.deletedAt)
+        && (!filter.from || r.date >= filter.from)
+        && (!filter.to || r.date <= filter.to)
+        && (!filter.recipeId || r.recipeId === filter.recipeId)
+        && (!filter.pendingOnly || r.recipeId === null)
+        && (!filter.kind || r.kind === filter.kind)
+        && (!filter.source || r.source === filter.source))
+      .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)));
+  }
+  async updateSale(r: SaleRecord): Promise<boolean> {
+    const i = this.s.salesRecords.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    if (r.recipeId && !this.s.recipes.some((x) => x.id === r.recipeId)) throw new Error('FOREIGN KEY constraint failed');
+    if (r.externalId && !r.deletedAt && this.s.salesRecords.some(
+      (x) => x.id !== r.id && x.externalId === r.externalId && !x.deletedAt)) {
+      throw new Error('UNIQUE constraint failed: sales_records_external');
+    }
+    this.s.salesRecords[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
+  }
+  async listMappings() {
+    return clone([...this.s.salesMappings].sort((a, b) => nocase(a.externalName, b.externalName)));
+  }
+  async upsertMapping(m: SaleProductMapping) {
+    if (!this.s.recipes.some((x) => x.id === m.recipeId)) throw new Error('FOREIGN KEY constraint failed');
+    const i = this.s.salesMappings.findIndex((x) => x.normalizedName === m.normalizedName);
+    const record = { ...clone(m), tenantId: currentTenantId() };
+    if (i >= 0) this.s.salesMappings[i] = { ...record, id: this.s.salesMappings[i]!.id, createdAt: this.s.salesMappings[i]!.createdAt };
+    else this.s.salesMappings.push(record);
+  }
+  async deleteMapping(normalizedName: string): Promise<boolean> {
+    const n = this.s.salesMappings.length;
+    this.s.salesMappings = this.s.salesMappings.filter((m) => m.normalizedName !== normalizedName);
+    return this.s.salesMappings.length < n;
+  }
+  async createHistory(e: SaleHistoryEntry) {
+    this.s.salesHistory.push({ ...clone(e), tenantId: currentTenantId() });
+  }
+  async listHistory(saleId?: string) {
+    return clone(this.s.salesHistory
+      .filter((e) => !saleId || e.saleId === saleId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))); // estable: orden de inserción
+  }
+
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 9; }
+  schemaVersion(): number { return 10; }
   close(): void { /* nada que cerrar */ }
 }

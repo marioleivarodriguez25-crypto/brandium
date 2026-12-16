@@ -7,6 +7,7 @@ import * as recipeEditor from './pages/recipeEditor.js';
 import * as inventory from './pages/inventory.js';
 import * as purchases from './pages/purchases.js';
 import * as finance from './pages/finance.js';
+import * as sales from './pages/sales.js';
 import * as reports from './pages/reports.js';
 import * as ai from './pages/ai.js';
 import * as purchaseEditor from './pages/purchaseEditor.js';
@@ -24,6 +25,7 @@ const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', href: '#/' },
   { id: 'finance', label: 'Finanzas', icon: 'finance', href: '#/finance' },
   { id: 'kitchen', label: 'Brandium Kitchen', icon: 'kitchen', href: '#/kitchen/recipes' },
+  { id: 'sales', label: 'Ventas', icon: 'sales', href: '#/sales' },
   { id: 'inventory', label: 'Inventario', icon: 'inventory', href: '#/inventory' },
   { id: 'purchases', label: 'Compras y proveedores', icon: 'purchases', href: '#/purchases/orders' },
   { id: 'reports', label: 'Informes', icon: 'reports', href: '#/reports' },
@@ -52,6 +54,7 @@ const ROUTES = [
   { pattern: /^\/purchases\/(orders|suppliers|compare)$/, nav: 'purchases', title: 'Compras y proveedores', page: (c, m) => purchases.mount(c, m[1]) },
   { pattern: /^\/finance\/?$/, redirect: '#/finance/summary' },
   { pattern: /^\/finance\/(summary|entries)$/, nav: 'finance', title: 'Finanzas', page: (c, m) => finance.mount(c, m[1]) },
+  { pattern: /^\/sales\/?$/, nav: 'sales', title: 'Ventas', page: (c) => sales.mount(c) },
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', title: 'Informes', page: (c, m) => reports.mount(c, m[1]) },
   { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', title: 'Brandium AI', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },

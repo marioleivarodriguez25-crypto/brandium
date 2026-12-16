@@ -20,6 +20,7 @@ import { BillingService } from '../src/services/billingService.ts';
 import { ExperienceService } from '../src/services/experienceService.ts';
 import { PrivacyService } from '../src/services/privacyService.ts';
 import { BetaService } from '../src/services/betaService.ts';
+import { SalesService } from '../src/services/salesService.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
 
@@ -70,7 +71,8 @@ const privacy = new PrivacyService({
   confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
-const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta };
+const sales = new SalesService({ sales: repo, repo, kitchen });
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

@@ -107,6 +107,34 @@ export const api = {
   aiInsights: () => request('GET', '/api/ai/insights'),
   aiAsk: (question) => request('POST', '/api/ai/ask', { question }),
   aiScenario: (body) => request('POST', '/api/ai/scenario', body),
+  // Brandium Sales (ventas): lectura para todos los roles; escritura solo
+  // gestor en adelante (el servidor responde 403 al empleado).
+  sales: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/sales${q.size ? `?${q}` : ''}`);
+  },
+  createSale: (body) => request('POST', '/api/sales', body),
+  updateSale: (id, body) => request('PUT', `/api/sales/${encodeURIComponent(id)}`, body),
+  deleteSale: (id) => request('DELETE', `/api/sales/${encodeURIComponent(id)}`),
+  linkSale: (id, recipeId) => request('POST', `/api/sales/${encodeURIComponent(id)}/link`, { recipeId }),
+  saleHistory: (id) => request('GET', `/api/sales/${encodeURIComponent(id)}/history`),
+  salesSummary: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/sales/summary${q.size ? `?${q}` : ''}`);
+  },
+  salesProducts: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/sales/products${q.size ? `?${q}` : ''}`);
+  },
+  salesMappings: () => request('GET', '/api/sales/mappings'),
+  putSalesMappings: (mappings) => request('PUT', '/api/sales/mappings', { mappings }),
+  salesImportPreview: (body) => request('POST', '/api/sales/import/preview', body),
+  salesImport: (body) => request('POST', '/api/sales/import', body),
+  salesTemplateUrl: (format) => `/api/sales/template.${format}`,
+  salesReportUrl: (type, params = {}) => {
+    const q = new URLSearchParams({ type, ...Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined)) });
+    return `/api/sales/report.csv?${q}`;
+  },
   // Informes
   reportsCatalog: () => request('GET', '/api/reports'),
   report: (id, params = {}) => {
