@@ -17,7 +17,7 @@ const redirect = {
   name: 'demo-redirect',
   setup(b) {
     b.onResolve({ filter: /^node:/ }, (a) => {
-      const map = { 'node:http': 'http.ts', 'node:fs/promises': 'fsPromises.ts', 'node:path': 'path.ts', 'node:crypto': 'crypto.ts', 'node:async_hooks': 'asyncHooks.ts' };
+      const map = { 'node:http': 'http.ts', 'node:fs/promises': 'fsPromises.ts', 'node:path': 'path.ts', 'node:crypto': 'crypto.ts', 'node:async_hooks': 'asyncHooks.ts', 'node:zlib': 'zlib.ts' };
       return { path: sh(map[a.path] ?? 'empty.ts') };
     });
     b.onResolve({ filter: /backupService\.ts$/ }, () => ({ path: join(here, 'demoBackup.ts') }));

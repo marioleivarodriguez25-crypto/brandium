@@ -20,7 +20,8 @@ export interface ReportColumn {
 export type ReportRow = Record<string, string | null>;
 
 export interface Report {
-  id: ReportId;
+  /** Id del informe (los de Sales usan `sales-<tipo>` y comparten el formato CSV). */
+  id: string;
   title: string;
   subtitle: string;
   generatedAt: string;

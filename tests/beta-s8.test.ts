@@ -63,8 +63,8 @@ function setup(seed = true) {
   return { repo, settings, kitchen, purchasing, finance, audit, experience, beta };
 }
 
-test('esquema SQLite v9 con tabla de feedback beta', () => {
-  assert.equal(SCHEMA_VERSION, 9);
+test('esquema SQLite v10 (beta v9 + ventas v10)', () => {
+  assert.equal(SCHEMA_VERSION, 10);
 });
 
 test('feedback: crear clasificado, validar y gestionar estados con permisos', async () => {

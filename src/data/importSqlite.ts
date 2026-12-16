@@ -24,6 +24,7 @@ const TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines',
   'purchases', 'purchase_lines', 'ingredient_price_history',
   'inventory_movements', 'finance_entries', 'settings', 'audit_log',
+  'sales_records', 'sales_product_mappings', 'sales_history',
 ] as const;
 
 export interface ImportTableReport { table: string; read: number; inserted: number; skipped: number }

@@ -8,7 +8,7 @@ import { hasPermission, type Permission, type TenantRole } from '../shared/tenan
  * escritura de negocio si modifica datos y lectura si solo lee. El rol que cuenta es el
  * de la empresa activa (owner/admin/manager/employee), no un rol global.
  */
-const READ_ONLY_POSTS = new Set(['/api/ai/ask', '/api/ai/scenario', '/api/compare']);
+const READ_ONLY_POSTS = new Set(['/api/ai/ask', '/api/ai/scenario', '/api/compare', '/api/sales/import/preview']);
 
 export type Requirement = 'public' | 'authenticated' | Permission;
 
@@ -57,6 +57,13 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   // cualquier miembro; gestionar estados/prioridades, propietario/admin.
   if (path.startsWith('/api/beta/feedback/') && method !== 'GET') return 'beta:manage';
   if (path === '/api/beta' || path.startsWith('/api/beta/')) return 'authenticated';
+  // Brandium Sales: consultar ventas/análisis/plantillas/informes es lectura;
+  // registrar, editar, vincular, importar (incluida la vista previa, que forma
+  // parte del flujo de importación) y correspondencias es escritura. El
+  // empleado (solo business:read) no escribe.
+  if (path === '/api/sales' || path.startsWith('/api/sales/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
+  }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

@@ -20,6 +20,7 @@ import type {
   PrivacyStore, SecurityIncidentRecord,
 } from '../privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../beta/store.ts';
+import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../sales/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -28,7 +29,7 @@ import type { BetaStore, FeedbackRecord } from '../beta/store.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -487,6 +488,60 @@ CREATE TABLE IF NOT EXISTS beta_feedback (
 CREATE INDEX IF NOT EXISTS idx_beta_feedback_tenant ON beta_feedback(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_beta_feedback_author ON beta_feedback(tenant_id, author_user_id, created_at DESC);
 `;
+/** Migración v10 (Brandium Sales): ventas/devoluciones, correspondencias TPV→receta
+ *  e historial. Sin RLS en SQLite: aislamiento por tenant_id en las consultas.
+ *  En PostgreSQL manda la migración 0008 con RLS + FORCE. Importes como TEXTO
+ *  decimal exacto; coste por ración congelado (snapshot) en cada registro. */
+const MIGRATION_V10_TABLES = `
+CREATE TABLE IF NOT EXISTS sales_records (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  recipe_id TEXT REFERENCES recipes(id) ON DELETE SET NULL,
+  product_name TEXT NOT NULL,
+  external_id TEXT,
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','csv','xlsx')),
+  kind TEXT NOT NULL DEFAULT 'sale' CHECK (kind IN ('sale','return')),
+  quantity TEXT NOT NULL,
+  unit_price_gross TEXT NOT NULL,
+  vat_rate_pct TEXT NOT NULL,
+  discount_pct TEXT NOT NULL DEFAULT '0',
+  cost_per_serving_snapshot TEXT,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sales_records_tenant_date ON sales_records(tenant_id, date DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sales_records_tenant_recipe ON sales_records(tenant_id, recipe_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_sales_records_pending ON sales_records(tenant_id, date DESC) WHERE recipe_id IS NULL AND deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_records_external ON sales_records(tenant_id, external_id)
+  WHERE external_id IS NOT NULL AND deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS sales_product_mappings (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  external_name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (tenant_id, normalized_name)
+);
+CREATE INDEX IF NOT EXISTS idx_sales_mappings_recipe ON sales_product_mappings(tenant_id, recipe_id);
+CREATE TABLE IF NOT EXISTS sales_history (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  sale_id TEXT NOT NULL REFERENCES sales_records(id) ON DELETE CASCADE,
+  action TEXT NOT NULL CHECK (action IN ('create','update','delete','import','link')),
+  before_json TEXT,
+  after_json TEXT,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sales_history_sale ON sales_history(tenant_id, sale_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_sales_history_tenant ON sales_history(tenant_id, created_at DESC);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -532,7 +587,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -684,6 +739,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V9_TABLES);
         this.db.exec('PRAGMA user_version = 9');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 10) {
+      if (version >= 1) this.backupBeforeMigration(path, 10);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V10_TABLES);
+        this.db.exec('PRAGMA user_version = 10');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1163,6 +1230,110 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       'UPDATE beta_feedback SET severity=?, status=?, resolution=?, updated_at=?, resolved_at=? WHERE id=? AND tenant_id=?',
     ).run(f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt, f.id, this.tid());
     return Number(res.changes) > 0;
+  }
+
+  // ───── Brandium Sales: ventas, correspondencias e historial por empresa ─────
+  private saleFrom(r: Row): SaleRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, date: r.date as string,
+      recipeId: (r.recipe_id as string | null) ?? null,
+      productName: r.product_name as string,
+      externalId: (r.external_id as string | null) ?? null,
+      source: r.source as SaleRecord['source'], kind: r.kind as SaleRecord['kind'],
+      quantity: r.quantity as string, unitPriceGross: r.unit_price_gross as string,
+      vatRatePct: r.vat_rate_pct as string, discountPct: r.discount_pct as string,
+      costPerServingSnapshot: (r.cost_per_serving_snapshot as string | null) ?? null,
+      notes: r.notes as string, createdBy: (r.created_by as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+      deletedAt: (r.deleted_at as string | null) ?? null,
+    };
+  }
+  async createSale(r: SaleRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO sales_records (id, tenant_id, date, recipe_id, product_name, external_id, source, kind,
+         quantity, unit_price_gross, vat_rate_pct, discount_pct, cost_per_serving_snapshot, notes,
+         created_by, created_at, updated_at, deleted_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind,
+      r.quantity, r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
+      r.createdBy, r.createdAt, r.updatedAt, r.deletedAt);
+  }
+  async getSale(id: string, includeDeleted = false): Promise<SaleRecord | null> {
+    const r = this.db.prepare(
+      `SELECT * FROM sales_records WHERE id = ? AND tenant_id = ?${includeDeleted ? '' : ' AND deleted_at IS NULL'}`,
+    ).get(id, this.tid()) as Row | undefined;
+    return r ? this.saleFrom(r) : null;
+  }
+  async listSales(filter: SaleListFilter = {}): Promise<SaleRecord[]> {
+    const where: string[] = ['tenant_id = ?'];
+    const args: string[] = [this.tid()];
+    if (!filter.includeDeleted) where.push('deleted_at IS NULL');
+    if (filter.from) { where.push('date >= ?'); args.push(filter.from); }
+    if (filter.to) { where.push('date <= ?'); args.push(filter.to); }
+    if (filter.recipeId) { where.push('recipe_id = ?'); args.push(filter.recipeId); }
+    if (filter.pendingOnly) where.push('recipe_id IS NULL');
+    if (filter.kind) { where.push('kind = ?'); args.push(filter.kind); }
+    if (filter.source) { where.push('source = ?'); args.push(filter.source); }
+    return (this.db.prepare(
+      `SELECT * FROM sales_records WHERE ${where.join(' AND ')} ORDER BY date DESC, created_at DESC, rowid DESC`,
+    ).all(...args) as Row[]).map((r) => this.saleFrom(r));
+  }
+  async updateSale(r: SaleRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE sales_records SET date=?, recipe_id=?, product_name=?, external_id=?, source=?, kind=?,
+         quantity=?, unit_price_gross=?, vat_rate_pct=?, discount_pct=?, cost_per_serving_snapshot=?,
+         notes=?, updated_at=?, deleted_at=? WHERE id=? AND tenant_id=?`,
+    ).run(r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
+      r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
+      r.updatedAt, r.deletedAt, r.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  private mappingFrom(r: Row): SaleProductMapping {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      externalName: r.external_name as string, normalizedName: r.normalized_name as string,
+      recipeId: r.recipe_id as string, createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async listMappings(): Promise<SaleProductMapping[]> {
+    return (this.db.prepare(
+      'SELECT * FROM sales_product_mappings WHERE tenant_id = ? ORDER BY external_name COLLATE NOCASE',
+    ).all(this.tid()) as Row[]).map((r) => this.mappingFrom(r));
+  }
+  async upsertMapping(m: SaleProductMapping): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO sales_product_mappings (id, tenant_id, external_name, normalized_name, recipe_id, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(tenant_id, normalized_name) DO UPDATE SET
+         external_name = excluded.external_name, recipe_id = excluded.recipe_id, updated_at = excluded.updated_at`,
+    ).run(m.id, this.tid(), m.externalName, m.normalizedName, m.recipeId, m.createdAt, m.updatedAt);
+  }
+  async deleteMapping(normalizedName: string): Promise<boolean> {
+    const res = this.db.prepare(
+      'DELETE FROM sales_product_mappings WHERE tenant_id = ? AND normalized_name = ?',
+    ).run(this.tid(), normalizedName);
+    return Number(res.changes) > 0;
+  }
+  async createHistory(e: SaleHistoryEntry): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO sales_history (id, tenant_id, sale_id, action, before_json, after_json, user_id, created_at)
+       VALUES (?,?,?,?,?,?,?,?)`,
+    ).run(e.id, this.tid(), e.saleId, e.action,
+      e.before ? JSON.stringify(e.before) : null,
+      e.after ? JSON.stringify(e.after) : null,
+      e.userId, e.createdAt);
+  }
+  async listHistory(saleId?: string): Promise<SaleHistoryEntry[]> {
+    const rows = (saleId
+      ? this.db.prepare('SELECT * FROM sales_history WHERE tenant_id = ? AND sale_id = ? ORDER BY created_at, rowid').all(this.tid(), saleId)
+      : this.db.prepare('SELECT * FROM sales_history WHERE tenant_id = ? ORDER BY created_at, rowid').all(this.tid())) as Row[];
+    return rows.map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, saleId: r.sale_id as string,
+      action: r.action as SaleHistoryEntry['action'],
+      before: r.before_json ? JSON.parse(r.before_json as string) as SaleRecord : null,
+      after: r.after_json ? JSON.parse(r.after_json as string) as SaleRecord : null,
+      userId: (r.user_id as string | null) ?? null, createdAt: r.created_at as string,
+    }));
   }
 
   async getSettings(): Promise<Record<string, string>> {

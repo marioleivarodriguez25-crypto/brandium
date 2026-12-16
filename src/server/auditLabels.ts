@@ -2,7 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
-  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada',
+  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada', sales: 'venta',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -22,6 +22,13 @@ export function describeRequest(method: string, segments: string[]): { action: s
   if (area === 'onboarding') return { action: 'Avanzar en la configuración inicial', entity };
   if (area === 'notifications') return { action: tail === 'read-all' ? 'Marcar todas las notificaciones como leídas' : 'Marcar notificación como leída', entity };
   if (area === 'account') return { action: 'Cerrar la empresa', entity };
+  if (area === 'sales') {
+    if (tail === 'import') return { action: 'Importar ventas (CSV/Excel)', entity };
+    if (tail === 'link') return { action: 'Vincular venta a una receta', entity };
+    if (tail === 'mappings') return { action: 'Actualizar correspondencias de productos del TPV', entity };
+    const verbSales = method === 'POST' ? 'Registrar' : method === 'PUT' ? 'Modificar' : method === 'DELETE' ? 'Eliminar' : method;
+    return { action: `${verbSales} venta`, entity };
+  }
   if (area === 'beta') return { action: method === 'POST' ? 'Enviar comentario de la beta' : 'Gestionar comentario de la beta', entity };
   if (area === 'privacy') {
     const actions: Record<string, string> = {

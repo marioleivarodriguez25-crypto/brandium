@@ -17,6 +17,7 @@ import type { BillingService } from '../services/billingService.ts';
 import type { ExperienceService } from '../services/experienceService.ts';
 import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
 import type { BetaService } from '../services/betaService.ts';
+import type { SalesService } from '../services/salesService.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
@@ -39,6 +40,8 @@ export interface AdminServices {
   privacy?: PrivacyService;
   /** Beta privada (S8): feedback por empresa y métricas internas de activación. */
   beta?: BetaService;
+  /** Brandium Sales: ventas, importación CSV/Excel y rentabilidad por plato. */
+  sales?: SalesService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -108,7 +111,7 @@ function sendResult<T>(res: ServerResponse, result: ServiceResult<T>, successSta
   sendJson(res, result.status, { error: result.error, code: result.code, errors: result.errors, recipes: result.recipes, items: result.items });
 }
 
-async function readJson(req: IncomingMessage, optional = false): Promise<unknown> {
+async function readJson(req: IncomingMessage, optional = false, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   const type = req.headers['content-type'] ?? '';
   if (optional && !type && (req.headers['content-length'] ?? '0') === '0') return undefined; // cuerpo vacío permitido
   if (!type.toLowerCase().startsWith('application/json')) throw new HttpError(415, 'Se esperaba Content-Type: application/json');
@@ -116,7 +119,7 @@ async function readJson(req: IncomingMessage, optional = false): Promise<unknown
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'Cuerpo de la petición demasiado grande');
+    if (size > maxBytes) throw new HttpError(413, 'Cuerpo de la petición demasiado grande');
     chunks.push(chunk as Buffer);
   }
   try {
@@ -505,6 +508,96 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       add('PUT', '/api/beta/feedback/:id', async (c) =>
         sendResult(c.res, await beta.updateFeedback(bctx2(c), c.id, await readJson(c.req))));
       add('GET', '/api/beta/metrics', async (c) => json(c, 200, await beta.metrics(bctx2(c))));
+    }
+
+    // Brandium Sales: ventas/devoluciones, importación del TPV (CSV/Excel con
+    // vista previa) y rentabilidad con coste histórico. Los segmentos fijos
+    // van antes que :id para que nunca choquen. Permisos en permissions.ts:
+    // lectura business:read, escritura business:write.
+    if (admin.sales) {
+      const sales = admin.sales;
+      const sctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      const rangeParams = (c: Ctx) => ({
+        ...(c.query.get('from') ? { from: c.query.get('from') as string } : {}),
+        ...(c.query.get('to') ? { to: c.query.get('to') as string } : {}),
+        ...(c.query.get('groupBy') ? { groupBy: c.query.get('groupBy') as string } : {}),
+      });
+      add('GET', '/api/sales', async (c) => {
+        const q = c.query;
+        const limit = q.get('limit');
+        const offset = q.get('offset');
+        if ((limit && !/^\d{1,5}$/.test(limit)) || (offset && !/^\d{1,7}$/.test(offset))) {
+          throw new HttpError(400, 'Paginación no válida');
+        }
+        sendResult(c.res, await sales.list(sctx(c), {
+          ...(q.get('from') ? { from: q.get('from') as string } : {}),
+          ...(q.get('to') ? { to: q.get('to') as string } : {}),
+          ...(q.get('recipeId') ? { recipeId: q.get('recipeId') as string } : {}),
+          ...(q.get('pending') === 'true' || q.get('pending') === '1' ? { pending: true } : {}),
+          ...(q.get('kind') ? { kind: q.get('kind') as string } : {}),
+          ...(q.get('source') ? { source: q.get('source') as string } : {}),
+          ...(q.get('q') ? { q: q.get('q') as string } : {}),
+          ...(limit ? { limit: Number(limit) } : {}),
+          ...(offset ? { offset: Number(offset) } : {}),
+        }));
+      });
+      add('POST', '/api/sales', async (c) =>
+        sendResult(c.res, await sales.create(sctx(c), await readJson(c.req)), 201));
+      add('GET', '/api/sales/summary', async (c) =>
+        sendResult(c.res, await sales.summary(sctx(c), rangeParams(c))));
+      add('GET', '/api/sales/products', async (c) =>
+        sendResult(c.res, await sales.products(sctx(c), rangeParams(c))));
+      add('GET', '/api/sales/mappings', async (c) =>
+        sendResult(c.res, await sales.mappings(sctx(c))));
+      add('PUT', '/api/sales/mappings', async (c) =>
+        sendResult(c.res, await sales.putMappings(sctx(c), await readJson(c.req))));
+      add('GET', '/api/sales/template.csv', async (c) => {
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS, 'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="brandium-ventas-plantilla.csv"',
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(sales.templateCsv());
+      });
+      add('GET', '/api/sales/template.xlsx', async (c) => {
+        const xlsx = sales.templateXlsx();
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Length': String(xlsx.length),
+          'Content-Disposition': 'attachment; filename="brandium-ventas-plantilla.xlsx"',
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(xlsx);
+      });
+      // El fichero viaja en JSON como base64: límite amplio pero acotado (el
+      // servicio limita el fichero decodificado a 2 MB y 5000 filas).
+      const MAX_IMPORT_BODY = 4 * 1024 * 1024;
+      add('POST', '/api/sales/import/preview', async (c) =>
+        sendResult(c.res, await sales.importPreview(sctx(c), await readJson(c.req, false, MAX_IMPORT_BODY))));
+      add('POST', '/api/sales/import', async (c) =>
+        sendResult(c.res, await sales.importSales(sctx(c), await readJson(c.req, false, MAX_IMPORT_BODY))));
+      add('GET', '/api/sales/report.csv', async (c) => {
+        const type = c.query.get('type') ?? 'sales';
+        const result = await sales.report(sctx(c), type, rangeParams(c));
+        if (!result.ok) return sendResult(c.res, result);
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS, 'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="brandium-ventas-${type}-${result.value.generatedAt.slice(0, 10)}.csv"`,
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(reportToCsv(result.value));
+      });
+      add('GET', '/api/sales/:id', async (c) =>
+        sendResult(c.res, await sales.get(sctx(c), c.id)));
+      add('PUT', '/api/sales/:id', async (c) =>
+        sendResult(c.res, await sales.update(sctx(c), c.id, await readJson(c.req))));
+      add('DELETE', '/api/sales/:id', async (c) =>
+        sendResult(c.res, await sales.remove(sctx(c), c.id), 204));
+      add('POST', '/api/sales/:id/link', async (c) =>
+        sendResult(c.res, await sales.link(sctx(c), c.id, await readJson(c.req))));
+      add('GET', '/api/sales/:id/history', async (c) =>
+        sendResult(c.res, await sales.historyOf(sctx(c), c.id)));
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;

@@ -9,8 +9,8 @@
  * servidor (ver src/billing/config.ts y docs/BILLING.md). El frontend solo envía el
  * identificador del plan; el importe que se cobra lo fija Stripe con su Price.
  *
- * Funcionalidades que aún no existen (notificaciones, fianzas, importación CSV de
- * ventas, multilocal, OCR, informes programados, comparativa entre locales) figuran
+ * Funcionalidades que aún no existen (fianzas, multilocal, OCR, informes
+ * programados, comparativa entre locales) figuran
  * como entitlements con `available: false`: la UI las marca «Próximamente» y nunca
  * las anuncia como disponibles hoy. Grupo queda en lista de espera (no comprable)
  * hasta que exista multilocal; se activa con BILLING_GRUPO_PURCHASABLE=1.
@@ -36,7 +36,7 @@ export const ENTITLEMENT_KEYS = [
     'ai', // Brandium AI (basada en reglas)
     'notifications', // notificaciones persistentes (S5)
     'deposits', // fianzas (aún no existe)
-    'salesCsvImport', // importación CSV de ventas (aún no existe)
+    'salesCsvImport', // Brandium Sales: ventas e importación CSV/Excel
     'multiLocation', // varios locales (aún no existe)
     'locationComparison', // comparativa entre locales (aún no existe)
     'ocr', // OCR de albaranes/facturas (aún no existe)
@@ -64,7 +64,7 @@ export const PLANS = {
             ai: ent('Brandium AI: detecciones, preguntas y simulador', false),
             notifications: ent('Notificaciones', false, false),
             deposits: ent('Fianzas', false, false),
-            salesCsvImport: ent('Importación CSV de ventas', false, false),
+            salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', false, true),
             multiLocation: ent('Varios locales', false, false),
             locationComparison: ent('Comparativa entre locales', false, false),
             ocr: ent('OCR de albaranes y facturas', false, false),
@@ -91,7 +91,7 @@ export const PLANS = {
             ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
             notifications: ent('Notificaciones', true, true),
             deposits: ent('Fianzas', true, false),
-            salesCsvImport: ent('Importación CSV de ventas', true, false),
+            salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
             multiLocation: ent('Varios locales', false, false),
             locationComparison: ent('Comparativa entre locales', false, false),
             ocr: ent('OCR de albaranes y facturas', false, false),
@@ -119,7 +119,7 @@ export const PLANS = {
             ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
             notifications: ent('Notificaciones', true, true),
             deposits: ent('Fianzas', true, false),
-            salesCsvImport: ent('Importación CSV de ventas', true, false),
+            salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
             multiLocation: ent('Hasta 3 locales', true, false),
             locationComparison: ent('Comparativa entre locales', true, false),
             ocr: ent('OCR de albaranes y facturas', true, false),

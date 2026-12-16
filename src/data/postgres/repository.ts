@@ -18,6 +18,7 @@ import type {
   PrivacyStore, SecurityIncidentRecord,
 } from '../../privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../../beta/store.ts';
+import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../../sales/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -100,7 +101,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -1001,6 +1002,137 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [f.id, f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt]);
     return rows.length > 0;
+  }
+
+  // ───── Brandium Sales: ventas, correspondencias e historial (RLS + FORCE en 0008) ─────
+  private saleFrom(x: Row): SaleRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), date: s(x.date),
+      recipeId: sn(x.recipe_id), productName: s(x.product_name), externalId: sn(x.external_id),
+      source: s(x.source) as SaleRecord['source'], kind: s(x.kind) as SaleRecord['kind'],
+      quantity: s(x.quantity), unitPriceGross: s(x.unit_price_gross),
+      vatRatePct: s(x.vat_rate_pct), discountPct: s(x.discount_pct),
+      costPerServingSnapshot: sn(x.cost_per_serving_snapshot), notes: s(x.notes),
+      createdBy: sn(x.created_by), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+      deletedAt: sn(x.deleted_at),
+    };
+  }
+  private saleCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, ${DT('date')} AS date, recipe_id::text AS recipe_id,
+      product_name, external_id, source, kind, quantity::text AS quantity,
+      unit_price_gross::text AS unit_price_gross, vat_rate_pct::text AS vat_rate_pct,
+      discount_pct::text AS discount_pct, cost_per_serving_snapshot::text AS cost_per_serving_snapshot,
+      notes, created_by::text AS created_by, ${TS('created_at')} AS created_at,
+      ${TS('updated_at')} AS updated_at, ${TS('deleted_at')} AS deleted_at`;
+  }
+  async createSale(r: SaleRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO sales_records (id, tenant_id, date, recipe_id, product_name, external_id, source, kind,
+         quantity, unit_price_gross, vat_rate_pct, discount_pct, cost_per_serving_snapshot, notes,
+         created_by, created_at, updated_at, deleted_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::date, $3::uuid, $4, $5, $6, $7,
+         $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12::numeric, $13,
+         $14::uuid, $15::timestamptz, $16::timestamptz, $17::timestamptz)`,
+      [r.id, r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
+       r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
+       r.createdBy, r.createdAt, r.updatedAt, r.deletedAt]);
+  }
+  async getSale(id: string, includeDeleted = false): Promise<SaleRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.saleCols()} FROM sales_records
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()${includeDeleted ? '' : ' AND deleted_at IS NULL'}`,
+      [id]);
+    return r[0] ? this.saleFrom(r[0]) : null;
+  }
+  async listSales(filter: SaleListFilter = {}): Promise<SaleRecord[]> {
+    const where: string[] = ['tenant_id = brandium_current_tenant()'];
+    const args: unknown[] = [];
+    const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
+    if (!filter.includeDeleted) where.push('deleted_at IS NULL');
+    if (filter.from) where.push(`date >= ${arg(filter.from, 'date')}`);
+    if (filter.to) where.push(`date <= ${arg(filter.to, 'date')}`);
+    if (filter.recipeId) {
+      if (!isUuid(filter.recipeId)) return [];
+      where.push(`recipe_id = ${arg(filter.recipeId, 'uuid')}`);
+    }
+    if (filter.pendingOnly) where.push('recipe_id IS NULL');
+    if (filter.kind) where.push(`kind = ${arg(filter.kind, 'text')}`);
+    if (filter.source) where.push(`source = ${arg(filter.source, 'text')}`);
+    const r = await this.q(
+      `SELECT ${this.saleCols()} FROM sales_records WHERE ${where.join(' AND ')}
+        ORDER BY date DESC, created_at DESC, seq DESC`, args);
+    return r.map((x) => this.saleFrom(x));
+  }
+  async updateSale(r: SaleRecord): Promise<boolean> {
+    if (!isUuid(r.id)) return false;
+    const rows = await this.q(
+      `UPDATE sales_records SET date=$2::date, recipe_id=$3::uuid, product_name=$4, external_id=$5,
+         source=$6, kind=$7, quantity=$8::numeric, unit_price_gross=$9::numeric, vat_rate_pct=$10::numeric,
+         discount_pct=$11::numeric, cost_per_serving_snapshot=$12::numeric, notes=$13,
+         updated_at=$14::timestamptz, deleted_at=$15::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [r.id, r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
+       r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
+       r.updatedAt, r.deletedAt]);
+    return rows.length > 0;
+  }
+  private mappingFrom(x: Row): SaleProductMapping {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), externalName: s(x.external_name),
+      normalizedName: s(x.normalized_name), recipeId: s(x.recipe_id),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  async listMappings(): Promise<SaleProductMapping[]> {
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, external_name, normalized_name,
+         recipe_id::text AS recipe_id, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at
+        FROM sales_product_mappings WHERE tenant_id = brandium_current_tenant()
+        ORDER BY lower(external_name), external_name`);
+    return r.map((x) => this.mappingFrom(x));
+  }
+  async upsertMapping(m: SaleProductMapping): Promise<void> {
+    await this.q(
+      `INSERT INTO sales_product_mappings (id, tenant_id, external_name, normalized_name, recipe_id, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4::uuid, $5::timestamptz, $6::timestamptz)
+       ON CONFLICT (tenant_id, normalized_name) DO UPDATE SET
+         external_name = EXCLUDED.external_name, recipe_id = EXCLUDED.recipe_id, updated_at = EXCLUDED.updated_at`,
+      [m.id, m.externalName, m.normalizedName, m.recipeId, m.createdAt, m.updatedAt]);
+  }
+  async deleteMapping(normalizedName: string): Promise<boolean> {
+    const rows = await this.q(
+      `DELETE FROM sales_product_mappings
+        WHERE tenant_id = brandium_current_tenant() AND normalized_name = $1 RETURNING id::text AS id`,
+      [normalizedName]);
+    return rows.length > 0;
+  }
+  async createHistory(e: SaleHistoryEntry): Promise<void> {
+    await this.q(
+      `INSERT INTO sales_history (id, tenant_id, sale_id, action, before_json, after_json, user_id, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid, $3, $4::jsonb, $5::jsonb, $6::uuid, $7::timestamptz)`,
+      [e.id, e.saleId, e.action,
+       e.before ? JSON.stringify(e.before) : null,
+       e.after ? JSON.stringify(e.after) : null,
+       e.userId, e.createdAt]);
+  }
+  async listHistory(saleId?: string): Promise<SaleHistoryEntry[]> {
+    if (saleId !== undefined && !isUuid(saleId)) return [];
+    const cols = `id::text AS id, tenant_id::text AS tenant_id, sale_id::text AS sale_id, action,
+      before_json::text AS before_json, after_json::text AS after_json,
+      user_id::text AS user_id, ${TS('created_at')} AS created_at`;
+    const r = saleId
+      ? await this.q(`SELECT ${cols} FROM sales_history
+           WHERE tenant_id = brandium_current_tenant() AND sale_id = $1::uuid ORDER BY created_at, seq`, [saleId])
+      : await this.q(`SELECT ${cols} FROM sales_history
+           WHERE tenant_id = brandium_current_tenant() ORDER BY created_at, seq`);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), saleId: s(x.sale_id),
+      action: s(x.action) as SaleHistoryEntry['action'],
+      before: x.before_json ? JSON.parse(s(x.before_json)) as SaleRecord : null,
+      after: x.after_json ? JSON.parse(s(x.after_json)) as SaleRecord : null,
+      userId: sn(x.user_id), createdAt: s(x.created_at),
+    }));
   }
 
   async getSettings(): Promise<Record<string, string>> {
