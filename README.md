@@ -250,3 +250,20 @@ comparativa frente al periodo anterior, evolución diaria/semanal/mensual, renta
 clasificaciones por plato y cinco informes CSV descargables. Los productos sin vincular cuentan
 en facturación pero no en coste ni margen. El empleado solo consulta; escribir exige gestor en
 adelante. Guía completa en [docs/SALES.md](docs/SALES.md).
+
+## Importación Inteligente
+
+Puesta en marcha desde Excel/CSV: proveedores, ingredientes, recetas (una fila por
+línea), productos de carta/TPV, precios de compra, stock inicial y ventas históricas
+(reutilizando Brandium Sales), cada tipo con plantilla descargable CSV/XLSX. Proceso en
+5 pasos —subir, analizar, identificar columnas con mapeo del usuario recordado por
+empresa, vista previa editable con detección de repetidos/unidades incorrectas/precios
+inválidos/recetas incompletas/columnas desconocidas y validar/confirmar—: nada se
+inserta sin revisión, la aplicación es transaccional y cada importación queda trazada
+y se puede revertir si no hay cambios posteriores. Conversiones kg↔g, litros↔ml y
+docenas↔unidades; nunca peso↔volumen sin densidad válida. Asistente de configuración
+inicial con progreso/pasos pendientes y objetivo de unos 20 minutos con ficheros
+preparados. Facturas por foto: arquitectura OCR preparada, pero **sin proveedor OCR
+configurado no se extrae ningún dato** (estado honesto «OCR no configurado»); los
+precios nunca se actualizan sin confirmación. Guía completa en
+[docs/SMART_IMPORT.md](docs/SMART_IMPORT.md).
