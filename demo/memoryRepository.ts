@@ -15,6 +15,11 @@ import type {
 } from '../src/privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../src/beta/store.ts';
 import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../src/sales/store.ts';
+import type {
+  ImportColumnMappingRecord, ImportJobItemRecord, ImportJobRecord, InvoiceDraftRecord,
+  ProductCatalogRecord, SmartImportStore,
+} from '../src/imports/store.ts';
+import type { SmartImportKind } from '../src/imports/definitions.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -46,6 +51,11 @@ interface State {
   salesRecords: SaleRecord[];
   salesMappings: SaleProductMapping[];
   salesHistory: SaleHistoryEntry[];
+  importJobs: ImportJobRecord[];
+  importJobItems: ImportJobItemRecord[];
+  productCatalog: ProductCatalogRecord[];
+  importColumnMappings: ImportColumnMappingRecord[];
+  invoiceDrafts: InvoiceDraftRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -67,7 +77,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -80,7 +90,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -161,6 +171,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     // la correspondencia TPV→receta desaparece con la receta.
     for (const sale of this.s.salesRecords) if (sale.recipeId === id) sale.recipeId = null;
     this.s.salesMappings = this.s.salesMappings.filter((m) => m.recipeId !== id);
+    for (const product of this.s.productCatalog) if (product.recipeId === id) product.recipeId = null;
     return true;
   }
 
@@ -648,7 +659,96 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))); // estable: orden de inserción
   }
 
+  // ───── Importación Inteligente: estado por empresa, sin mezcla entre tenants ─────
+  async createImportJob(j: ImportJobRecord) {
+    this.s.importJobs.push({ ...clone(j), tenantId: currentTenantId() });
+  }
+  async updateImportJob(j: ImportJobRecord): Promise<boolean> {
+    const i = this.s.importJobs.findIndex((x) => x.id === j.id);
+    if (i < 0) return false;
+    this.s.importJobs[i] = { ...clone(j), tenantId: currentTenantId() };
+    return true;
+  }
+  async getImportJob(id: string) {
+    const x = this.s.importJobs.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async listImportJobs(limit = 50) {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return clone([...this.s.importJobs]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, n));
+  }
+  async createImportJobItem(i: ImportJobItemRecord) {
+    if (!this.s.importJobs.some((j) => j.id === i.jobId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.importJobItems.push({ ...clone(i), tenantId: currentTenantId() });
+  }
+  async listImportJobItems(jobId: string) {
+    return clone(this.s.importJobItems.filter((i) => i.jobId === jobId));
+  }
+  async listProducts() {
+    return clone([...this.s.productCatalog].sort((a, b) => nocase(a.name, b.name)));
+  }
+  async getProduct(id: string) {
+    const x = this.s.productCatalog.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async createProduct(p: ProductCatalogRecord) {
+    if (p.recipeId && !this.s.recipes.some((x) => x.id === p.recipeId)) throw new Error('FOREIGN KEY constraint failed');
+    if (this.s.productCatalog.some((x) => x.normalizedName === p.normalizedName)) {
+      throw new Error('UNIQUE constraint failed: product_catalog.normalized_name');
+    }
+    this.s.productCatalog.push({ ...clone(p), tenantId: currentTenantId() });
+  }
+  async updateProduct(p: ProductCatalogRecord): Promise<boolean> {
+    const i = this.s.productCatalog.findIndex((x) => x.id === p.id);
+    if (i < 0) return false;
+    if (p.recipeId && !this.s.recipes.some((x) => x.id === p.recipeId)) throw new Error('FOREIGN KEY constraint failed');
+    if (this.s.productCatalog.some((x) => x.id !== p.id && x.normalizedName === p.normalizedName)) {
+      throw new Error('UNIQUE constraint failed: product_catalog.normalized_name');
+    }
+    this.s.productCatalog[i] = { ...clone(p), tenantId: currentTenantId() };
+    return true;
+  }
+  async deleteProduct(id: string): Promise<boolean> {
+    const n = this.s.productCatalog.length;
+    this.s.productCatalog = this.s.productCatalog.filter((x) => x.id !== id);
+    return this.s.productCatalog.length < n;
+  }
+  async listColumnMappings(kind: SmartImportKind) {
+    return clone(this.s.importColumnMappings.filter((m) => m.kind === kind)
+      .sort((a, b) => nocase(a.header, b.header)));
+  }
+  async upsertColumnMapping(m: ImportColumnMappingRecord) {
+    const i = this.s.importColumnMappings.findIndex(
+      (x) => x.kind === m.kind && x.normalizedHeader === m.normalizedHeader);
+    const record = { ...clone(m), tenantId: currentTenantId() };
+    if (i >= 0) {
+      this.s.importColumnMappings[i] = {
+        ...record, id: this.s.importColumnMappings[i]!.id,
+        createdAt: this.s.importColumnMappings[i]!.createdAt,
+      };
+    } else this.s.importColumnMappings.push(record);
+  }
+  async createInvoiceDraft(d: InvoiceDraftRecord) {
+    this.s.invoiceDrafts.push({ ...clone(d), tenantId: currentTenantId() });
+  }
+  async updateInvoiceDraft(d: InvoiceDraftRecord): Promise<boolean> {
+    const i = this.s.invoiceDrafts.findIndex((x) => x.id === d.id);
+    if (i < 0) return false;
+    this.s.invoiceDrafts[i] = { ...clone(d), tenantId: currentTenantId() };
+    return true;
+  }
+  async getInvoiceDraft(id: string) {
+    const x = this.s.invoiceDrafts.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async listInvoiceDrafts(limit = 50) {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return clone([...this.s.invoiceDrafts]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, n));
+  }
+
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 10; }
+  schemaVersion(): number { return 11; }
   close(): void { /* nada que cerrar */ }
 }

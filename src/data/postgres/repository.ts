@@ -19,6 +19,11 @@ import type {
 } from '../../privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../../beta/store.ts';
 import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../../sales/store.ts';
+import type {
+  ImportColumnMappingRecord, ImportJobItemRecord, ImportJobRecord, InvoiceDraftRecord,
+  ProductCatalogRecord, SmartImportStore,
+} from '../../imports/store.ts';
+import type { SmartImportKind } from '../../imports/definitions.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -101,7 +106,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -1133,6 +1138,235 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       after: x.after_json ? JSON.parse(s(x.after_json)) as SaleRecord : null,
       userId: sn(x.user_id), createdAt: s(x.created_at),
     }));
+  }
+
+  // ───── Importación Inteligente (RLS + FORCE en 0009) ─────
+  private importJobCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, kind, status, filename, format,
+      file_sha256, total_rows::int AS total_rows, imported_rows::int AS imported_rows,
+      skipped_rows::int AS skipped_rows, error_rows::int AS error_rows,
+      duplicate_rows::int AS duplicate_rows, warning_count::int AS warning_count,
+      summary_json::text AS summary_json, error_message, created_by::text AS created_by,
+      ${TS('created_at')} AS created_at, ${TS('completed_at')} AS completed_at,
+      ${TS('reverted_at')} AS reverted_at, reverted_by::text AS reverted_by`;
+  }
+  private importJobFrom(x: Row): ImportJobRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), kind: s(x.kind) as ImportJobRecord['kind'],
+      status: s(x.status) as ImportJobRecord['status'], filename: s(x.filename),
+      format: s(x.format) as ImportJobRecord['format'], fileSha256: sn(x.file_sha256),
+      totalRows: n(x.total_rows), importedRows: n(x.imported_rows), skippedRows: n(x.skipped_rows),
+      errorRows: n(x.error_rows), duplicateRows: n(x.duplicate_rows), warningCount: n(x.warning_count),
+      summary: x.summary_json ? JSON.parse(s(x.summary_json)) as Record<string, unknown> : {},
+      errorMessage: sn(x.error_message), createdBy: sn(x.created_by), createdAt: s(x.created_at),
+      completedAt: sn(x.completed_at), revertedAt: sn(x.reverted_at), revertedBy: sn(x.reverted_by),
+    };
+  }
+  async createImportJob(j: ImportJobRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO import_jobs (id, tenant_id, kind, status, filename, format, file_sha256,
+         total_rows, imported_rows, skipped_rows, error_rows, duplicate_rows, warning_count,
+         summary_json, error_message, created_by, created_at, completed_at, reverted_at, reverted_by)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4, $5, $6, $7::int, $8::int,
+         $9::int, $10::int, $11::int, $12::int, $13::jsonb, $14, $15::uuid,
+         $16::timestamptz, $17::timestamptz, $18::timestamptz, $19::uuid)`,
+      [j.id, j.kind, j.status, j.filename, j.format, j.fileSha256, j.totalRows, j.importedRows,
+       j.skippedRows, j.errorRows, j.duplicateRows, j.warningCount, JSON.stringify(j.summary),
+       j.errorMessage, j.createdBy, j.createdAt, j.completedAt, j.revertedAt, j.revertedBy]);
+  }
+  async updateImportJob(j: ImportJobRecord): Promise<boolean> {
+    if (!isUuid(j.id)) return false;
+    const rows = await this.q(
+      `UPDATE import_jobs SET kind=$2, status=$3, filename=$4, format=$5, file_sha256=$6,
+         total_rows=$7::int, imported_rows=$8::int, skipped_rows=$9::int, error_rows=$10::int,
+         duplicate_rows=$11::int, warning_count=$12::int, summary_json=$13::jsonb,
+         error_message=$14, completed_at=$15::timestamptz, reverted_at=$16::timestamptz,
+         reverted_by=$17::uuid
+       WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [j.id, j.kind, j.status, j.filename, j.format, j.fileSha256, j.totalRows, j.importedRows,
+       j.skippedRows, j.errorRows, j.duplicateRows, j.warningCount, JSON.stringify(j.summary),
+       j.errorMessage, j.completedAt, j.revertedAt, j.revertedBy]);
+    return rows.length > 0;
+  }
+  async getImportJob(id: string): Promise<ImportJobRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.importJobCols()} FROM import_jobs
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.importJobFrom(r[0]) : null;
+  }
+  async listImportJobs(limit = 50): Promise<ImportJobRecord[]> {
+    const count = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const r = await this.q(
+      `SELECT ${this.importJobCols()} FROM import_jobs
+        WHERE tenant_id = brandium_current_tenant()
+        ORDER BY created_at DESC, seq DESC LIMIT $1::int`, [count]);
+    return r.map((x) => this.importJobFrom(x));
+  }
+  async createImportJobItem(i: ImportJobItemRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO import_job_items (id, tenant_id, job_id, row_number, entity_type, entity_id,
+         action, before_json, after_json, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid, $3::int, $4, $5, $6,
+         $7::jsonb, $8::jsonb, $9::timestamptz)`,
+      [i.id, i.jobId, i.rowNumber, i.entityType, i.entityId, i.action,
+       i.before ? JSON.stringify(i.before) : null,
+       i.after ? JSON.stringify(i.after) : null, i.createdAt]);
+  }
+  async listImportJobItems(jobId: string): Promise<ImportJobItemRecord[]> {
+    if (!isUuid(jobId)) return [];
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, job_id::text AS job_id,
+         row_number::int AS row_number, entity_type, entity_id, action,
+         before_json::text AS before_json, after_json::text AS after_json,
+         ${TS('created_at')} AS created_at
+       FROM import_job_items
+       WHERE tenant_id = brandium_current_tenant() AND job_id=$1::uuid ORDER BY seq`, [jobId]);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), jobId: s(x.job_id),
+      rowNumber: x.row_number === null || x.row_number === undefined ? null : n(x.row_number),
+      entityType: s(x.entity_type), entityId: s(x.entity_id),
+      action: s(x.action) as ImportJobItemRecord['action'],
+      before: x.before_json ? JSON.parse(s(x.before_json)) as Record<string, unknown> : null,
+      after: x.after_json ? JSON.parse(s(x.after_json)) as Record<string, unknown> : null,
+      createdAt: s(x.created_at),
+    }));
+  }
+  private productCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, name, normalized_name, category,
+      selling_price_gross::text AS selling_price_gross, vat_rate_pct::text AS vat_rate_pct,
+      recipe_id::text AS recipe_id, active::int AS active, notes,
+      ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+  }
+  private productFrom(x: Row): ProductCatalogRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), name: s(x.name),
+      normalizedName: s(x.normalized_name), category: s(x.category),
+      sellingPriceGross: sn(x.selling_price_gross), vatRatePct: sn(x.vat_rate_pct),
+      recipeId: sn(x.recipe_id), active: b(x.active), notes: s(x.notes),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  async listProducts(): Promise<ProductCatalogRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.productCols()} FROM product_catalog
+        WHERE tenant_id = brandium_current_tenant() ORDER BY lower(name), name`);
+    return r.map((x) => this.productFrom(x));
+  }
+  async getProduct(id: string): Promise<ProductCatalogRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.productCols()} FROM product_catalog
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.productFrom(r[0]) : null;
+  }
+  async createProduct(p: ProductCatalogRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO product_catalog (id, tenant_id, name, normalized_name, category,
+         selling_price_gross, vat_rate_pct, recipe_id, active, notes, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4, $5::numeric, $6::numeric,
+         $7::uuid, $8::boolean, $9, $10::timestamptz, $11::timestamptz)`,
+      [p.id, p.name, p.normalizedName, p.category, p.sellingPriceGross, p.vatRatePct,
+       p.recipeId, p.active, p.notes, p.createdAt, p.updatedAt]);
+  }
+  async updateProduct(p: ProductCatalogRecord): Promise<boolean> {
+    if (!isUuid(p.id)) return false;
+    const rows = await this.q(
+      `UPDATE product_catalog SET name=$2, normalized_name=$3, category=$4,
+         selling_price_gross=$5::numeric, vat_rate_pct=$6::numeric, recipe_id=$7::uuid,
+         active=$8::boolean, notes=$9, updated_at=$10::timestamptz
+       WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [p.id, p.name, p.normalizedName, p.category, p.sellingPriceGross, p.vatRatePct,
+       p.recipeId, p.active, p.notes, p.updatedAt]);
+    return rows.length > 0;
+  }
+  async deleteProduct(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const rows = await this.q(
+      `DELETE FROM product_catalog
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`, [id]);
+    return rows.length > 0;
+  }
+  async listColumnMappings(kind: SmartImportKind): Promise<ImportColumnMappingRecord[]> {
+    const r = await this.q(
+      `SELECT id::text AS id, tenant_id::text AS tenant_id, kind, header, normalized_header,
+         field_key, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at
+       FROM import_column_mappings
+       WHERE tenant_id = brandium_current_tenant() AND kind=$1 ORDER BY lower(header), header`, [kind]);
+    return r.map((x) => ({
+      id: s(x.id), tenantId: s(x.tenant_id), kind: s(x.kind) as SmartImportKind,
+      header: s(x.header), normalizedHeader: s(x.normalized_header), fieldKey: s(x.field_key),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    }));
+  }
+  async upsertColumnMapping(m: ImportColumnMappingRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO import_column_mappings (id, tenant_id, kind, header, normalized_header,
+         field_key, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4, $5,
+         $6::timestamptz, $7::timestamptz)
+       ON CONFLICT (tenant_id, kind, normalized_header) DO UPDATE SET
+         header = EXCLUDED.header, field_key = EXCLUDED.field_key, updated_at = EXCLUDED.updated_at`,
+      [m.id, m.kind, m.header, m.normalizedHeader, m.fieldKey, m.createdAt, m.updatedAt]);
+  }
+  private invoiceDraftCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, status, ocr_provider, filename,
+      mime_type, size_bytes::int AS size_bytes, file_sha256,
+      extraction_json::text AS extraction_json, reviewed_json::text AS reviewed_json,
+      error_message, created_by::text AS created_by, ${TS('created_at')} AS created_at,
+      ${TS('updated_at')} AS updated_at, ${TS('confirmed_at')} AS confirmed_at`;
+  }
+  private invoiceDraftFrom(x: Row): InvoiceDraftRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), status: s(x.status) as InvoiceDraftRecord['status'],
+      ocrProvider: sn(x.ocr_provider), filename: s(x.filename), mimeType: s(x.mime_type),
+      sizeBytes: n(x.size_bytes), fileSha256: s(x.file_sha256),
+      extraction: x.extraction_json ? JSON.parse(s(x.extraction_json)) as InvoiceDraftRecord['extraction'] : null,
+      reviewed: x.reviewed_json ? JSON.parse(s(x.reviewed_json)) as InvoiceDraftRecord['reviewed'] : null,
+      errorMessage: sn(x.error_message), createdBy: sn(x.created_by), createdAt: s(x.created_at),
+      updatedAt: s(x.updated_at), confirmedAt: sn(x.confirmed_at),
+    };
+  }
+  async createInvoiceDraft(d: InvoiceDraftRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO invoice_drafts (id, tenant_id, status, ocr_provider, filename, mime_type,
+         size_bytes, file_sha256, extraction_json, reviewed_json, error_message, created_by,
+         created_at, updated_at, confirmed_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4, $5, $6::int, $7,
+         $8::jsonb, $9::jsonb, $10, $11::uuid, $12::timestamptz, $13::timestamptz,
+         $14::timestamptz)`,
+      [d.id, d.status, d.ocrProvider, d.filename, d.mimeType, d.sizeBytes, d.fileSha256,
+       d.extraction ? JSON.stringify(d.extraction) : null,
+       d.reviewed ? JSON.stringify(d.reviewed) : null, d.errorMessage, d.createdBy,
+       d.createdAt, d.updatedAt, d.confirmedAt]);
+  }
+  async updateInvoiceDraft(d: InvoiceDraftRecord): Promise<boolean> {
+    if (!isUuid(d.id)) return false;
+    const rows = await this.q(
+      `UPDATE invoice_drafts SET status=$2, ocr_provider=$3, filename=$4, mime_type=$5,
+         size_bytes=$6::int, file_sha256=$7, extraction_json=$8::jsonb,
+         reviewed_json=$9::jsonb, error_message=$10, updated_at=$11::timestamptz,
+         confirmed_at=$12::timestamptz
+       WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [d.id, d.status, d.ocrProvider, d.filename, d.mimeType, d.sizeBytes, d.fileSha256,
+       d.extraction ? JSON.stringify(d.extraction) : null,
+       d.reviewed ? JSON.stringify(d.reviewed) : null, d.errorMessage, d.updatedAt, d.confirmedAt]);
+    return rows.length > 0;
+  }
+  async getInvoiceDraft(id: string): Promise<InvoiceDraftRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.invoiceDraftCols()} FROM invoice_drafts
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.invoiceDraftFrom(r[0]) : null;
+  }
+  async listInvoiceDrafts(limit = 50): Promise<InvoiceDraftRecord[]> {
+    const count = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const r = await this.q(
+      `SELECT ${this.invoiceDraftCols()} FROM invoice_drafts
+        WHERE tenant_id = brandium_current_tenant()
+        ORDER BY created_at DESC, seq DESC LIMIT $1::int`, [count]);
+    return r.map((x) => this.invoiceDraftFrom(x));
   }
 
   async getSettings(): Promise<Record<string, string>> {
