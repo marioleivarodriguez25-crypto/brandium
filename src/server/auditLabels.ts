@@ -2,7 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
-  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada', sales: 'venta',
+  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada', sales: 'venta', import: 'importación inteligente',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -28,6 +28,13 @@ export function describeRequest(method: string, segments: string[]): { action: s
     if (tail === 'mappings') return { action: 'Actualizar correspondencias de productos del TPV', entity };
     const verbSales = method === 'POST' ? 'Registrar' : method === 'PUT' ? 'Modificar' : method === 'DELETE' ? 'Eliminar' : method;
     return { action: `${verbSales} venta`, entity };
+  }
+  if (area === 'import') {
+    if (tail === 'preview' || tail === 'validate') return { action: 'Analizar fichero de importación', entity };
+    if (tail === 'confirm') return { action: 'Confirmar importación inteligente', entity };
+    if (tail === 'revert') return { action: 'Revertir importación inteligente', entity };
+    if (segments[2] === 'invoices') return { action: tail === 'confirm' ? 'Confirmar factura revisada' : tail === 'review' ? 'Revisar factura' : 'Subir factura', entity: 'factura' };
+    return { action: 'Operación de importación inteligente', entity };
   }
   if (area === 'beta') return { action: method === 'POST' ? 'Enviar comentario de la beta' : 'Gestionar comentario de la beta', entity };
   if (area === 'privacy') {

@@ -18,6 +18,8 @@ import type { ExperienceService } from '../services/experienceService.ts';
 import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
 import type { BetaService } from '../services/betaService.ts';
 import type { SalesService } from '../services/salesService.ts';
+import type { SmartImportService } from '../services/smartImportService.ts';
+import { isSmartImportKind } from '../imports/definitions.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
 import { canAccess, isReadOnlyPost, requiredPermission } from './permissions.ts';
@@ -42,6 +44,8 @@ export interface AdminServices {
   beta?: BetaService;
   /** Brandium Sales: ventas, importación CSV/Excel y rentabilidad por plato. */
   sales?: SalesService;
+  /** Importación Inteligente: CSV/Excel por tipo, asistente inicial y facturas/OCR. */
+  smartImport?: SmartImportService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -600,6 +604,69 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         sendResult(c.res, await sales.historyOf(sctx(c), c.id)));
     }
 
+    // Importación Inteligente: progreso del asistente, plantillas por tipo,
+    // análisis con mapeo de columnas, vista previa editable, confirmación
+    // transaccional, historial/reversión y facturas por foto (OCR honesto).
+    if (admin.smartImport) {
+      const smart = admin.smartImport;
+      const ictx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      const MAX_SMART_IMPORT_BODY = 4 * 1024 * 1024;
+      const MAX_INVOICE_BODY = 16 * 1024 * 1024;
+      add('GET', '/api/import', async (c) =>
+        sendResult(c.res, await smart.overview(ictx(c))));
+      add('GET', '/api/import/jobs', async (c) =>
+        sendResult(c.res, await smart.listJobs(ictx(c))));
+      add('GET', '/api/import/jobs/:id', async (c) =>
+        sendResult(c.res, await smart.getJob(ictx(c), c.id)));
+      add('POST', '/api/import/jobs/:id/revert', async (c) =>
+        sendResult(c.res, await smart.revert(ictx(c), c.id)));
+      add('GET', '/api/import/products', async (c) =>
+        sendResult(c.res, await smart.listProducts(ictx(c))));
+      add('GET', '/api/import/templates/:file', async (c) => {
+        const raw = c.id ?? '';
+        const dot = raw.lastIndexOf('.');
+        const kind = dot > 0 ? raw.slice(0, dot) : raw;
+        const format = dot > 0 ? raw.slice(dot + 1) : '';
+        if (!isSmartImportKind(kind) || (format !== 'csv' && format !== 'xlsx')) {
+          throw new HttpError(404, 'Plantilla no encontrada');
+        }
+        if (format === 'csv') {
+          c.res.writeHead(200, {
+            ...SECURITY_HEADERS, 'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="brandium-${kind}-plantilla.csv"`,
+            'Cache-Control': 'no-store',
+          });
+          c.res.end(smart.templateCsv(kind));
+          return;
+        }
+        const xlsx = smart.templateXlsx(kind);
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Length': String(xlsx.length),
+          'Content-Disposition': `attachment; filename="brandium-${kind}-plantilla.xlsx"`,
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(xlsx);
+      });
+      add('POST', '/api/import/preview', async (c) =>
+        sendResult(c.res, await smart.preview(ictx(c), await readJson(c.req, false, MAX_SMART_IMPORT_BODY))));
+      add('POST', '/api/import/validate', async (c) =>
+        sendResult(c.res, await smart.validateEdited(ictx(c), await readJson(c.req, false, MAX_SMART_IMPORT_BODY))));
+      add('POST', '/api/import/confirm', async (c) =>
+        sendResult(c.res, await smart.confirm(ictx(c), await readJson(c.req, false, MAX_SMART_IMPORT_BODY)), 201));
+      add('GET', '/api/import/invoices', async (c) =>
+        sendResult(c.res, await smart.listInvoices(ictx(c))));
+      add('POST', '/api/import/invoices', async (c) =>
+        sendResult(c.res, await smart.uploadInvoice(ictx(c), await readJson(c.req, false, MAX_INVOICE_BODY)), 201));
+      add('GET', '/api/import/invoices/:id', async (c) =>
+        sendResult(c.res, await smart.getInvoice(ictx(c), c.id)));
+      add('PUT', '/api/import/invoices/:id/review', async (c) =>
+        sendResult(c.res, await smart.reviewInvoice(ictx(c), c.id, await readJson(c.req, false, MAX_SMART_IMPORT_BODY))));
+      add('POST', '/api/import/invoices/:id/confirm', async (c) =>
+        sendResult(c.res, await smart.confirmInvoice(ictx(c), c.id, await readJson(c.req, true))));
+    }
+
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;
     // la exportación nunca incluye hashes/tokens y la eliminación no borra lo que la ley
     // obliga a conservar ni promete borrado inmediato de copias de seguridad.
@@ -785,9 +852,11 @@ function matchSegments(pattern: string[], parts: string[]): { id: string } | nul
   for (let i = 0; i < pattern.length; i++) {
     const p = pattern[i] as string;
     const v = parts[i] as string;
-    if (p === ':id') {
-      // Las sesiones se identifican por su hash SHA-256 (64 hex); el resto, por UUID.
-      const valid = pattern.includes('sessions') ? /^[0-9a-f]{64}$/.test(v) : ID_PATTERN.test(v);
+    if (p === ':id' || p === ':file') {
+      // Las sesiones se identifican por su hash SHA-256 (64 hex); las plantillas
+      // por nombre de fichero controlado; el resto, por UUID.
+      const valid = p === ':file' ? /^[a-z0-9-]+\.(csv|xlsx)$/.test(v)
+        : pattern.includes('sessions') ? /^[0-9a-f]{64}$/.test(v) : ID_PATTERN.test(v);
       if (!valid) return null;
       id = v;
     } else if (p !== v) return null;

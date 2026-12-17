@@ -8,7 +8,7 @@ import { hasPermission, type Permission, type TenantRole } from '../shared/tenan
  * escritura de negocio si modifica datos y lectura si solo lee. El rol que cuenta es el
  * de la empresa activa (owner/admin/manager/employee), no un rol global.
  */
-const READ_ONLY_POSTS = new Set(['/api/ai/ask', '/api/ai/scenario', '/api/compare', '/api/sales/import/preview']);
+const READ_ONLY_POSTS = new Set(['/api/ai/ask', '/api/ai/scenario', '/api/compare', '/api/sales/import/preview', '/api/import/preview', '/api/import/validate']);
 
 export type Requirement = 'public' | 'authenticated' | Permission;
 
@@ -62,6 +62,11 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   // parte del flujo de importación) y correspondencias es escritura. El
   // empleado (solo business:read) no escribe.
   if (path === '/api/sales' || path.startsWith('/api/sales/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
+  }
+  // Importación Inteligente: consultar progreso/historial/plantillas es
+  // lectura; analizar, confirmar, revertir y facturas es escritura.
+  if (path === '/api/import' || path.startsWith('/api/import/')) {
     return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
   }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
