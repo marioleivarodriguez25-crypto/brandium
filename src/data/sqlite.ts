@@ -21,6 +21,11 @@ import type {
 } from '../privacy/store.ts';
 import type { BetaStore, FeedbackRecord } from '../beta/store.ts';
 import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, SalesStore } from '../sales/store.ts';
+import type {
+  ImportColumnMappingRecord, ImportJobItemRecord, ImportJobRecord, InvoiceDraftRecord,
+  ProductCatalogRecord, SmartImportStore,
+} from '../imports/store.ts';
+import type { SmartImportKind } from '../imports/definitions.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -29,7 +34,7 @@ import type { SaleHistoryEntry, SaleListFilter, SaleProductMapping, SaleRecord, 
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -542,6 +547,97 @@ CREATE TABLE IF NOT EXISTS sales_history (
 CREATE INDEX IF NOT EXISTS idx_sales_history_sale ON sales_history(tenant_id, sale_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_history_tenant ON sales_history(tenant_id, created_at DESC);
 `;
+/** Migración v11 (Importación Inteligente): trabajos/items de importación,
+ *  catálogo de productos, correspondencias de columnas y borradores de factura.
+ *  Sin RLS en SQLite: aislamiento por tenant_id. En PostgreSQL manda 0009. */
+const MIGRATION_V11_TABLES = `
+CREATE TABLE IF NOT EXISTS import_jobs (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('ingredients','recipes','products','suppliers','purchase-prices','initial-stock','sales')),
+  status TEXT NOT NULL CHECK (status IN ('completed','failed','reverted')),
+  filename TEXT NOT NULL DEFAULT '',
+  format TEXT NOT NULL CHECK (format IN ('csv','xlsx','manual')),
+  file_sha256 TEXT,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  imported_rows INTEGER NOT NULL DEFAULT 0,
+  skipped_rows INTEGER NOT NULL DEFAULT 0,
+  error_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  warning_count INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  error_message TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  reverted_at TEXT,
+  reverted_by TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_tenant_created ON import_jobs(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_tenant_kind ON import_jobs(tenant_id, kind, created_at DESC);
+CREATE TABLE IF NOT EXISTS import_job_items (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES import_jobs(id) ON DELETE CASCADE,
+  row_number INTEGER,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('create','update','stock','price','sale','mapping')),
+  before_json TEXT,
+  after_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_job_items_job ON import_job_items(tenant_id, job_id);
+CREATE INDEX IF NOT EXISTS idx_import_job_items_entity ON import_job_items(tenant_id, entity_type, entity_id);
+CREATE TABLE IF NOT EXISTS product_catalog (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  selling_price_gross TEXT,
+  vat_rate_pct TEXT,
+  recipe_id TEXT REFERENCES recipes(id) ON DELETE SET NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (tenant_id, normalized_name)
+);
+CREATE INDEX IF NOT EXISTS idx_product_catalog_tenant_name ON product_catalog(tenant_id, name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_product_catalog_recipe ON product_catalog(tenant_id, recipe_id);
+CREATE TABLE IF NOT EXISTS import_column_mappings (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  header TEXT NOT NULL,
+  normalized_header TEXT NOT NULL,
+  field_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (tenant_id, kind, normalized_header)
+);
+CREATE INDEX IF NOT EXISTS idx_import_column_mappings_kind ON import_column_mappings(tenant_id, kind);
+CREATE TABLE IF NOT EXISTS invoice_drafts (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('ocr_not_configured','extracted','reviewed','confirmed','failed')),
+  ocr_provider TEXT,
+  filename TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  file_sha256 TEXT NOT NULL,
+  extraction_json TEXT,
+  reviewed_json TEXT,
+  error_message TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  confirmed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_drafts_tenant_created ON invoice_drafts(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoice_drafts_tenant_status ON invoice_drafts(tenant_id, status, created_at DESC);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -587,7 +683,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -751,6 +847,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V10_TABLES);
         this.db.exec('PRAGMA user_version = 10');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 11) {
+      if (version >= 1) this.backupBeforeMigration(path, 11);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V11_TABLES);
+        this.db.exec('PRAGMA user_version = 11');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1334,6 +1442,185 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       after: r.after_json ? JSON.parse(r.after_json as string) as SaleRecord : null,
       userId: (r.user_id as string | null) ?? null, createdAt: r.created_at as string,
     }));
+  }
+
+  // ───── Importación Inteligente: trabajos, productos, columnas y facturas ─────
+  private importJobFrom(r: Row): ImportJobRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      kind: r.kind as ImportJobRecord['kind'], status: r.status as ImportJobRecord['status'],
+      filename: r.filename as string, format: r.format as ImportJobRecord['format'],
+      fileSha256: (r.file_sha256 as string | null) ?? null,
+      totalRows: Number(r.total_rows), importedRows: Number(r.imported_rows),
+      skippedRows: Number(r.skipped_rows), errorRows: Number(r.error_rows),
+      duplicateRows: Number(r.duplicate_rows), warningCount: Number(r.warning_count),
+      summary: JSON.parse((r.summary_json as string) || '{}') as Record<string, unknown>,
+      errorMessage: (r.error_message as string | null) ?? null,
+      createdBy: (r.created_by as string | null) ?? null, createdAt: r.created_at as string,
+      completedAt: (r.completed_at as string | null) ?? null,
+      revertedAt: (r.reverted_at as string | null) ?? null,
+      revertedBy: (r.reverted_by as string | null) ?? null,
+    };
+  }
+  async createImportJob(j: ImportJobRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO import_jobs (id, tenant_id, kind, status, filename, format, file_sha256,
+         total_rows, imported_rows, skipped_rows, error_rows, duplicate_rows, warning_count,
+         summary_json, error_message, created_by, created_at, completed_at, reverted_at, reverted_by)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(j.id, this.tid(), j.kind, j.status, j.filename, j.format, j.fileSha256,
+      j.totalRows, j.importedRows, j.skippedRows, j.errorRows, j.duplicateRows, j.warningCount,
+      JSON.stringify(j.summary), j.errorMessage, j.createdBy, j.createdAt, j.completedAt,
+      j.revertedAt, j.revertedBy);
+  }
+  async updateImportJob(j: ImportJobRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE import_jobs SET kind=?, status=?, filename=?, format=?, file_sha256=?, total_rows=?,
+         imported_rows=?, skipped_rows=?, error_rows=?, duplicate_rows=?, warning_count=?,
+         summary_json=?, error_message=?, completed_at=?, reverted_at=?, reverted_by=?
+       WHERE id=? AND tenant_id=?`,
+    ).run(j.kind, j.status, j.filename, j.format, j.fileSha256, j.totalRows, j.importedRows,
+      j.skippedRows, j.errorRows, j.duplicateRows, j.warningCount, JSON.stringify(j.summary),
+      j.errorMessage, j.completedAt, j.revertedAt, j.revertedBy, j.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async getImportJob(id: string): Promise<ImportJobRecord | null> {
+    const r = this.db.prepare('SELECT * FROM import_jobs WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.importJobFrom(r) : null;
+  }
+  async listImportJobs(limit = 50): Promise<ImportJobRecord[]> {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return (this.db.prepare(
+      'SELECT * FROM import_jobs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+    ).all(this.tid(), n) as Row[]).map((r) => this.importJobFrom(r));
+  }
+  async createImportJobItem(i: ImportJobItemRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO import_job_items (id, tenant_id, job_id, row_number, entity_type, entity_id,
+         action, before_json, after_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    ).run(i.id, this.tid(), i.jobId, i.rowNumber, i.entityType, i.entityId, i.action,
+      i.before ? JSON.stringify(i.before) : null,
+      i.after ? JSON.stringify(i.after) : null, i.createdAt);
+  }
+  async listImportJobItems(jobId: string): Promise<ImportJobItemRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM import_job_items WHERE tenant_id = ? AND job_id = ? ORDER BY rowid',
+    ).all(this.tid(), jobId) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, jobId: r.job_id as string,
+      rowNumber: r.row_number === null ? null : Number(r.row_number),
+      entityType: r.entity_type as string, entityId: r.entity_id as string,
+      action: r.action as ImportJobItemRecord['action'],
+      before: r.before_json ? JSON.parse(r.before_json as string) as Record<string, unknown> : null,
+      after: r.after_json ? JSON.parse(r.after_json as string) as Record<string, unknown> : null,
+      createdAt: r.created_at as string,
+    }));
+  }
+  private productFrom(r: Row): ProductCatalogRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, name: r.name as string,
+      normalizedName: r.normalized_name as string, category: r.category as string,
+      sellingPriceGross: (r.selling_price_gross as string | null) ?? null,
+      vatRatePct: (r.vat_rate_pct as string | null) ?? null,
+      recipeId: (r.recipe_id as string | null) ?? null, active: r.active === 1,
+      notes: r.notes as string, createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async listProducts(): Promise<ProductCatalogRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM product_catalog WHERE tenant_id = ? ORDER BY name COLLATE NOCASE',
+    ).all(this.tid()) as Row[]).map((r) => this.productFrom(r));
+  }
+  async getProduct(id: string): Promise<ProductCatalogRecord | null> {
+    const r = this.db.prepare('SELECT * FROM product_catalog WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.productFrom(r) : null;
+  }
+  async createProduct(p: ProductCatalogRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO product_catalog (id, tenant_id, name, normalized_name, category,
+         selling_price_gross, vat_rate_pct, recipe_id, active, notes, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(p.id, this.tid(), p.name, p.normalizedName, p.category, p.sellingPriceGross,
+      p.vatRatePct, p.recipeId, p.active ? 1 : 0, p.notes, p.createdAt, p.updatedAt);
+  }
+  async updateProduct(p: ProductCatalogRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE product_catalog SET name=?, normalized_name=?, category=?, selling_price_gross=?,
+         vat_rate_pct=?, recipe_id=?, active=?, notes=?, updated_at=?
+       WHERE id=? AND tenant_id=?`,
+    ).run(p.name, p.normalizedName, p.category, p.sellingPriceGross, p.vatRatePct,
+      p.recipeId, p.active ? 1 : 0, p.notes, p.updatedAt, p.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async deleteProduct(id: string): Promise<boolean> {
+    const res = this.db.prepare('DELETE FROM product_catalog WHERE id = ? AND tenant_id = ?')
+      .run(id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async listColumnMappings(kind: SmartImportKind): Promise<ImportColumnMappingRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM import_column_mappings WHERE tenant_id = ? AND kind = ? ORDER BY header COLLATE NOCASE',
+    ).all(this.tid(), kind) as Row[]).map((r) => ({
+      id: r.id as string, tenantId: r.tenant_id as string, kind: r.kind as SmartImportKind,
+      header: r.header as string, normalizedHeader: r.normalized_header as string,
+      fieldKey: r.field_key as string, createdAt: r.created_at as string,
+      updatedAt: r.updated_at as string,
+    }));
+  }
+  async upsertColumnMapping(m: ImportColumnMappingRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO import_column_mappings (id, tenant_id, kind, header, normalized_header,
+         field_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(tenant_id, kind, normalized_header) DO UPDATE SET
+         header = excluded.header, field_key = excluded.field_key, updated_at = excluded.updated_at`,
+    ).run(m.id, this.tid(), m.kind, m.header, m.normalizedHeader, m.fieldKey, m.createdAt, m.updatedAt);
+  }
+  private invoiceDraftFrom(r: Row): InvoiceDraftRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      status: r.status as InvoiceDraftRecord['status'],
+      ocrProvider: (r.ocr_provider as string | null) ?? null,
+      filename: r.filename as string, mimeType: r.mime_type as string,
+      sizeBytes: Number(r.size_bytes), fileSha256: r.file_sha256 as string,
+      extraction: r.extraction_json ? JSON.parse(r.extraction_json as string) as InvoiceDraftRecord['extraction'] : null,
+      reviewed: r.reviewed_json ? JSON.parse(r.reviewed_json as string) as InvoiceDraftRecord['reviewed'] : null,
+      errorMessage: (r.error_message as string | null) ?? null,
+      createdBy: (r.created_by as string | null) ?? null, createdAt: r.created_at as string,
+      updatedAt: r.updated_at as string, confirmedAt: (r.confirmed_at as string | null) ?? null,
+    };
+  }
+  async createInvoiceDraft(d: InvoiceDraftRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO invoice_drafts (id, tenant_id, status, ocr_provider, filename, mime_type,
+         size_bytes, file_sha256, extraction_json, reviewed_json, error_message, created_by,
+         created_at, updated_at, confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(d.id, this.tid(), d.status, d.ocrProvider, d.filename, d.mimeType, d.sizeBytes,
+      d.fileSha256, d.extraction ? JSON.stringify(d.extraction) : null,
+      d.reviewed ? JSON.stringify(d.reviewed) : null, d.errorMessage, d.createdBy,
+      d.createdAt, d.updatedAt, d.confirmedAt);
+  }
+  async updateInvoiceDraft(d: InvoiceDraftRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE invoice_drafts SET status=?, ocr_provider=?, filename=?, mime_type=?, size_bytes=?,
+         file_sha256=?, extraction_json=?, reviewed_json=?, error_message=?, updated_at=?, confirmed_at=?
+       WHERE id=? AND tenant_id=?`,
+    ).run(d.status, d.ocrProvider, d.filename, d.mimeType, d.sizeBytes, d.fileSha256,
+      d.extraction ? JSON.stringify(d.extraction) : null,
+      d.reviewed ? JSON.stringify(d.reviewed) : null, d.errorMessage, d.updatedAt,
+      d.confirmedAt, d.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async getInvoiceDraft(id: string): Promise<InvoiceDraftRecord | null> {
+    const r = this.db.prepare('SELECT * FROM invoice_drafts WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.invoiceDraftFrom(r) : null;
+  }
+  async listInvoiceDrafts(limit = 50): Promise<InvoiceDraftRecord[]> {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return (this.db.prepare(
+      'SELECT * FROM invoice_drafts WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+    ).all(this.tid(), n) as Row[]).map((r) => this.invoiceDraftFrom(r));
   }
 
   async getSettings(): Promise<Record<string, string>> {

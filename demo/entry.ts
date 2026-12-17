@@ -21,6 +21,7 @@ import { ExperienceService } from '../src/services/experienceService.ts';
 import { PrivacyService } from '../src/services/privacyService.ts';
 import { BetaService } from '../src/services/betaService.ts';
 import { SalesService } from '../src/services/salesService.ts';
+import { SmartImportService } from '../src/services/smartImportService.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
 
@@ -72,7 +73,10 @@ const privacy = new PrivacyService({
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
 const sales = new SalesService({ sales: repo, repo, kitchen });
-const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales };
+const smartImport = new SmartImportService({
+  repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
+});
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

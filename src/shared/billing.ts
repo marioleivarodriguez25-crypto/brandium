@@ -46,6 +46,7 @@ export const ENTITLEMENT_KEYS = [
   'notifications', // notificaciones persistentes (S5)
   'deposits', // fianzas (aún no existe)
   'salesCsvImport', // Brandium Sales: ventas e importación CSV/Excel
+  'smartImport', // Importación Inteligente: Excel/CSV por tipo y asistente inicial
   'multiLocation', // varios locales (aún no existe)
   'locationComparison', // comparativa entre locales (aún no existe)
   'ocr', // OCR de albaranes/facturas (aún no existe)
@@ -105,6 +106,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       notifications: ent('Notificaciones', false, false),
       deposits: ent('Fianzas', false, false),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', false, true),
+      smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Varios locales', false, false),
       locationComparison: ent('Comparativa entre locales', false, false),
       ocr: ent('OCR de albaranes y facturas', false, false),
@@ -132,6 +134,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       notifications: ent('Notificaciones', true, true),
       deposits: ent('Fianzas', true, false),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
+      smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Varios locales', false, false),
       locationComparison: ent('Comparativa entre locales', false, false),
       ocr: ent('OCR de albaranes y facturas', false, false),
@@ -160,6 +163,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       notifications: ent('Notificaciones', true, true),
       deposits: ent('Fianzas', true, false),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
+      smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Hasta 3 locales', true, false),
       locationComparison: ent('Comparativa entre locales', true, false),
       ocr: ent('OCR de albaranes y facturas', true, false),

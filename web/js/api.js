@@ -135,6 +135,22 @@ export const api = {
     const q = new URLSearchParams({ type, ...Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined)) });
     return `/api/sales/report.csv?${q}`;
   },
+  // Importación Inteligente: asistente inicial, CSV/Excel por tipo con
+  // mapeo de columnas y vista previa editable, historial/reversión y
+  // facturas por foto (OCR solo si hay proveedor configurado).
+  smartImportOverview: () => request('GET', '/api/import'),
+  smartImportPreview: (body) => request('POST', '/api/import/preview', body),
+  smartImportValidate: (body) => request('POST', '/api/import/validate', body),
+  smartImportConfirm: (body) => request('POST', '/api/import/confirm', body),
+  smartImportJobs: () => request('GET', '/api/import/jobs'),
+  smartImportJob: (id) => request('GET', `/api/import/jobs/${encodeURIComponent(id)}`),
+  smartImportRevert: (id) => request('POST', `/api/import/jobs/${encodeURIComponent(id)}/revert`, {}),
+  smartImportProducts: () => request('GET', '/api/import/products'),
+  smartImportTemplateUrl: (kind, format) => `/api/import/templates/${kind}.${format}`,
+  smartImportInvoices: () => request('GET', '/api/import/invoices'),
+  smartImportUploadInvoice: (body) => request('POST', '/api/import/invoices', body),
+  smartImportReviewInvoice: (id, reviewed) => request('PUT', `/api/import/invoices/${encodeURIComponent(id)}/review`, { reviewed }),
+  smartImportConfirmInvoice: (id, body) => request('POST', `/api/import/invoices/${encodeURIComponent(id)}/confirm`, body),
   // Informes
   reportsCatalog: () => request('GET', '/api/reports'),
   report: (id, params = {}) => {

@@ -18,6 +18,7 @@ import { ExperienceService } from '../services/experienceService.ts';
 import { PrivacyService } from '../services/privacyService.ts';
 import { BetaService } from '../services/betaService.ts';
 import { SalesService } from '../services/salesService.ts';
+import { SmartImportService } from '../services/smartImportService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
@@ -84,6 +85,7 @@ const auth = new AuthService({
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
 const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing });
+const salesService = new SalesService({ sales: data.sales, repo, kitchen: service });
 const admin = {
   auth,
   settings,
@@ -94,7 +96,13 @@ const admin = {
   readiness: () => data.ping(),
   ...(process.env.METRICS_TOKEN ? { metricsToken: process.env.METRICS_TOKEN } : {}),
   beta: new BetaService({ beta: data.beta, store: data.store, repo, experience, billing }),
-  sales: new SalesService({ sales: data.sales, repo, kitchen: service }),
+  sales: salesService,
+  // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
+  smartImport: new SmartImportService({
+    repo, store: data.smartImport, salesStore: data.sales,
+    sales: salesService,
+    kitchen: service, purchasing, settings,
+  }),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),

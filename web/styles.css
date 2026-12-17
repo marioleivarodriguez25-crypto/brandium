@@ -617,3 +617,35 @@ button.step-btn:hover { color: var(--text); background: var(--panel-2); }
   padding: 14px 16px; max-height: 50vh; overflow-y: auto; margin: 0;
 }
 .privacy-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* Importación Inteligente: asistente, mapeo, vista previa editable y facturas */
+.import-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.import-step {
+  display: flex; gap: 12px; align-items: flex-start; text-align: left; width: 100%;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 12px 14px; color: var(--text); font: inherit; cursor: pointer; text-decoration: none;
+}
+.import-step:hover { border-color: var(--green); text-decoration: none; }
+.import-step.current { border-color: var(--green); background: var(--green-soft); }
+.import-step .step-dot.done { background: var(--green-soft); border-color: var(--green); color: var(--green); }
+.import-step-text { display: grid; gap: 2px; min-width: 0; }
+.import-step-text small { color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .import-steps { grid-template-columns: minmax(0, 1fr); } }
+.import-stepper { margin: 4px 0 16px; }
+.import-toolbar { align-items: flex-start; }
+.import-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 16px; }
+.import-table-wrap { max-height: 70vh; overflow: auto; }
+.import-table { min-width: 980px; }
+.import-table td { vertical-align: top; }
+.import-table .input, .import-table .select { min-width: 110px; }
+.input-sm { padding: 6px 8px; font-size: 13px; }
+.import-row-error { background: var(--red-soft); }
+.import-messages { min-width: 220px; font-size: 12.5px; line-height: 1.45; }
+.import-error-text { color: var(--red); }
+.import-warning-text { color: var(--amber); }
+.import-invoice-review { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--border); display: grid; gap: 14px; }
+.import-invoice-field { display: grid; gap: 4px; }
+@media (max-width: 640px) {
+  .import-actions .btn, .import-actions .btn-primary { flex: 1; }
+  .import-table { min-width: 860px; }
+}
