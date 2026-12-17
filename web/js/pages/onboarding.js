@@ -261,6 +261,7 @@ export function mount(container) {
         h('div', { class: 'quick-actions no-print' },
           h('button', { class: 'btn btn-primary', type: 'button', disabled: busy, onClick: () => saveAndGo('#/kitchen/ingredients?new') }, 'Crear ingrediente'),
           h('button', { class: 'btn', type: 'button', disabled: busy, onClick: () => saveAndGo('#/kitchen/recipes/new') }, 'Crear receta'),
+          h('button', { class: 'btn', type: 'button', disabled: busy, onClick: () => saveAndGo('#/import') }, 'Importar desde Excel/CSV'),
           h('span', { class: 'muted small' }, 'Guardamos tu avance antes de salir; volverás a este paso al retomar la configuración.')));
     }
     // Paso 6: resumen y recomendaciones
