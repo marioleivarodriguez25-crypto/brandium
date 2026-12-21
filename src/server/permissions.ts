@@ -75,6 +75,11 @@ export function requiredPermission(method: string, pathname: string): Requiremen
     || path === '/api/reports/runs' || path.startsWith('/api/reports/runs/')) {
     return method === 'GET' || method === 'HEAD' ? 'business:read' : 'settings:write';
   }
+  // Fianzas: consultar es lectura; registrar, editar, cerrar, reabrir y
+  // eliminar es escritura de negocio (owner/admin/manager; employee lee).
+  if (path === '/api/deposits' || path.startsWith('/api/deposits/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
+  }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

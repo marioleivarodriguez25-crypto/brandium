@@ -20,6 +20,7 @@ import { BetaService } from '../services/betaService.ts';
 import { SalesService } from '../services/salesService.ts';
 import { SmartImportService } from '../services/smartImportService.ts';
 import { ScheduledReportsService } from '../services/scheduledReportsService.ts';
+import { DepositsService } from '../services/depositsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
@@ -91,7 +92,8 @@ const auth = new AuthService({
     assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
-const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing });
+const deposits = new DepositsService({ store: data.deposits });
+const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing, deposits });
 const salesService = new SalesService({ sales: data.sales, repo, kitchen: service });
 // Informes programados: correo solo si hay proveedor real (mailerFromEnv);
 // sin él, los informes quedan en el historial para descargar.
@@ -110,6 +112,7 @@ const admin = {
   beta: new BetaService({ beta: data.beta, store: data.store, repo, experience, billing }),
   sales: salesService,
   scheduledReports,
+  deposits,
   // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
   smartImport: new SmartImportService({
     repo, store: data.smartImport, salesStore: data.sales,

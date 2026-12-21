@@ -20,6 +20,7 @@ import type { BetaService } from '../services/betaService.ts';
 import type { SalesService } from '../services/salesService.ts';
 import type { SmartImportService } from '../services/smartImportService.ts';
 import type { ScheduledReportsService } from '../services/scheduledReportsService.ts';
+import type { DepositsService } from '../services/depositsService.ts';
 import { isSmartImportKind } from '../imports/definitions.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
@@ -49,6 +50,8 @@ export interface AdminServices {
   smartImport?: SmartImportService;
   /** Informes programados: programaciones, historial y descarga. */
   scheduledReports?: ScheduledReportsService;
+  /** Fianzas: depósitos inmovilizados por empresa. */
+  deposits?: DepositsService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -700,6 +703,24 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         });
         c.res.end(result.value.data);
       });
+    }
+
+    // Fianzas: dinero inmovilizado recuperable; nunca entra en el resultado
+    // mensual ni en el Food Cost. Cerrar registra el ajuste explícito.
+    if (admin.deposits) {
+      const deposits = admin.deposits;
+      const dctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview()));
+      add('POST', '/api/deposits', async (c) =>
+        sendResult(c.res, await deposits.create(dctx(c), await readJson(c.req)), 201));
+      add('PUT', '/api/deposits/:id', async (c) =>
+        sendResult(c.res, await deposits.update(dctx(c), c.id, await readJson(c.req))));
+      add('POST', '/api/deposits/:id/close', async (c) =>
+        sendResult(c.res, await deposits.close(dctx(c), c.id, await readJson(c.req))));
+      add('POST', '/api/deposits/:id/reopen', async (c) =>
+        sendResult(c.res, await deposits.reopen(dctx(c), c.id)));
+      add('DELETE', '/api/deposits/:id', async (c) =>
+        sendResult(c.res, await deposits.remove(dctx(c), c.id), 204));
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;

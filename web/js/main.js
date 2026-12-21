@@ -55,7 +55,7 @@ const ROUTES = [
   { pattern: /^\/purchases\/suppliers\/([0-9a-f-]{36})$/, nav: 'purchases', title: 'Proveedor', page: (c, m) => suppliers.mountDetail(c, { id: m[1] }) },
   { pattern: /^\/purchases\/(orders|suppliers|compare)$/, nav: 'purchases', title: 'Compras y proveedores', page: (c, m) => purchases.mount(c, m[1]) },
   { pattern: /^\/finance\/?$/, redirect: '#/finance/summary' },
-  { pattern: /^\/finance\/(summary|entries)$/, nav: 'finance', title: 'Finanzas', page: (c, m) => finance.mount(c, m[1]) },
+  { pattern: /^\/finance\/(summary|entries|deposits)$/, nav: 'finance', title: 'Finanzas', page: (c, m) => finance.mount(c, m[1]) },
   { pattern: /^\/sales\/?$/, nav: 'sales', title: 'Ventas', page: (c) => sales.mount(c) },
   { pattern: /^\/import\/?(ingredients|recipes|products|suppliers|purchase-prices|initial-stock|sales)?$/, nav: 'import', title: 'Importación Inteligente', page: (c, m) => smartImport.mount(c, m[1]) },
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', title: 'Informes', page: (c, m) => reports.mount(c, m[1]) },

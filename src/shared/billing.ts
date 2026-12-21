@@ -9,7 +9,7 @@
  * servidor (ver src/billing/config.ts y docs/BILLING.md). El frontend solo envía el
  * identificador del plan; el importe que se cobra lo fija Stripe con su Price.
  *
- * Funcionalidades que aún no existen (fianzas, multilocal, OCR,
+ * Funcionalidades que aún no existen (multilocal, OCR,
  * comparativa entre locales) figuran
  * como entitlements con `available: false`: la UI las marca «Próximamente» y nunca
  * las anuncia como disponibles hoy. Grupo queda en lista de espera (no comprable)
@@ -44,7 +44,7 @@ export const ENTITLEMENT_KEYS = [
   'reports', // 5 informes completos CSV/PDF
   'ai', // Brandium AI (basada en reglas)
   'notifications', // notificaciones persistentes (S5)
-  'deposits', // fianzas (aún no existe)
+  'deposits', // fianzas: depósitos inmovilizados con avisos de vencimiento (Profesional y Grupo)
   'salesCsvImport', // Brandium Sales: ventas e importación CSV/Excel
   'smartImport', // Importación Inteligente: Excel/CSV por tipo y asistente inicial
   'multiLocation', // varios locales (aún no existe)
@@ -104,7 +104,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       reports: ent('5 informes completos en CSV y PDF', false),
       ai: ent('Brandium AI: detecciones, preguntas y simulador', false),
       notifications: ent('Notificaciones', false, false),
-      deposits: ent('Fianzas', false, false),
+      deposits: ent('Fianzas', false, true),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', false, true),
       smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Varios locales', false, false),
@@ -132,7 +132,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       reports: ent('5 informes completos en CSV y PDF', true),
       ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
       notifications: ent('Notificaciones', true, true),
-      deposits: ent('Fianzas', true, false),
+      deposits: ent('Fianzas', true, true),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
       smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Varios locales', false, false),
@@ -161,7 +161,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       reports: ent('5 informes completos en CSV y PDF', true),
       ai: ent('Brandium AI: detecciones, preguntas y simulador', true),
       notifications: ent('Notificaciones', true, true),
-      deposits: ent('Fianzas', true, false),
+      deposits: ent('Fianzas', true, true),
       salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
       smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
       multiLocation: ent('Hasta 3 locales', true, false),

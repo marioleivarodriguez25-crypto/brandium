@@ -72,7 +72,7 @@ varias semanas sin ayuda constante. La beta valida producto y operación
   - Un único local y equipo pequeño (encaja en Esencial o Profesional).
 - Criterios de exclusión durante la beta:
   - Necesita multilocal, OCR de albaranes, importación CSV de ventas,
-    fianzas o informes programados: **no están disponibles** y no se deben
+    o informes programados: **no están disponibles** y no se deben
     vender ni prometer con fecha.
   - Necesita integraciones no demostradas (TPV, contabilidad, bancos): no
     se prometen.
@@ -541,7 +541,7 @@ feedback real. Temas mínimos antes de la beta:
 - Notificaciones: qué hechos avisan y que se actualizan al entrar.
 - Brandium AI por reglas: qué analiza y qué no hace.
 - Qué no hace Brandium: no sustituye gestoría/contabilidad oficial, sin
-  multilocal/OCR/CSV de ventas/fianzas/informes programados por ahora.
+  multilocal/OCR/CSV de ventas/informes programados por ahora.
 
 ### 9.4 Incidencias críticas
 
