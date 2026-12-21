@@ -142,10 +142,5 @@ export function icon(name, { size = 20, cls = 'nav-icon' } = {}) {
 }
 
 export function brandMark(size = 34) {
-  return svg(
-    'svg',
-    { viewBox: '0 0 32 32', width: size, height: size, class: 'brand-mark', 'aria-hidden': 'true' },
-    svg('rect', { width: 32, height: 32, rx: 8, fill: '#00D6A3' }),
-    svg('path', { d: 'M8 23V14M14 23V9M20 23v-6M26 23V12', stroke: '#101820', 'stroke-width': 3, 'stroke-linecap': 'round', fill: 'none' }),
-  );
+  return h('img', { src: '/logo.png', width: size, height: size, class: 'brand-mark', alt: '', 'aria-hidden': 'true' });
 }
