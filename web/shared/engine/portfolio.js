@@ -1,4 +1,4 @@
-import { Decimal } from './decimal.js';
+import { Decimal } from "./decimal.js";
 function average(values) {
     if (values.length === 0)
         return null;

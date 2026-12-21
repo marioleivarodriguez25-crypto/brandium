@@ -66,7 +66,7 @@ a:hover { text-decoration: underline; }
   overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 12px; padding: 4px 8px 20px; }
-.brand-mark { flex: none; }
+.brand-mark { flex: none; border-radius: 22%; }
 .brand-name { font-weight: 700; font-size: 19px; letter-spacing: -0.02em; line-height: 1.1; }
 .brand-tag { font-size: 11px; color: var(--faint); letter-spacing: 0.01em; }
 .nav { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }

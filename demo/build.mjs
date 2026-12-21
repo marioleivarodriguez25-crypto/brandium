@@ -33,12 +33,16 @@ await build({ entryPoints: [join(here, 'entry.ts')], bundle: true, format: 'esm'
 // Interfaz real, con los imports absolutos (/shared/...) convertidos en relativos.
 cpSync(join(root, 'web', 'shared'), join(out, 'shared'), { recursive: true });
 cpSync(join(root, 'web', 'fonts'), join(out, 'fonts'), { recursive: true });
-cpSync(join(root, 'web', 'favicon.svg'), join(out, 'favicon.svg'));
+for (const asset of ['logo.png', 'favicon.png', 'apple-touch-icon.png', 'icon-192.png', 'icon-512.png', 'manifest.json']) {
+  cpSync(join(root, 'web', asset), join(out, asset));
+}
 const walk = (dir) => readdirSync(dir).flatMap((f) => (statSync(join(dir, f)).isDirectory() ? walk(join(dir, f)) : [join(dir, f)]));
 for (const f of walk(join(root, 'web', 'js'))) {
   const rel = relative(join(root, 'web'), f);
   const depth = rel.split('/').length - 1;
-  const text = readFileSync(f, 'utf8').replaceAll("'/shared/", `'${'../'.repeat(depth)}shared/`);
+  const text = readFileSync(f, 'utf8')
+    .replaceAll("'/shared/", `'${'../'.repeat(depth)}shared/`)
+    .replaceAll("'/logo.png'", `'${'../'.repeat(depth - 1)}logo.png'`);
   mkdirSync(dirname(join(out, rel)), { recursive: true });
   writeFileSync(join(out, rel), text);
 }

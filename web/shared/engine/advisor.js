@@ -1,4 +1,4 @@
-import { Decimal } from './decimal.js';
+import { Decimal } from "./decimal.js";
 // ───────────── Formato en español ─────────────
 const eur = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const num1 = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 1 });
