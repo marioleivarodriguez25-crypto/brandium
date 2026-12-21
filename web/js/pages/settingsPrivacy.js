@@ -52,12 +52,26 @@ const INCIDENT_STATUS = {
   resolved: ['Resuelto', 'good'],
 };
 const CSV_SECTIONS = [
+  ['users', 'Usuarios'],
+  ['invitations', 'Invitaciones'],
+  ['locations', 'Locales'],
   ['ingredients', 'Ingredientes'],
+  ['price-history', 'Histórico de precios'],
   ['recipes', 'Recetas'],
   ['suppliers', 'Proveedores'],
-  ['inventory', 'Inventario'],
+  ['location-stock', 'Stock por local'],
+  ['inventory', 'Movimientos de inventario'],
+  ['purchases', 'Compras'],
   ['finance', 'Finanzas'],
-  ['users', 'Usuarios'],
+  ['sales', 'Ventas'],
+  ['deposits', 'Fianzas'],
+  ['report-schedules', 'Informes programados'],
+  ['report-runs', 'Historial de informes'],
+  ['imports', 'Importaciones'],
+  ['products', 'Catálogo de productos'],
+  ['feedback', 'Feedback beta'],
+  ['notifications', 'Notificaciones'],
+  ['audit', 'Actividad'],
 ];
 
 const badge = (map, value) => {
@@ -331,7 +345,7 @@ export function mount(container) {
     const link = (label, format, sectionName) =>
       h('a', { class: 'btn btn-sm', href: api.privacyExportUrl(format, sectionName), download: '' }, label);
     return section('Exportar datos',
-      'Descarga una copia de los datos de la empresa. Contiene datos personales y de negocio: guárdala en un sitio seguro y no la compartas sin necesidad.',
+      'Descarga una copia completa de los datos de la empresa: equipo, locales, cocina, stock por local, compras, finanzas, ventas, fianzas, informes programados, importaciones, feedback, notificaciones, privacidad, facturación y actividad. Nunca incluye contraseñas, tokens ni claves secretas. Contiene datos personales y de negocio: guárdala en un sitio seguro y no la compartas sin necesidad.',
       h('div', { class: 'privacy-actions' }, link('Exportar todo (JSON)', 'json'), link('Exportar todo (ZIP)', 'zip')),
       h('p', { class: 'muted small' }, 'O por secciones, en CSV:'),
       h('div', { class: 'privacy-actions' }, CSV_SECTIONS.map(([id, label]) => link(`CSV · ${label}`, 'csv', id))));

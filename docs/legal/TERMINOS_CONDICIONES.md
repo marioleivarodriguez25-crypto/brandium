@@ -83,7 +83,7 @@ Brandium podrá suspender el acceso, total o parcialmente, si existe riesgo para
 ## 9. Datos del cliente y exportación
 
 - Los datos introducidos por el cliente son y siguen siendo del cliente. Brandium solo los trata para prestar el servicio conforme a estos términos, la política de privacidad y el contrato de encargado.
-- El cliente puede exportar su información mediante las funciones disponibles (informes CSV/PDF y demás exportaciones del plan). [PENDIENTE: confirmar alcance real de la exportación completa de datos de la empresa —formatos, módulos incluidos y si existirá exportación integral en formato estructurado— antes de prometerla.]
+- El cliente puede exportar su información mediante las funciones disponibles (informes CSV/PDF y exportación de los datos de la empresa en JSON/ZIP/CSV por propietario/administrador, sin contraseñas, tokens ni claves secretas). [PENDIENTE: validar jurídicamente el alcance exacto y el plazo de exportación tras la terminación antes de publicar estos términos; el detalle técnico vive en `docs/PRIVACY.md` §9.6.]
 - Tras la terminación, Brandium conservará los datos durante [PENDIENTE: plazo de gracia para exportar tras la cancelación/cierre] y después los eliminará o anonimizará, salvo los que deba conservar por obligación legal (por ejemplo, facturación), que quedarán bloqueados. La eliminación alcanzará también a las copias de seguridad en su ciclo ordinario de purga: [PENDIENTE: plazo máximo].
 - Brandium no usará los datos del cliente para publicidad ni los venderá. Cualquier uso agregado o anonimizado con fines estadísticos o de mejora requerirá [PENDIENTE: decidir si se contempla y con qué base jurídica; si no se contempla, eliminar esta frase y prohibirlo expresamente].
 
