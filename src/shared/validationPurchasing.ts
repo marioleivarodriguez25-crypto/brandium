@@ -213,7 +213,7 @@ export function validateMovementInput(input: unknown, inventoryUnit?: UnitCode):
   return { ok: true, value: { locationId, type: t, quantity, unit: movementUnit, direction, reason, allowNegative, negativeReason, idempotencyKey: key } };
 }
 
-export function validateMinStockInput(input: unknown, inventoryUnit?: UnitCode): Validation<{ minStock: string; unit: UnitCode }> {
+export function validateMinStockInput(input: unknown, inventoryUnit?: UnitCode): Validation<{ minStock: string; unit: UnitCode; locationId: string | null }> {
   const errors: FieldErrors = {};
   if (!isRecord(input)) return { ok: false, errors: { _: 'Datos no válidos' } };
   const minStock = decimal(input.minStock, 'minStock', 'El stock mínimo', errors, { min: 0, max: LIMITS.quantityMax });
@@ -221,7 +221,8 @@ export function validateMinStockInput(input: unknown, inventoryUnit?: UnitCode):
   if (!u) errors.unit = 'La unidad no es válida';
   else if (inventoryUnit && !areCompatible(u, inventoryUnit)) errors.unit = 'La unidad debe ser del mismo tipo que la del ingrediente';
   if (Object.keys(errors).length > 0 || !u) return { ok: false, errors };
-  return { ok: true, value: { minStock, unit: u } };
+  const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+  return { ok: true, value: { minStock, unit: u, locationId } };
 }
 
 export function validateVoidInput(input: unknown): Validation<{ reason: string; allowNegative: boolean; negativeReason: string | null }> {

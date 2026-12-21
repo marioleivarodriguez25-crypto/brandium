@@ -121,7 +121,7 @@ const admin = {
   locations,
   // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
   smartImport: new SmartImportService({
-    repo, store: data.smartImport, salesStore: data.sales,
+    repo, locations: data.locations, store: data.smartImport, salesStore: data.sales,
     sales: salesService,
     kitchen: service, purchasing, settings,
   }),

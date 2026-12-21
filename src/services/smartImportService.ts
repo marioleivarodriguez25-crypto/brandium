@@ -20,7 +20,7 @@ import {
 import { normalizeProductName } from '../shared/sales.ts';
 import { hasPermission, type TenantContext } from '../shared/tenancy.ts';
 import type {
-  Ingredient, InventoryMovement, Recipe, Supplier,
+  Ingredient, IngredientLocationStock, InventoryMovement, Recipe, Supplier,
 } from '../shared/types.ts';
 import {
   isRecord, LIMITS, validateIngredientInput, VAT_RATES,
@@ -32,6 +32,9 @@ import type { PurchasingService } from './purchasingService.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
 import type { SalesService } from './salesService.ts';
 import type { SettingsService } from './settingsService.ts';
+import type { LocationRecord, LocationsStore } from '../locations/store.ts';
+import { ensurePrimaryLocation } from '../locations/resolve.ts';
+import { currentTenantId } from '../tenancy/context.ts';
 
 /**
  * Importación Inteligente: ingredientes, recetas, productos, proveedores,
@@ -50,6 +53,7 @@ import type { SettingsService } from './settingsService.ts';
 
 export interface SmartImportDeps {
   repo: Repository;
+  locations?: LocationsStore;
   store: SmartImportStore;
   salesStore: SalesStore;
   sales: SalesService;
@@ -191,6 +195,8 @@ function csvCell(value: string): string {
 }
 
 interface ReferenceData {
+  locations: LocationRecord[];
+  locationStock: IngredientLocationStock[];
   ingredients: Ingredient[];
   ingredientByName: Map<string, Ingredient>;
   suppliers: Supplier[];
@@ -213,7 +219,13 @@ export class SmartImportService {
   private readonly newId: () => string;
 
   constructor(deps: SmartImportDeps) {
-    this.d = deps;
+    this.d = {
+      ...deps,
+      locations: deps.locations
+        ?? (typeof (deps.repo as Partial<LocationsStore>).listLocations === 'function'
+          ? deps.repo as unknown as LocationsStore
+          : undefined),
+    };
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
   }
@@ -235,12 +247,34 @@ export class SmartImportService {
     return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
   }
 
+  private async locationList(): Promise<LocationRecord[]> {
+    if (!this.d.locations) return [];
+    await ensurePrimaryLocation(this.d.locations, currentTenantId(), { now: this.now, newId: this.newId });
+    return this.d.locations.listLocations();
+  }
+
+  /** Local de una fila de stock inicial: por nombre; vacío = principal. */
+  private resolveImportLocation(
+    locations: LocationRecord[], rawName: string | undefined,
+  ): { location: LocationRecord | null; error: string | null } {
+    const name = (rawName ?? '').trim();
+    if (!name) {
+      return { location: locations.find((l) => l.isPrimary) ?? locations[0] ?? null, error: null };
+    }
+    const loc = locations.find((l) => normalizeImportText(l.name) === normalizeImportText(name));
+    if (!loc) return { location: null, error: `El local «${name}» no existe en esta empresa` };
+    if (!loc.active) return { location: null, error: `El local «${name}» está desactivado` };
+    return { location: loc, error: null };
+  }
+
   private async references(): Promise<ReferenceData> {
-    const [ingredients, suppliers, recipes, products] = await Promise.all([
+    const [ingredients, suppliers, recipes, products, locations, locationStock] = await Promise.all([
       this.d.repo.listIngredients(),
       this.d.repo.listSuppliers(),
       this.d.repo.listRecipes(),
       this.d.store.listProducts(),
+      this.locationList(),
+      this.d.repo.listLocationStock(),
     ]);
     const byName = <T extends { name: string }>(items: T[]): Map<string, T> => {
       const map = new Map<string, T>();
@@ -251,6 +285,7 @@ export class SmartImportService {
       return map;
     };
     return {
+      locations, locationStock,
       ingredients, ingredientByName: byName(ingredients),
       suppliers, supplierByName: byName(suppliers),
       recipes, recipeByName: byName(recipes),
@@ -828,10 +863,17 @@ export class SmartImportService {
         if (ingredient && minUnit && !areCompatible(minUnit, ingredient.purchaseUnit)) {
           row.errors.push('La unidad del stock mínimo no es compatible con el ingrediente');
         }
-        if (ingredient && mode === 'set' && !dec(ingredient.stockBase).isZero()) {
-          row.warnings.push('Ya hay existencias: «fijar» dejará el stock en la cantidad indicada');
+        const { location, error: locationError } = this.resolveImportLocation(refs.locations, v.locationName);
+        if (locationError) row.errors.push(locationError);
+        const currentAtLocation = ingredient && location
+          ? refs.locationStock.find((x) => x.ingredientId === ingredient.id && x.locationId === location.id)
+          : undefined;
+        if (ingredient && mode === 'set' && currentAtLocation && !dec(currentAtLocation.stockBase).isZero()) {
+          row.warnings.push(`Ya hay existencias en ${location?.name ?? 'ese local'}: «fijar» dejará su stock en la cantidad indicada`);
         }
-        markDuplicateInFile(row, `stock:${normalizeImportText(v.ingredientName ?? '')}`, 'el stock del ingrediente');
+        markDuplicateInFile(row,
+          `stock:${normalizeImportText(v.ingredientName ?? '')}:${location?.id ?? normalizeImportText(v.locationName ?? '')}`,
+          'el stock del ingrediente en ese local');
       } else if (kind === 'recipes') {
         row.groupKey = normalizeImportText(v.recipeName ?? '');
         this.decimalInRange(v, 'servings', 'Las raciones', row.errors, { min: '1', max: String(LIMITS.servingsMax) });
@@ -1278,21 +1320,29 @@ export class SmartImportService {
         const v = row.values;
         const ingredient = refs.ingredientByName.get(normalizeImportText(v.ingredientName ?? ''));
         if (!ingredient) throw new Error(`Fila ${row.row}: ingrediente no encontrado`);
+        const { location, error: locationError } = this.resolveImportLocation(refs.locations, v.locationName);
+        if (locationError) throw new Error(`Fila ${row.row}: ${locationError}`);
+        const locationId = location?.id ?? null;
         const unit = v.unit as UnitCode;
         const quantityBase = dec(v.quantity!).mul(UNITS[unit].toBase);
-        const current = dec(ingredient.stockBase);
+        // Existencias y mínimo DEL LOCAL de la fila (vacío = principal),
+        // leídos ahora: varias filas del mismo ingrediente en locales
+        // distintos no se pisan entre sí.
+        const currentRow = await this.d.repo.getLocationStock(ingredient.id, locationId);
+        const current = dec(currentRow?.stockBase ?? '0');
+        const currentMin = dec(currentRow?.minStockBase ?? '0');
         const target = v.mode === 'add' ? current.add(quantityBase) : quantityBase;
         const delta = target.sub(current);
         const minUnit = (v.minStockUnit || unit) as UnitCode;
         const minBase = v.minStock
           ? dec(v.minStock).mul(UNITS[minUnit].toBase)
-          : dec(ingredient.minStockBase);
+          : currentMin;
         const stamp = this.now().toISOString();
         let movementId: string | null = null;
         if (!delta.isZero()) {
           movementId = this.newId();
           const movement: InventoryMovement = {
-            id: movementId, ingredientId: ingredient.id,
+            id: movementId, locationId, ingredientId: ingredient.id,
             type: v.mode === 'add' ? 'adjustment' : 'correction',
             quantityBase: delta.toString(),
             quantity: v.mode === 'add' ? v.quantity! : target.div(UNITS[unit].toBase).toString(),
@@ -1303,20 +1353,19 @@ export class SmartImportService {
             actor: ctx.userId, createdAt: stamp,
           };
           await this.d.repo.addMovement(movement);
-          await this.d.repo.setIngredientStock(ingredient.id, target.toString(), stamp);
+          await this.d.repo.setLocationStock(ingredient.id, locationId, target.toString(), stamp);
         }
-        if (!minBase.eq(ingredient.minStockBase)) {
-          const fresh = await this.d.repo.getIngredient(ingredient.id);
-          if (fresh) await this.d.repo.updateIngredient({ ...fresh, minStockBase: minBase.toString(), updatedAt: stamp });
+        if (!minBase.eq(currentMin)) {
+          await this.d.repo.setLocationMinStock(ingredient.id, locationId, minBase.toString(), stamp);
         }
         applied++;
         await this.addItem(ctx, job, row.row, 'ingredient-stock', ingredient.id, 'stock',
           {
-            ingredientId: ingredient.id, stockBase: ingredient.stockBase,
-            minStockBase: ingredient.minStockBase,
+            ingredientId: ingredient.id, locationId, stockBase: current.toString(),
+            minStockBase: currentMin.toString(),
           },
           {
-            ingredientId: ingredient.id, stockBase: target.toString(),
+            ingredientId: ingredient.id, locationId, stockBase: target.toString(),
             minStockBase: minBase.toString(), movementId,
           });
       }
@@ -1517,32 +1566,32 @@ export class SmartImportService {
     if (item.entityType === 'ingredient-stock' && item.before && item.after) {
       const current = await this.d.repo.getIngredient(item.entityId);
       if (!current) throw new Error('El ingrediente del stock ya no existe');
-      if (!dec(current.stockBase).eq(String(item.after.stockBase))) {
-        throw new Error(`El stock de «${current.name}» cambió después de la importación`);
+      // Local de la importación (importaciones antiguas sin locationId: principal).
+      const locationId = typeof item.after.locationId === 'string' ? item.after.locationId : null;
+      const currentRow = await this.d.repo.getLocationStock(current.id, locationId);
+      const currentStock = dec(currentRow?.stockBase ?? '0');
+      if (!currentStock.eq(String(item.after.stockBase))) {
+        throw new Error(`El stock de «${current.name}» en ese local cambió después de la importación`);
       }
       const beforeStock = dec(String(item.before.stockBase));
-      const delta = beforeStock.sub(current.stockBase);
+      const delta = beforeStock.sub(currentStock);
       if (!delta.isZero()) {
         const baseUnit: UnitCode = UNITS[current.purchaseUnit].dimension === 'mass'
           ? 'g' : UNITS[current.purchaseUnit].dimension === 'volume' ? 'ml' : 'ud';
         await this.d.repo.addMovement({
-          id: this.newId(), ingredientId: current.id, type: 'correction',
+          id: this.newId(), locationId, ingredientId: current.id, type: 'correction',
           quantityBase: delta.toString(),
           quantity: convert(beforeStock, baseUnit, current.purchaseUnit).toString(),
           unit: current.purchaseUnit,
-          stockBeforeBase: current.stockBase, stockAfterBase: beforeStock.toString(),
+          stockBeforeBase: currentStock.toString(), stockAfterBase: beforeStock.toString(),
           reason: `Reversión de importación ${job.id}`, purchaseId: null,
           idempotencyKey: `smart-import-revert-${job.id}-${item.id}`,
           negativeAuthorized: false, negativeReason: null, actor: ctx.userId, createdAt: stamp,
         });
-        await this.d.repo.setIngredientStock(current.id, beforeStock.toString(), stamp);
+        await this.d.repo.setLocationStock(current.id, locationId, beforeStock.toString(), stamp);
       }
-      const fresh = await this.d.repo.getIngredient(current.id);
-      if (fresh) {
-        await this.d.repo.updateIngredient({
-          ...fresh, minStockBase: String(item.before.minStockBase), updatedAt: stamp,
-        });
-      }
+      await this.d.repo.setLocationMinStock(
+        current.id, locationId, String(item.before.minStockBase), stamp);
       return;
     }
     if (item.entityType === 'sale') {

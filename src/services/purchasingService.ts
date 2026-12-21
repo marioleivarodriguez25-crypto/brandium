@@ -25,8 +25,10 @@ import type {
   Ingredient,
   InventoryDashboard,
   InventoryMovement,
+  InventoryLocationView,
   InventoryRowView,
   InventorySummary,
+  InventoryView,
   MovementResult,
   MovementView,
   PriceHistoryEntry,
@@ -57,8 +59,8 @@ import {
 } from '../shared/validationPurchasing.ts';
 import { KitchenService } from './kitchenService.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
-import type { LocationsStore } from '../locations/store.ts';
-import { resolveLocationId } from '../locations/resolve.ts';
+import type { LocationRecord, LocationsStore } from '../locations/store.ts';
+import { ensurePrimaryLocation, resolveLocationId } from '../locations/resolve.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import { isRecord } from '../shared/validation.ts';
 
@@ -132,61 +134,139 @@ export class PurchasingService {
 
   constructor(deps: PurchasingDeps) {
     this.repo = deps.repo;
-    this.locations = deps.locations;
+    // Los repositorios reales también son LocationsStore: si no se pasa
+    // aparte, se usa el propio repo para resolver locales y existencias.
+    this.locations = deps.locations
+      ?? (typeof (deps.repo as Partial<LocationsStore>).listLocations === 'function'
+        ? deps.repo as unknown as LocationsStore
+        : undefined);
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
   }
 
   // ───────────────────────── Inventario ─────────────────────────
+  //
+  // Existencias SEPARADAS por local (ingredient_location_stock) y mínimo
+  // POR LOCAL. La vista sin local suma todos (totales exactos) y desglosa;
+  // la vista de un local muestra solo ese. Un local alerta solo si está
+  // «seguido» para ese ingrediente: tiene mínimo, existencias o
+  // movimientos allí (no se marca agotado en un local donde nunca hubo).
 
-  static inventoryRow(i: Ingredient, movementCount: number, lastMovementAt: string | null): InventoryRowView {
-    const stock = Decimal.parse(i.stockBase);
-    const min = Decimal.parse(i.minStockBase);
-    const price = Decimal.parse(i.purchasePrice);
-    const qty = Decimal.parse(i.purchaseQuantity);
+  private async locationList(): Promise<LocationRecord[]> {
+    if (!this.locations) return [];
+    await ensurePrimaryLocation(this.locations, currentTenantId(), { now: this.now, newId: this.newId });
+    return this.locations.listLocations();
+  }
+
+  private async locationNames(): Promise<Map<string, string>> {
+    return new Map((await this.locationList()).map((l) => [l.id, l.name]));
+  }
+
+  /** Existencias actuales de un ingrediente en un local (null = principal). */
+  private async stockAt(ingredientId: string, locationId: string | null): Promise<Decimal> {
+    const row = await this.repo.getLocationStock(ingredientId, locationId);
+    return Decimal.parse(row?.stockBase ?? '0');
+  }
+
+  async inventory(locationId?: string): Promise<InventoryView> {
+    const [ingredients, locations, stockRows, movements] = await Promise.all([
+      this.repo.listIngredients(), this.locationList(),
+      this.repo.listLocationStock(), this.repo.listMovements(),
+    ]);
+    const primary = locations.find((l) => l.isPrimary) ?? locations[0] ?? null;
+    const selected = locationId ? locations.find((l) => l.id === locationId) ?? null : null;
+    const scope = selected ? [selected] : locations;
+    const stockBy = new Map(stockRows.map((r) => [`${r.ingredientId}:${r.locationId}`, r]));
+    const stats = new Map<string, { count: number; last: string | null }>();
+    for (const m of movements) {
+      const locId = m.locationId ?? primary?.id ?? '';
+      const key = `${m.ingredientId}:${locId}`;
+      const st = stats.get(key);
+      if (!st) stats.set(key, { count: 1, last: m.createdAt }); // más reciente primero
+      else st.count += 1;
+    }
+
+    // ¿El ingrediente está seguido en algún local? Si no lo está en
+    // ninguno, el principal cuenta como seguido (comportamiento histórico:
+    // un ingrediente recién creado sin existencias avisa en el principal).
+    const trackedSomewhere = new Set<string>();
+    for (const r of stockRows) {
+      if (!Decimal.parse(r.stockBase).isZero() || Decimal.parse(r.minStockBase).gt(0)) {
+        trackedSomewhere.add(r.ingredientId);
+      }
+    }
+    for (const m of movements) trackedSomewhere.add(m.ingredientId);
+
+    const rows: InventoryRowView[] = ingredients.map((i) => {
+      const price = Decimal.parse(i.purchasePrice);
+      const qty = Decimal.parse(i.purchaseQuantity);
+      const views: InventoryLocationView[] = scope.map((loc) => {
+        const row = stockBy.get(`${i.id}:${loc.id}`);
+        const stock = Decimal.parse(row?.stockBase ?? '0');
+        const min = Decimal.parse(row?.minStockBase ?? '0');
+        const st = stats.get(`${i.id}:${loc.id}`);
+        const tracked = (st?.count ?? 0) > 0 || min.gt(0) || !stock.isZero()
+          || (loc.isPrimary && !trackedSomewhere.has(i.id));
+        return {
+          locationId: loc.id, locationName: loc.name, isPrimary: loc.isPrimary, active: loc.active,
+          stock: fromBase(stock, i.purchaseUnit).toString(),
+          minStock: fromBase(min, i.purchaseUnit).toString(),
+          status: tracked ? stockStatus(stock, min) : 'ok',
+          tracked,
+          value: inventoryValue({ stockBase: stock, purchasePrice: price, purchaseQuantity: qty, purchaseUnit: i.purchaseUnit }).toString(),
+          movementCount: st?.count ?? 0,
+          lastMovementAt: st?.last ?? null,
+        };
+      });
+      // Sin locales conocidos (servicio sin store): total del ingrediente.
+      const totalStock = views.length
+        ? Decimal.sum(scope.map((loc) => Decimal.parse(stockBy.get(`${i.id}:${loc.id}`)?.stockBase ?? '0')))
+        : Decimal.parse(i.stockBase);
+      const totalMin = views.length
+        ? Decimal.sum(scope.map((loc) => Decimal.parse(stockBy.get(`${i.id}:${loc.id}`)?.minStockBase ?? '0')))
+        : Decimal.parse(i.minStockBase);
+      const status = views.some((v) => v.status === 'out') ? 'out'
+        : views.some((v) => v.status === 'low') ? 'low'
+        : views.length ? 'ok' : stockStatus(totalStock, totalMin);
+      const lastMovementAt = views.map((v) => v.lastMovementAt).filter(Boolean).sort().at(-1) ?? null;
+      return {
+        ingredientId: i.id, name: i.name, category: i.category,
+        supplierId: i.supplierId, supplier: i.supplier, unit: i.purchaseUnit,
+        stock: fromBase(totalStock, i.purchaseUnit).toString(),
+        minStock: fromBase(totalMin, i.purchaseUnit).toString(),
+        status,
+        costPerUnit: purchaseCostPerUnit(price, qty).toString(),
+        value: Decimal.sum(views.map((v) => Decimal.parse(v.value))).toString(),
+        movementCount: views.reduce((n, v) => n + v.movementCount, 0),
+        lastMovementAt,
+        locationId: selected?.id ?? null,
+        locationName: selected?.name ?? null,
+        locations: views,
+      };
+    });
     return {
-      ingredientId: i.id,
-      name: i.name,
-      category: i.category,
-      supplierId: i.supplierId,
-      supplier: i.supplier,
-      unit: i.purchaseUnit,
-      stock: fromBase(stock, i.purchaseUnit).toString(),
-      minStock: fromBase(min, i.purchaseUnit).toString(),
-      status: stockStatus(stock, min),
-      costPerUnit: purchaseCostPerUnit(price, qty).toString(),
-      value: inventoryValue({ stockBase: stock, purchasePrice: price, purchaseQuantity: qty, purchaseUnit: i.purchaseUnit }).toString(),
-      movementCount,
-      lastMovementAt,
+      rows,
+      summary: summarize(rows),
+      locationId: selected?.id ?? null,
+      locationName: selected?.name ?? null,
+      locations: locations.map((l) => ({ id: l.id, name: l.name, isPrimary: l.isPrimary, active: l.active })),
     };
   }
 
-  private async movementStats(): Promise<Map<string, { count: number; last: string | null }>> {
-    const stats = new Map<string, { count: number; last: string | null }>();
-    for (const m of await this.repo.listMovements()) {
-      const s = stats.get(m.ingredientId);
-      if (!s) stats.set(m.ingredientId, { count: 1, last: m.createdAt }); // más reciente primero
-      else s.count += 1;
-    }
-    return stats;
+  private async rowFor(ingredientId: string, locationId?: string): Promise<InventoryRowView> {
+    const inv = await this.inventory(locationId);
+    return inv.rows.find((r) => r.ingredientId === ingredientId) as InventoryRowView;
   }
 
-  async inventory(): Promise<{ rows: InventoryRowView[]; summary: InventorySummary }> {
-    const [ingredients, stats] = await Promise.all([this.repo.listIngredients(), this.movementStats()]);
-    const rows = ingredients.map((i) => PurchasingService.inventoryRow(i, stats.get(i.id)?.count ?? 0, stats.get(i.id)?.last ?? null));
-    return { rows, summary: summarize(rows) };
-  }
-
-  private async rowFor(ingredientId: string): Promise<InventoryRowView> {
-    const i = (await this.repo.getIngredient(ingredientId)) as Ingredient;
-    const moves = await this.repo.listMovements({ ingredientId });
-    return PurchasingService.inventoryRow(i, moves.length, moves[0]?.createdAt ?? null);
-  }
-
-  private async toMovementView(m: InventoryMovement, ing: Ingredient, docs: Map<string, string | null>): Promise<MovementView> {
+  private async toMovementView(
+    m: InventoryMovement, ing: Ingredient, docs: Map<string, string | null>,
+    names?: Map<string, string>,
+  ): Promise<MovementView> {
+    const map = names ?? await this.locationNames();
     return {
       ...m,
+      locationName: m.locationId ? (map.get(m.locationId) ?? null) : null,
       quantityInUnit: fromBase(Decimal.parse(m.quantityBase), ing.purchaseUnit).toString(),
       stockAfterInUnit: fromBase(Decimal.parse(m.stockAfterBase), ing.purchaseUnit).toString(),
       unitLabel: ing.purchaseUnit,
@@ -201,25 +281,33 @@ export class PurchasingService {
   async listMovements(ingredientId: string, limit = 200, locationId?: string): Promise<ServiceResult<MovementView[]>> {
     const ing = await this.repo.getIngredient(ingredientId);
     if (!ing) return fail(404, 'Ingrediente no encontrado');
-    const [moves, docs] = await Promise.all([this.repo.listMovements({ ingredientId, limit, ...(locationId ? { locationId } : {}) }), this.docMap()]);
-    return ok(await Promise.all(moves.map((m) => this.toMovementView(m, ing, docs))));
+    const [moves, docs, names] = await Promise.all([
+      this.repo.listMovements({ ingredientId, limit, ...(locationId ? { locationId } : {}) }),
+      this.docMap(), this.locationNames(),
+    ]);
+    return ok(await Promise.all(moves.map((m) => this.toMovementView(m, ing, docs, names))));
   }
 
   /** Últimos movimientos de todo el inventario (para la vista general). */
   async recentMovements(limit = 50, locationId?: string): Promise<{ ingredientName: string; view: MovementView }[]> {
-    const [moves, ingredients, docs] = await Promise.all([this.repo.listMovements({ limit, ...(locationId ? { locationId } : {}) }), this.repo.listIngredients(), this.docMap()]);
+    const [moves, ingredients, docs, names] = await Promise.all([
+      this.repo.listMovements({ limit, ...(locationId ? { locationId } : {}) }),
+      this.repo.listIngredients(), this.docMap(), this.locationNames(),
+    ]);
     const map = new Map(ingredients.map((i) => [i.id, i]));
     const out: { ingredientName: string; view: MovementView }[] = [];
     for (const m of moves) {
       const ing = map.get(m.ingredientId);
-      if (ing) out.push({ ingredientName: ing.name, view: await this.toMovementView(m, ing, docs) });
+      if (ing) out.push({ ingredientName: ing.name, view: await this.toMovementView(m, ing, docs, names) });
     }
     return out;
   }
 
   /**
-   * Salida manual, merma, ajuste o corrección de existencias. Atómico e idempotente (clave del cliente).
-   * Dejar las existencias en negativo exige autorización explícita y una explicación, que queda registrada.
+   * Salida manual, merma, ajuste o corrección de existencias EN UN LOCAL
+   * (sin locationId, el principal). Atómico e idempotente. El negativo se
+   * juzga en ese local: tener stock en otro no lo cubre. Dejarlo en
+   * negativo exige autorización explícita y explicación registrada.
    */
   async registerMovement(ingredientId: string, raw: unknown): Promise<ServiceResult<MovementResult>> {
     return this.repo.transaction(async () => {
@@ -234,11 +322,17 @@ export class PurchasingService {
         if (prior) {
           if (prior.ingredientId !== ingredientId) return fail(409, 'Esa clave de operación ya se usó en otro ingrediente');
           const docs = await this.docMap();
-          return ok({ movement: await this.toMovementView(prior, ing, docs), row: await this.rowFor(ingredientId), duplicate: true });
+          return ok({
+            movement: await this.toMovementView(prior, ing, docs),
+            row: await this.rowFor(ingredientId, prior.locationId ?? undefined),
+            duplicate: true,
+          });
         }
       }
 
-      const current = Decimal.parse(ing.stockBase);
+      const loc = await resolveLocationId(this.locations, currentTenantId(), req.locationId ?? undefined);
+      if (!loc.ok) return loc;
+      const current = await this.stockAt(ingredientId, loc.value);
       let delta: Decimal;
       try {
         delta = movementDelta({
@@ -251,18 +345,18 @@ export class PurchasingService {
         if (e instanceof PurchasingError) return fail(400, e.message);
         throw e;
       }
-      if (delta.isZero()) return fail(400, 'El recuento coincide con las existencias actuales: no hay nada que corregir');
+      if (delta.isZero()) return fail(400, 'El recuento coincide con las existencias actuales de ese local: no hay nada que corregir');
 
       const after = current.add(delta);
       const negative = after.isNegative();
       if (negative && !req.allowNegative) {
-        return fail(409, 'El movimiento dejaría las existencias en negativo. Si es correcto, autorízalo y explica el motivo', {
-          items: [`${ing.name}: ${fromBase(current, ing.purchaseUnit).toString()} ${ing.purchaseUnit} → ${fromBase(after, ing.purchaseUnit).toString()} ${ing.purchaseUnit}`],
+        const names = await this.locationNames();
+        const where = loc.value ? (names.get(loc.value) ?? 'ese local') : 'el local principal';
+        return fail(409, 'El movimiento dejaría las existencias en negativo en ese local. Si es correcto, autorízalo y explica el motivo', {
+          items: [`${ing.name} en ${where}: ${fromBase(current, ing.purchaseUnit).toString()} ${ing.purchaseUnit} → ${fromBase(after, ing.purchaseUnit).toString()} ${ing.purchaseUnit}`],
         });
       }
 
-      const loc = await resolveLocationId(this.locations, currentTenantId(), req.locationId ?? undefined);
-      if (!loc.ok) return loc;
       const stamp = this.now().toISOString();
       const movement: InventoryMovement = {
         id: this.newId(),
@@ -283,20 +377,30 @@ export class PurchasingService {
         createdAt: stamp,
       };
       await this.repo.addMovement(movement);
-      await this.repo.setIngredientStock(ingredientId, after.toString(), stamp);
+      await this.repo.setLocationStock(ingredientId, loc.value, after.toString(), stamp);
       const docs = await this.docMap();
-      return ok({ movement: await this.toMovementView(movement, ing, docs), row: await this.rowFor(ingredientId), duplicate: false });
+      return ok({
+        movement: await this.toMovementView(movement, ing, docs),
+        row: await this.rowFor(ingredientId, loc.value ?? undefined),
+        duplicate: false,
+      });
     });
   }
 
+  /** Mínimo POR LOCAL (sin locationId, el principal). */
   async setMinStock(ingredientId: string, raw: unknown): Promise<ServiceResult<InventoryRowView>> {
     const ing = await this.repo.getIngredient(ingredientId);
     if (!ing) return fail(404, 'Ingrediente no encontrado');
     const v = validateMinStockInput(raw, ing.purchaseUnit);
     if (!v.ok) return fail(400, 'Datos no válidos', { errors: v.errors });
+    const loc = await resolveLocationId(this.locations, currentTenantId(), v.value.locationId ?? undefined);
+    if (!loc.ok) return loc;
     const stamp = this.now().toISOString();
-    await this.repo.updateIngredient({ ...ing, minStockBase: toBase(Decimal.parse(v.value.minStock), v.value.unit).toString(), updatedAt: stamp });
-    return ok(await this.rowFor(ingredientId));
+    const done = await this.repo.setLocationMinStock(
+      ingredientId, loc.value,
+      toBase(Decimal.parse(v.value.minStock), v.value.unit).toString(), stamp);
+    if (!done) return fail(400, 'Revisa los campos marcados', { errors: { locationId: 'El local no existe en esta empresa' } });
+    return ok(await this.rowFor(ingredientId, loc.value ?? undefined));
   }
 
   // ───────────────────────── Proveedores ─────────────────────────
@@ -592,7 +696,7 @@ export class PurchasingService {
       const key = `receive:${p.id}:${ing.id}`;
       if (!(await this.repo.findMovementByKey(key))) {
         const qBase = toBase(Decimal.parse(line.quantity), line.unit);
-        const before = Decimal.parse(ing.stockBase);
+        const before = await this.stockAt(ing.id, p.locationId ?? null);
         const after = before.add(qBase);
         await this.repo.addMovement({
           id: this.newId(),
@@ -612,7 +716,7 @@ export class PurchasingService {
           actor: null,
           createdAt: stamp,
         });
-        await this.repo.setIngredientStock(ing.id, after.toString(), stamp);
+        await this.repo.setLocationStock(ing.id, p.locationId ?? null, after.toString(), stamp);
         movementCount += 1;
       }
 
@@ -716,8 +820,9 @@ export class PurchasingService {
         const offenders: string[] = [];
         for (const line of p.lines) {
           const ing = (await this.repo.getIngredient(line.ingredientId)) as Ingredient;
-          const after = Decimal.parse(ing.stockBase).sub(toBase(Decimal.parse(line.quantity), line.unit));
-          if (after.isNegative()) offenders.push(`${ing.name}: quedaría en ${fromBase(after, ing.purchaseUnit).toString()} ${ing.purchaseUnit}`);
+          const after = (await this.stockAt(ing.id, p.locationId ?? null))
+            .sub(toBase(Decimal.parse(line.quantity), line.unit));
+          if (after.isNegative()) offenders.push(`${ing.name}: quedaría en ${fromBase(after, ing.purchaseUnit).toString()} ${ing.purchaseUnit} en el local de la compra`);
         }
         if (offenders.length > 0 && !v.value.allowNegative) {
           return fail(409, 'Anular esta compra dejaría existencias en negativo (ya se consumió parte de la mercancía). Si es correcto, autorízalo y explica el motivo', { items: offenders });
@@ -727,7 +832,7 @@ export class PurchasingService {
           const key = `void:${p.id}:${ing.id}`;
           if (await this.repo.findMovementByKey(key)) continue;
           const qBase = toBase(Decimal.parse(line.quantity), line.unit);
-          const before = Decimal.parse(ing.stockBase);
+          const before = await this.stockAt(ing.id, p.locationId ?? null);
           const after = before.sub(qBase);
           await this.repo.addMovement({
             id: this.newId(),
@@ -747,7 +852,7 @@ export class PurchasingService {
             actor: null,
             createdAt: stamp,
           });
-          await this.repo.setIngredientStock(ing.id, after.toString(), stamp);
+          await this.repo.setLocationStock(ing.id, p.locationId ?? null, after.toString(), stamp);
           movementCount += 1;
         }
 
@@ -888,9 +993,16 @@ export class PurchasingService {
     const [{ rows, summary }, listed] = await Promise.all([this.inventory(), this.listPurchases()]);
     const views = listed.ok ? listed.value.purchases : [];
     const attention = rows
-      .filter((r) => r.status !== 'ok')
-      .sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name, 'es') : a.status === 'out' ? -1 : 1))
-      .map((r) => ({ ingredientId: r.ingredientId, name: r.name, status: r.status, stock: r.stock, minStock: r.minStock, unit: r.unit }));
+      .flatMap((r) => r.locations
+        .filter((l) => l.tracked && l.status !== 'ok')
+        .map((l) => ({
+          ingredientId: r.ingredientId, name: r.name, status: l.status,
+          stock: l.stock, minStock: l.minStock, unit: r.unit,
+          locationId: l.locationId, locationName: l.locationName,
+        })))
+      .sort((a, b) => (a.status === b.status
+        ? a.name.localeCompare(b.name, 'es') || (a.locationName ?? '').localeCompare(b.locationName ?? '', 'es')
+        : a.status === 'out' ? -1 : 1));
 
     const month = this.currentMonth();
     const inMonth = views.filter((v) => v.status === 'received' && v.date.startsWith(month));
@@ -926,11 +1038,12 @@ export class PurchasingService {
 type PurchaseBody = Pick<Purchase, 'locationId' | 'supplierId' | 'date' | 'documentNumber' | 'notes' | 'lines'>;
 
 function summarize(rows: readonly InventoryRowView[]): InventorySummary {
+  const alerts = rows.flatMap((r) => r.locations.filter((l) => l.tracked));
   return {
     itemCount: rows.length,
     totalValue: Decimal.sum(rows.map((r) => Decimal.parse(r.value))).toString(),
-    lowCount: rows.filter((r) => r.status === 'low').length,
-    outCount: rows.filter((r) => r.status === 'out').length,
+    lowCount: alerts.filter((l) => l.status === 'low').length,
+    outCount: alerts.filter((l) => l.status === 'out').length,
     hasStockData: rows.some((r) => r.movementCount > 0),
   };
 }

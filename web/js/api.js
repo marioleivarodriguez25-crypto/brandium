@@ -32,7 +32,7 @@ export const setSelectedLocationId = (id) => {
   try { if (id) localStorage.setItem(LOCATION_KEY, id); else localStorage.removeItem(LOCATION_KEY); } catch { /* sin almacenamiento */ }
 };
 const LOCATION_GET = [/^\/api\/sales(\/|\?|$)/, /^\/api\/purchases(\?|$)/, /^\/api\/finance\/(entries|summary)/,
-  /^\/api\/deposits(\?|$)/, /^\/api\/inventory\/movements/, /^\/api\/ingredients\/[^/]+\/movements/];
+  /^\/api\/deposits(\?|$)/, /^\/api\/inventory(\?|$)/, /^\/api\/inventory\/movements/, /^\/api\/ingredients\/[^/]+\/movements/];
 const LOCATION_POST = [/^\/api\/sales$/, /^\/api\/sales\/import/, /^\/api\/purchases$/, /^\/api\/finance\/entries$/,
   /^\/api\/deposits$/, /^\/api\/ingredients\/[^/]+\/movements$/];
 
@@ -122,7 +122,8 @@ export const api = {
   updateRecipe: (id, body) => request('PUT', `/api/recipes/${id}`, body),
   deleteRecipe: (id) => request('DELETE', `/api/recipes/${id}`),
   // Inventario
-  inventory: () => request('GET', '/api/inventory'),
+  // locationId '' = todos los locales (explícito, ignora el selector global).
+  inventory: (locationId) => request('GET', locationId === undefined ? '/api/inventory' : `/api/inventory?locationId=${encodeURIComponent(locationId)}`),
   recentMovements: () => request('GET', '/api/inventory/movements'),
   movements: (ingredientId) => request('GET', `/api/ingredients/${ingredientId}/movements`),
   registerMovement: (ingredientId, body) => request('POST', `/api/ingredients/${ingredientId}/movements`, body),

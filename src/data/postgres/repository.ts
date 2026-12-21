@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type {
-  FinanceEntry, Ingredient, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
+  FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
   Recipe, RecipeLine, Supplier,
 } from '../../shared/types.ts';
 import type { UnitCode } from '../../shared/engine/units.ts';
@@ -241,13 +241,25 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
 
   async createIngredient(i: Ingredient): Promise<void> {
-    await this.q(
-      `INSERT INTO ingredients (tenant_id, id, name, category, supplier, supplier_id, purchase_price, purchase_quantity, purchase_unit,
-         consumption_unit, waste_pct, price_updated_at, stock_base, min_stock_base, is_demo, created_at, updated_at)
-       VALUES (brandium_current_tenant(),$1::uuid,$2,$3,$4,$5::uuid,$6::numeric,$7::numeric,$8,$9,$10::numeric,$11::timestamptz,$12::numeric,$13::numeric,$14::boolean,$15::timestamptz,$16::timestamptz)`,
-      [i.id, i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit, i.consumptionUnit,
-        i.wastePct, i.priceUpdatedAt, i.stockBase, i.minStockBase, i.isDemo, i.createdAt, i.updatedAt],
-    );
+    await this.transaction(async () => {
+      await this.q(
+        `INSERT INTO ingredients (tenant_id, id, name, category, supplier, supplier_id, purchase_price, purchase_quantity, purchase_unit,
+           consumption_unit, waste_pct, price_updated_at, stock_base, min_stock_base, is_demo, created_at, updated_at)
+         VALUES (brandium_current_tenant(),$1::uuid,$2,$3,$4,$5::uuid,$6::numeric,$7::numeric,$8,$9,$10::numeric,$11::timestamptz,$12::numeric,$13::numeric,$14::boolean,$15::timestamptz,$16::timestamptz)`,
+        [i.id, i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit, i.consumptionUnit,
+          i.wastePct, i.priceUpdatedAt, i.stockBase, i.minStockBase, i.isDemo, i.createdAt, i.updatedAt],
+      );
+      // Stock por local: las existencias/mínimo de partida viven en el principal.
+      const primary = await this.ensurePrimaryLocationId(i.createdAt);
+      if (primary) {
+        await this.q(
+          `INSERT INTO ingredient_location_stock (tenant_id, ingredient_id, location_id, stock_base, min_stock_base, created_at, updated_at)
+           VALUES (brandium_current_tenant(),$1::uuid,$2::uuid,$3::numeric,$4::numeric,$5::timestamptz,$6::timestamptz)
+           ON CONFLICT (tenant_id, ingredient_id, location_id) DO NOTHING`,
+          [i.id, primary, i.stockBase, i.minStockBase, i.createdAt, i.updatedAt],
+        );
+      }
+    });
   }
 
   async updateIngredient(i: Ingredient): Promise<boolean> {
@@ -255,10 +267,10 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     const r = await this.q(
       `UPDATE ingredients SET name=$1, category=$2, supplier=$3, supplier_id=$4::uuid, purchase_price=$5::numeric,
          purchase_quantity=$6::numeric, purchase_unit=$7, consumption_unit=$8, waste_pct=$9::numeric,
-         price_updated_at=$10::timestamptz, min_stock_base=$11::numeric, is_demo=$12::boolean, updated_at=$13::timestamptz
-       WHERE id=$14::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
+         price_updated_at=$10::timestamptz, is_demo=$11::boolean, updated_at=$12::timestamptz
+       WHERE id=$13::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
       [i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit, i.consumptionUnit,
-        i.wastePct, i.priceUpdatedAt, i.minStockBase, i.isDemo, i.updatedAt, i.id],
+        i.wastePct, i.priceUpdatedAt, i.isDemo, i.updatedAt, i.id],
     );
     return r.length > 0;
   }
@@ -383,11 +395,114 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     return (await this.q('DELETE FROM recipes WHERE id = $1::uuid AND tenant_id = brandium_current_tenant() RETURNING id', [id])).length > 0;
   }
 
-  // ───── Existencias ─────
+  // ───── Existencias por local (0013, RLS + FORCE) ─────
+
+  /** Principal de la empresa activa, creándolo si aún no existe. */
+  private async ensurePrimaryLocationId(stamp: string): Promise<string | null> {
+    const found = await this.q(
+      'SELECT id::text AS id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary LIMIT 1');
+    if (found[0]) return s(found[0].id);
+    const tenant = await this.q('SELECT name FROM tenants WHERE id = brandium_current_tenant() LIMIT 1');
+    if (!tenant[0]) return null;
+    await this.q(
+      `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, NULL, TRUE, TRUE, $3::timestamptz, $3::timestamptz)
+       ON CONFLICT (id) DO NOTHING`,
+      [randomUUID(), s(tenant[0].name) || 'Local principal', stamp],
+    );
+    const again = await this.q(
+      'SELECT id::text AS id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary LIMIT 1');
+    return again[0] ? s(again[0].id) : null;
+  }
+
+  private static toLocationStock(r: Row): IngredientLocationStock {
+    return {
+      ingredientId: s(r.ingredient_id), locationId: s(r.location_id),
+      stockBase: s(r.stock_base), minStockBase: s(r.min_stock_base), updatedAt: s(r.updated_at),
+    };
+  }
+  private static readonly LOC_STOCK_COLS = `ingredient_id::text AS ingredient_id, location_id::text AS location_id,
+    stock_base::text AS stock_base, min_stock_base::text AS min_stock_base,
+    ${TS('updated_at')} AS updated_at`;
+
+  async listLocationStock(filter: { ingredientId?: string; locationId?: string } = {}): Promise<IngredientLocationStock[]> {
+    const where = ['tenant_id = brandium_current_tenant()'];
+    const args: unknown[] = [];
+    if (filter.ingredientId) {
+      if (!isUuid(filter.ingredientId)) return [];
+      args.push(filter.ingredientId); where.push(`ingredient_id = $${args.length}::uuid`);
+    }
+    if (filter.locationId) {
+      if (!isUuid(filter.locationId)) return [];
+      args.push(filter.locationId); where.push(`location_id = $${args.length}::uuid`);
+    }
+    const rows = await this.q(
+      `SELECT ${PostgresRepository.LOC_STOCK_COLS} FROM ingredient_location_stock
+        WHERE ${where.join(' AND ')} ORDER BY ingredient_id, location_id`, args);
+    return rows.map(PostgresRepository.toLocationStock);
+  }
+
+  async getLocationStock(ingredientId: string, locationId: string | null): Promise<IngredientLocationStock | null> {
+    if (!isUuid(ingredientId)) return null;
+    if (locationId !== null && !isUuid(locationId)) return null;
+    const rows = await this.q(
+      `SELECT ${PostgresRepository.LOC_STOCK_COLS} FROM ingredient_location_stock
+        WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid
+          AND location_id = COALESCE($2::uuid,
+            (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary))`,
+      [ingredientId, locationId]);
+    return rows[0] ? PostgresRepository.toLocationStock(rows[0]) : null;
+  }
+
+  private async upsertLocationStock(
+    ingredientId: string, locationId: string | null,
+    patch: { stockBase?: string; minStockBase?: string }, updatedAt: string,
+  ): Promise<boolean> {
+    if (!isUuid(ingredientId)) return false;
+    if (locationId !== null && !isUuid(locationId)) return false;
+    return this.transaction(async () => {
+      const ing = await this.q(
+        'SELECT id FROM ingredients WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()', [ingredientId]);
+      if (ing.length === 0) return false;
+      const loc = locationId ?? await this.ensurePrimaryLocationId(updatedAt);
+      if (!loc) return false;
+      const locRow = await this.q(
+        'SELECT id FROM locations WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()', [loc]);
+      if (locRow.length === 0) return false;
+      await this.q(
+        `INSERT INTO ingredient_location_stock (tenant_id, ingredient_id, location_id, stock_base, min_stock_base, created_at, updated_at)
+         VALUES (brandium_current_tenant(),$1::uuid,$2::uuid,COALESCE($3::numeric,0),COALESCE($4::numeric,0),$5::timestamptz,$5::timestamptz)
+         ON CONFLICT (tenant_id, ingredient_id, location_id) DO UPDATE SET
+           stock_base = COALESCE($3::numeric, ingredient_location_stock.stock_base),
+           min_stock_base = COALESCE($4::numeric, ingredient_location_stock.min_stock_base),
+           updated_at = $5::timestamptz`,
+        [ingredientId, loc, patch.stockBase ?? null, patch.minStockBase ?? null, updatedAt],
+      );
+      // Totales exactos en ingredients (SUM de NUMERIC, sin float).
+      await this.q(
+        `UPDATE ingredients SET
+           stock_base = (SELECT COALESCE(SUM(stock_base),0) FROM ingredient_location_stock
+                          WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid),
+           min_stock_base = (SELECT COALESCE(SUM(min_stock_base),0) FROM ingredient_location_stock
+                          WHERE tenant_id = brandium_current_tenant() AND ingredient_id = $1::uuid),
+           updated_at = $2::timestamptz
+         WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`,
+        [ingredientId, updatedAt],
+      );
+      return true;
+    });
+  }
+
+  async setLocationStock(ingredientId: string, locationId: string | null, stockBase: string, updatedAt: string): Promise<boolean> {
+    return this.upsertLocationStock(ingredientId, locationId, { stockBase }, updatedAt);
+  }
+
+  async setLocationMinStock(ingredientId: string, locationId: string | null, minStockBase: string, updatedAt: string): Promise<boolean> {
+    return this.upsertLocationStock(ingredientId, locationId, { minStockBase }, updatedAt);
+  }
 
   async setIngredientStock(id: string, stockBase: string, updatedAt: string): Promise<boolean> {
-    if (!isUuid(id)) return false;
-    return (await this.q('UPDATE ingredients SET stock_base = $1::numeric, updated_at = $2::timestamptz WHERE id = $3::uuid AND tenant_id = brandium_current_tenant() RETURNING id', [stockBase, updatedAt, id])).length > 0;
+    return this.setLocationStock(id, null, stockBase, updatedAt);
   }
 
   async ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }> {

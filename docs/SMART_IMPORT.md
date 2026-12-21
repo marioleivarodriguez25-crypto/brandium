@@ -31,7 +31,7 @@ plantilla descargable en CSV y XLSX. Nada se inserta sin revisión del usuario.
 | Recetas | Recetas de Kitchen | Una fila por línea de ingrediente, agrupadas por plato; cabecera repetida debe coincidir |
 | Productos | Catálogo carta/TPV | Nombre tal como aparece en carta/TPV, precio con IVA, IVA y receta vinculada opcional; al vincular se sincroniza la correspondencia de Brandium Sales |
 | Precios de compra | Precio vigente + histórico | Solo ingredientes existentes; fecha efectiva opcional no futura |
-| Stock inicial | Movimientos de inventario | Modo fijar (corrección) o sumar (ajuste); stock mínimo opcional |
+| Stock inicial | Movimientos de inventario | Modo fijar (corrección) o sumar (ajuste); mínimo opcional **por local**; columna «local» opcional por fila (vacío = principal; el mismo ingrediente puede venir una vez por local) |
 | Ventas históricas | Ventas de Brandium Sales | Reutiliza parser, anti-duplicados, pendientes, mapeos TPV→receta y coste histórico de Sales |
 
 Duplicados: en proveedores, ingredientes, recetas y productos el usuario elige

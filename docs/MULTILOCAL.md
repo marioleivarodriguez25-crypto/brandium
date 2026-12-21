@@ -76,6 +76,40 @@ no lo convierte en contratable por sí solo.
 - Grupo sigue sin ser comprable por defecto (`purchasable: false`):
   activarlo con `BILLING_GRUPO_PURCHASABLE=1` es decisión de Mario.
 
+## Existencias por local
+
+- Tabla `ingredient_location_stock`: una fila por (empresa, ingrediente,
+  local) con existencias y **mínimo por local** en unidad base, decimales
+  exactos (PostgreSQL `0013_stock_por_local.sql` con RLS + FORCE y FK
+  compuestas a ingrediente y local; SQLite v15; demo en memoria).
+- Migración sin pérdida: las existencias y el mínimo que vivían en el
+  ingrediente pasan al local principal. `ingredients.stock_base` y
+  `min_stock_base` quedan como totales exactos (suma de locales)
+  resincronizados en cada escritura; la fuente por local es la tabla nueva.
+- **Criterio de mínimo: por local.** Cada local alerta con su propio
+  mínimo; un local sin fila tiene 0 existencias y sin mínimo. Un local
+  solo alerta si está «seguido» para ese ingrediente (tiene mínimo,
+  existencias o movimientos allí): no se marca agotado en un local donde
+  nunca hubo ese ingrediente. Excepción histórica: si no está seguido en
+  ningún local, el principal sí avisa (ingrediente recién creado). Los contadores de stock bajo/agotado cuentan
+  alertas ingrediente×local.
+- Compras recibidas y anulaciones mueven el stock del local de la compra;
+  movimientos manuales y mínimo aceptan `locationId` (sin él, principal).
+  El negativo se juzga en ese local: stock en otro no lo cubre. El valor
+  negativo autorizado vale 0 en su local y no resta el de otros.
+- Importación Inteligente (stock inicial): columna «local» opcional por
+  fila, por nombre; vacío = principal. El mismo ingrediente puede venir
+  en varias filas, una por local; revertir genera el contramovimiento en
+  el mismo local.
+- API: `GET /api/inventory?locationId=` (sin él, todos con totales y
+  desglose por local en cada fila; local desconocido → 400).
+  `PUT /api/ingredients/:id/min-stock` acepta `locationId`.
+- UI de Inventario: selector de local («Todos los locales» + activos,
+  sincronizado con el global), desglose bajo cada cantidad en la vista de
+  todos, formulario de movimiento y editor de mínimo con local, e
+  historial con columna de local. Panel, notificaciones y Brandium AI
+  alertan por ingrediente y local.
+
 ## Comparativa entre locales
 
 `GET /api/locations/comparison?from=YYYY-MM-DD&to=YYYY-MM-DD` (por defecto,
@@ -112,9 +146,11 @@ repartos ni estimaciones inventadas:
 
 ## Límites conocidos
 
-- Stock e inventario son por ingrediente compartido: los movimientos
-  llevan local, pero no hay existencias separadas por local.
-- La Importación Inteligente asigna al principal (sin selector propio).
-- Informes programados e informes CSV/PDF no filtran por local todavía.
+- No hay traspasos entre locales como operación propia: se registra una
+  salida en un local y una entrada/ajuste en el otro (queda trazado).
+- La Importación Inteligente de ventas sigue yendo al principal (el stock
+  inicial sí acepta local por fila).
+- Informes programados e informes CSV/PDF no filtran por local todavía
+  (el informe de inventario muestra totales con desglose por local).
 - La comparativa no reparte costes comunes: cada local muestra solo lo
   registrado en él.

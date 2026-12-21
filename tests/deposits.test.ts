@@ -45,7 +45,7 @@ const rent = {
 };
 
 test('entitlement: fianzas disponibles en Profesional y Grupo, no en Esencial', () => {
-  assert.equal(SCHEMA_VERSION, 14);
+  assert.equal(SCHEMA_VERSION, 15);
   assert.deepEqual(
     [PLANS.esencial.entitlements.deposits, PLANS.profesional.entitlements.deposits, PLANS.grupo.entitlements.deposits]
       .map((e) => [e.included, e.available]),

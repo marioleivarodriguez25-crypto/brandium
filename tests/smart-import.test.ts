@@ -138,7 +138,7 @@ function makeXlsx(headers: string[], rows: string[][]): Uint8Array {
 }
 
 test('esquema v11, entitlement disponible y OCR sigue sin venderse como terminado', () => {
-  assert.equal(SCHEMA_VERSION, 14);
+  assert.equal(SCHEMA_VERSION, 15);
   for (const plan of Object.values(PLANS)) {
     assert.equal(plan.entitlements.smartImport.included, true);
     assert.equal(plan.entitlements.smartImport.available, true);
@@ -172,7 +172,7 @@ test('migración SQLite v10→v11 con copia previa y datos intactos', async () =
       PRAGMA user_version = 10;`);
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 14);
+    assert.equal(upgraded.schemaVersion(), 15);
     assert.ok(readdirSync(dir).some((f) => f.includes('.pre-v11-') && f.endsWith('.bak')));
     await inTenant(async () => {
       assert.equal((await upgraded.listIngredients()).length, 1);
@@ -681,7 +681,7 @@ test('memoria demo: importación y aislamiento por empresa', async () => {
     assert.equal((await repo.listSuppliers()).length, 0);
     assert.equal((await repo.listImportJobs()).length, 0);
   }, TENANT_B);
-  assert.equal(repo.schemaVersion(), 14);
+  assert.equal(repo.schemaVersion(), 15);
 });
 
 test('HTTP importación: sesión, plantilla, preview/confirm y factura sin OCR', async () => {

@@ -21,7 +21,8 @@ import { SqliteRepository } from './sqlite.ts';
 
 const TABLES = [
   'tenants', 'users', 'memberships', 'invitations',
-  'suppliers', 'ingredients', 'recipes', 'recipe_lines',
+  'locations',
+  'suppliers', 'ingredients', 'ingredient_location_stock', 'recipes', 'recipe_lines',
   'purchases', 'purchase_lines', 'ingredient_price_history',
   'inventory_movements', 'finance_entries', 'settings', 'audit_log',
   'sales_records', 'sales_product_mappings', 'sales_history',

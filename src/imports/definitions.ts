@@ -185,7 +185,7 @@ export const SMART_IMPORT_DEFINITIONS: Record<SmartImportKind, SmartImportDefini
   'initial-stock': {
     kind: 'initial-stock',
     label: 'Stock inicial',
-    description: 'Existencias de partida por ingrediente, con stock mínimo opcional y movimiento trazable.',
+    description: 'Existencias de partida por ingrediente y local (vacío = principal), con mínimo por local opcional y movimiento trazable.',
     setupOrder: 7,
     fields: [
       f('ingredientName', 'Ingrediente', 'ingrediente', true, 'text', ['ingrediente', 'producto', 'nombre', 'ingredient']),
@@ -197,13 +197,17 @@ export const SMART_IMPORT_DEFINITIONS: Record<SmartImportKind, SmartImportDefini
       ]),
       f('minStock', 'Stock mínimo', 'stock_minimo', false, 'decimal', ['stock minimo', 'minimo', 'min stock']),
       f('minStockUnit', 'Unidad del mínimo', 'unidad_stock_minimo', false, 'unit', ['unidad stock minimo', 'unidad minimo'], 'Vacío = misma unidad que la cantidad.', unitOptions),
+      f('locationName', 'Local', 'local', false, 'text', ['local', 'location', 'almacen', 'establecimiento'], 'Vacío = local principal. El stock y el mínimo son de ese local.'),
       f('reason', 'Motivo', 'motivo', false, 'text', ['motivo', 'observaciones', 'notas', 'reason']),
     ],
     example: {
       ingredientName: 'Tomate', quantity: '12', unit: 'kg', mode: 'set',
-      minStock: '3', minStockUnit: 'kg', reason: 'Inventario inicial',
+      minStock: '3', minStockUnit: 'kg', locationName: '', reason: 'Inventario inicial',
     },
-    notes: ['Cada ajuste genera un movimiento de inventario; revertir la importación genera el movimiento contrario.'],
+    notes: [
+      'Cada ajuste genera un movimiento de inventario en su local; revertir la importación genera el movimiento contrario en el mismo local.',
+      'Sin columna «local», el stock inicial va al local principal. El mismo ingrediente puede venir en varias filas, una por local.',
+    ],
   },
   sales: {
     kind: 'sales',

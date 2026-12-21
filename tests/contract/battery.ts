@@ -153,7 +153,35 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       if (caps.dbChecks) await rejects(r.addMovement(f.movement(i.id, { type: 'robo' as never })), /CHECK|constraint/i);
     });
 
-    test('compras: líneas, estados, claves únicas y documento duplicado (ignora anuladas)', async () => {
+    test('existencias por local: filas separadas, totales exactos y mínimo por local', async () => {
+    const i = f.ingredient(); await r.createIngredient(i);
+    const primary = await primaryId();
+    const otherId = f.uuid();
+    await r.createLocation({
+      id: otherId, tenantId: DEFAULT_TENANT_ID, name: 'Local contrato stock', address: null,
+      isPrimary: false, active: true, createdAt: '2026-03-02T00:00:00.000Z', updatedAt: '2026-03-02T00:00:00.000Z',
+    });
+    assert.equal(await r.setLocationStock(i.id, null, '1000.5', '2026-03-02T00:00:00.000Z'), true);
+    assert.equal(await r.setLocationStock(i.id, otherId, '250.25', '2026-03-02T00:00:00.000Z'), true);
+    assert.equal(await r.setLocationMinStock(i.id, null, '100', '2026-03-02T00:00:00.000Z'), true);
+    assert.equal(await r.setLocationMinStock(i.id, otherId, '300', '2026-03-02T00:00:00.000Z'), true);
+    const ing = await r.getIngredient(i.id);
+    assert.equal(ing!.stockBase, '1250.75', 'total exacto = suma de locales');
+    assert.equal(ing!.minStockBase, '400', 'mínimo total = suma de mínimos por local');
+    assert.equal((await r.getLocationStock(i.id, null))!.locationId, primary);
+    assert.equal((await r.getLocationStock(i.id, otherId))!.stockBase, '250.25');
+    assert.equal((await r.listLocationStock({ ingredientId: i.id })).length, 2);
+    assert.equal((await r.listLocationStock({ locationId: otherId })).filter((x) => x.ingredientId === i.id).length, 1);
+    // Local o ingrediente inexistentes en la empresa: false, sin crear nada.
+    assert.equal(await r.setLocationStock(i.id, f.uuid(), '1', '2026-03-02T00:00:00.000Z'), false);
+    assert.equal(await r.setLocationStock(f.uuid(), otherId, '1', '2026-03-02T00:00:00.000Z'), false);
+    assert.equal((await r.getIngredient(i.id))!.stockBase, '1250.75');
+    // Borrar el ingrediente borra sus filas de stock (cascada).
+    assert.equal(await r.deleteIngredient(i.id), true);
+    assert.deepEqual(await r.listLocationStock({ ingredientId: i.id }), []);
+  });
+
+  test('compras: líneas, estados, claves únicas y documento duplicado (ignora anuladas)', async () => {
       const s = f.supplier(); const i = f.ingredient();
       await r.createSupplier(s); await r.createIngredient(i);
       const p = f.purchase(s.id, i.id, { documentNumber: 'FAC-001', idempotencyKey: 'pk-1', locationId: await primaryId() });

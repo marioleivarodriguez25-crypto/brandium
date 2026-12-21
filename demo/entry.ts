@@ -89,7 +89,7 @@ const privacy = new PrivacyService({
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
 const sales = new SalesService({ sales: repo, locations: repo, repo, kitchen });
 const smartImport = new SmartImportService({
-  repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
+  repo, locations: repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
 });
 // Demo: sin proveedor de correo real; los informes programados quedan para descargar.
 const scheduledReports = new ScheduledReportsService({ store: repo, reports, mailer: new UnconfiguredMailer({ log: () => {} }) });

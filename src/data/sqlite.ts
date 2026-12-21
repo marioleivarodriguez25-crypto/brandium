@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import type {
-  FinanceEntry, Ingredient, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
+  FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
   Recipe, RecipeLine, Supplier,
 } from '../shared/types.ts';
 import type { UnitCode } from '../shared/engine/units.ts';
@@ -29,6 +29,7 @@ import type { SmartImportKind } from '../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../deposits/store.ts';
 import type { LocationRecord, LocationsStore } from '../locations/store.ts';
+import { Decimal } from '../shared/engine/decimal.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -37,7 +38,7 @@ import type { LocationRecord, LocationsStore } from '../locations/store.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -728,6 +729,28 @@ CREATE TABLE IF NOT EXISTS locations (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_locations_one_primary ON locations(tenant_id) WHERE is_primary = 1;
 CREATE INDEX IF NOT EXISTS idx_locations_tenant_active ON locations(tenant_id, active, is_primary);
 `;
+/** Migración v15 (stock por local): existencias y mínimo por
+ *  (empresa, ingrediente, local) como TEXTO decimal exacto. El mínimo es
+ *  por local; ingredients.stock_base/min_stock_base quedan como totales
+ *  exactos resincronizados. Sin RLS en SQLite: aislamiento por tenant_id
+ *  y FK compuestas. En PostgreSQL manda 0013 con RLS + FORCE. */
+const MIGRATION_V15_TABLES = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ingredients_tenant_id ON ingredients(tenant_id, id);
+CREATE TABLE IF NOT EXISTS ingredient_location_stock (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  ingredient_id TEXT NOT NULL,
+  location_id TEXT NOT NULL,
+  stock_base TEXT NOT NULL DEFAULT '0',
+  min_stock_base TEXT NOT NULL DEFAULT '0',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, ingredient_id, location_id),
+  FOREIGN KEY (tenant_id, ingredient_id) REFERENCES ingredients(tenant_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (tenant_id, location_id) REFERENCES locations(tenant_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_ingredient_location_stock_tenant_location
+  ON ingredient_location_stock(tenant_id, location_id);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -991,6 +1014,38 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         throw err;
       }
     }
+    if (version < 15) {
+      if (version >= 1) this.backupBeforeMigration(path, 15);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV15();
+        this.db.exec('PRAGMA user_version = 15');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  /** v15 stock por local: existencias y mínimo históricos al principal, sin pérdida. */
+  private migrateV15(): void {
+    this.db.exec(MIGRATION_V15_TABLES);
+    const now = new Date().toISOString();
+    const tenants = this.db.prepare('SELECT id, name FROM tenants').all() as Row[];
+    const insertLoc = this.db.prepare(
+      `INSERT OR IGNORE INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,NULL,1,1,?,?)`);
+    for (const t of tenants) {
+      const has = this.db.prepare('SELECT id FROM locations WHERE tenant_id = ? AND is_primary = 1').get(t.id as string);
+      if (!has) insertLoc.run(randomUUID(), t.id as string, (t.name as string) || 'Local principal', now, now);
+    }
+    this.db.exec(
+      `INSERT OR IGNORE INTO ingredient_location_stock
+         (tenant_id, ingredient_id, location_id, stock_base, min_stock_base, created_at, updated_at)
+       SELECT i.tenant_id, i.id, l.id, i.stock_base, i.min_stock_base, i.created_at, i.updated_at
+         FROM ingredients i
+         JOIN locations l ON l.tenant_id = i.tenant_id AND l.is_primary = 1`);
   }
 
   /** v14 multilocal: local principal por empresa e histórico asignado a él. */
@@ -2351,18 +2406,27 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.stockBase, i.minStockBase, i.isDemo ? 1 : 0,
         i.createdAt, i.updatedAt,
       );
+    // Stock por local: las existencias/mínimo de partida viven en el principal.
+    const primary = this.ensurePrimaryLocationId(i.createdAt);
+    if (primary) {
+      this.db.prepare(
+        `INSERT OR IGNORE INTO ingredient_location_stock
+           (tenant_id, ingredient_id, location_id, stock_base, min_stock_base, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?)`,
+      ).run(this.tid(), i.id, primary, i.stockBase, i.minStockBase, i.createdAt, i.updatedAt);
+    }
   }
 
   async updateIngredient(i: Ingredient): Promise<boolean> {
     const res = this.db
       .prepare(
         `UPDATE ingredients SET name=?, category=?, supplier=?, supplier_id=?, purchase_price=?, purchase_quantity=?,
-           purchase_unit=?, consumption_unit=?, waste_pct=?, price_updated_at=?, min_stock_base=?, is_demo=?, updated_at=?
+           purchase_unit=?, consumption_unit=?, waste_pct=?, price_updated_at=?, is_demo=?, updated_at=?
          WHERE id=? AND tenant_id=?`,
       )
       .run(
         i.name, i.category, i.supplier, i.supplierId, i.purchasePrice, i.purchaseQuantity, i.purchaseUnit,
-        i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.minStockBase, i.isDemo ? 1 : 0, i.updatedAt, i.id, this.tid(),
+        i.consumptionUnit, i.wastePct, i.priceUpdatedAt, i.isDemo ? 1 : 0, i.updatedAt, i.id, this.tid(),
       );
     return Number(res.changes) > 0;
   }
@@ -2523,11 +2587,96 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     });
   }
 
-  // ───── Existencias ─────
+  // ───── Existencias por local ─────
+
+  /** Principal de la empresa activa, creándolo si la empresa existe y aún no lo tiene. */
+  private ensurePrimaryLocationId(stamp = new Date().toISOString()): string | null {
+    const existing = this.primaryLocationId();
+    if (existing) return existing;
+    const tenant = this.db.prepare('SELECT id, name FROM tenants WHERE id = ?').get(this.tid()) as Row | undefined;
+    if (!tenant) return null;
+    const id = randomUUID();
+    this.db.prepare(
+      `INSERT OR IGNORE INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,NULL,1,1,?,?)`,
+    ).run(id, this.tid(), (tenant.name as string) || 'Local principal', stamp, stamp);
+    return this.primaryLocationId();
+  }
+
+  /** Totales exactos del ingrediente = suma por locales (Decimal, nunca REAL). */
+  private syncIngredientTotals(ingredientId: string, updatedAt: string): void {
+    const rows = this.db.prepare(
+      'SELECT stock_base, min_stock_base FROM ingredient_location_stock WHERE tenant_id = ? AND ingredient_id = ?',
+    ).all(this.tid(), ingredientId) as Row[];
+    const stock = Decimal.sum(rows.map((r) => Decimal.parse(r.stock_base as string)));
+    const min = Decimal.sum(rows.map((r) => Decimal.parse(r.min_stock_base as string)));
+    this.db.prepare('UPDATE ingredients SET stock_base = ?, min_stock_base = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .run(stock.toString(), min.toString(), updatedAt, ingredientId, this.tid());
+  }
+
+  private static toLocationStock(r: Row): IngredientLocationStock {
+    return {
+      ingredientId: r.ingredient_id as string, locationId: r.location_id as string,
+      stockBase: r.stock_base as string, minStockBase: r.min_stock_base as string,
+      updatedAt: r.updated_at as string,
+    };
+  }
+
+  async listLocationStock(filter: { ingredientId?: string; locationId?: string } = {}): Promise<IngredientLocationStock[]> {
+    const where = ['tenant_id = ?'];
+    const args: string[] = [this.tid()];
+    if (filter.ingredientId) { where.push('ingredient_id = ?'); args.push(filter.ingredientId); }
+    if (filter.locationId) { where.push('location_id = ?'); args.push(filter.locationId); }
+    const rows = this.db.prepare(
+      `SELECT * FROM ingredient_location_stock WHERE ${where.join(' AND ')} ORDER BY ingredient_id, location_id`,
+    ).all(...args) as Row[];
+    return rows.map(SqliteRepository.toLocationStock);
+  }
+
+  async getLocationStock(ingredientId: string, locationId: string | null): Promise<IngredientLocationStock | null> {
+    const loc = locationId ?? this.primaryLocationId();
+    if (!loc) return null;
+    const r = this.db.prepare(
+      'SELECT * FROM ingredient_location_stock WHERE tenant_id = ? AND ingredient_id = ? AND location_id = ?',
+    ).get(this.tid(), ingredientId, loc) as Row | undefined;
+    return r ? SqliteRepository.toLocationStock(r) : null;
+  }
+
+  private upsertLocationStock(
+    ingredientId: string, locationId: string | null,
+    patch: { stockBase?: string; minStockBase?: string }, updatedAt: string,
+  ): boolean {
+    const ing = this.db.prepare('SELECT id FROM ingredients WHERE id = ? AND tenant_id = ?').get(ingredientId, this.tid());
+    if (!ing) return false;
+    const loc = locationId ?? this.ensurePrimaryLocationId(updatedAt);
+    if (!loc) return false;
+    const locRow = this.db.prepare('SELECT id FROM locations WHERE id = ? AND tenant_id = ?').get(loc, this.tid());
+    if (!locRow) return false;
+    const current = this.db.prepare(
+      'SELECT stock_base, min_stock_base FROM ingredient_location_stock WHERE tenant_id = ? AND ingredient_id = ? AND location_id = ?',
+    ).get(this.tid(), ingredientId, loc) as Row | undefined;
+    const stockBase = patch.stockBase ?? (current?.stock_base as string | undefined) ?? '0';
+    const minStockBase = patch.minStockBase ?? (current?.min_stock_base as string | undefined) ?? '0';
+    this.db.prepare(
+      `INSERT INTO ingredient_location_stock (tenant_id, ingredient_id, location_id, stock_base, min_stock_base, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(tenant_id, ingredient_id, location_id)
+       DO UPDATE SET stock_base = excluded.stock_base, min_stock_base = excluded.min_stock_base, updated_at = excluded.updated_at`,
+    ).run(this.tid(), ingredientId, loc, stockBase, minStockBase, updatedAt, updatedAt);
+    this.syncIngredientTotals(ingredientId, updatedAt);
+    return true;
+  }
+
+  async setLocationStock(ingredientId: string, locationId: string | null, stockBase: string, updatedAt: string): Promise<boolean> {
+    return this.upsertLocationStock(ingredientId, locationId, { stockBase }, updatedAt);
+  }
+
+  async setLocationMinStock(ingredientId: string, locationId: string | null, minStockBase: string, updatedAt: string): Promise<boolean> {
+    return this.upsertLocationStock(ingredientId, locationId, { minStockBase }, updatedAt);
+  }
 
   async setIngredientStock(id: string, stockBase: string, updatedAt: string): Promise<boolean> {
-    const res = this.db.prepare('UPDATE ingredients SET stock_base = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').run(stockBase, updatedAt, id, this.tid());
-    return Number(res.changes) > 0;
+    return this.setLocationStock(id, null, stockBase, updatedAt);
   }
 
   async ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }> {

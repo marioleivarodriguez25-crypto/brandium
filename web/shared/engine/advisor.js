@@ -84,7 +84,7 @@ export function buildInsights(input) {
             area: 'inventory',
             title: out0.length === 1 ? `${out0[0].name} está agotado` : `${out0.length} ingredientes agotados`,
             detail: `Sin existencias: ${names(out0.map((s) => s.name))}. Si los usas en tus platos, hay que reponerlos.`,
-            facts: out0.slice(0, 3).map((s) => ({ label: s.name, value: `${fmtNum(s.stock)} ${s.unit}`, basis: 'real' })),
+            facts: out0.slice(0, 3).map((s) => ({ label: s.locationName ? `${s.name} (${s.locationName})` : s.name, value: `${fmtNum(s.stock)} ${s.unit}`, basis: 'real' })),
             action: { label: 'Ver inventario', href: '#/inventory' },
         });
     }
@@ -95,7 +95,7 @@ export function buildInsights(input) {
             area: 'inventory',
             title: low.length === 1 ? `${low[0].name} tiene stock bajo` : `${low.length} ingredientes con stock bajo`,
             detail: `Han llegado a su stock mínimo: ${names(low.map((s) => s.name))}.`,
-            facts: low.slice(0, 3).map((s) => ({ label: s.name, value: `${fmtNum(s.stock)} ${s.unit} (mínimo ${fmtNum(s.minStock)})`, basis: 'real' })),
+            facts: low.slice(0, 3).map((s) => ({ label: s.locationName ? `${s.name} (${s.locationName})` : s.name, value: `${fmtNum(s.stock)} ${s.unit} (mínimo ${fmtNum(s.minStock)})`, basis: 'real' })),
             action: { label: 'Ver inventario', href: '#/inventory' },
         });
     }
@@ -381,8 +381,8 @@ export function answerQuestion(question, input) {
             }
             return {
                 understood: true, intent, title: `Hay que reponer ${need.length} ${need.length === 1 ? 'ingrediente' : 'ingredientes'}`,
-                paragraphs: [need.map((s) => `${s.name} (${s.status === 'out' ? 'agotado' : `${fmtNum(s.stock)} ${s.unit}, mínimo ${fmtNum(s.minStock)}`})`).join(' · ')],
-                facts: need.slice(0, 6).map((s) => ({ label: s.name, value: `${fmtNum(s.stock)} ${s.unit}`, basis: 'real' })),
+                paragraphs: [need.map((s) => `${s.name}${s.locationName ? ` en ${s.locationName}` : ''} (${s.status === 'out' ? 'agotado' : `${fmtNum(s.stock)} ${s.unit}, mínimo ${fmtNum(s.minStock)}`})`).join(' · ')],
+                facts: need.slice(0, 6).map((s) => ({ label: s.locationName ? `${s.name} (${s.locationName})` : s.name, value: `${fmtNum(s.stock)} ${s.unit}`, basis: 'real' })),
                 action: { label: 'Ver inventario', href: '#/inventory' },
             };
         }

@@ -55,7 +55,7 @@ function setup() {
 }
 
 test('entitlement: multilocal y comparativa disponibles solo en Grupo; Grupo no comprable por defecto', () => {
-  assert.equal(SCHEMA_VERSION, 14);
+  assert.equal(SCHEMA_VERSION, 15);
   for (const key of ['multiLocation', 'locationComparison'] as const) {
     assert.deepEqual(
       [PLANS.esencial, PLANS.profesional, PLANS.grupo].map((p) => [p.entitlements[key].included, p.entitlements[key].available]),
@@ -184,12 +184,18 @@ test('asignación y filtros: ventas, compras, inventario, finanzas y fianzas por
     const movesPlaya = must(await c.purchasing.listMovements(ingredient.id, 200, playa.id));
     assert.equal(movesPlaya.length, 1);
     assert.equal(movesPlaya[0]!.locationId, playa.id);
-    // Movimiento manual en Centro.
-    const manual = must(await c.purchasing.registerMovement(ingredient.id, {
+    // Stock por local: en Centro no hay salmón (la compra fue a Playa), así
+    // que una merma allí dejaría negativo ese local y se bloquea (409).
+    failed(await c.purchasing.registerMovement(ingredient.id, {
       type: 'waste', quantity: '0.5', unit: 'kg', reason: 'Merma', locationId: centro.id,
+    }), 409);
+    const manual = must(await c.purchasing.registerMovement(ingredient.id, {
+      type: 'waste', quantity: '0.5', unit: 'kg', reason: 'Merma', locationId: playa.id,
     }));
-    assert.equal(manual.movement.locationId, centro.id);
-    assert.equal((await c.purchasing.recentMovements(50, playa.id)).length, 1);
+    assert.equal(manual.movement.locationId, playa.id);
+    assert.equal(manual.row.stock, '9.5');
+    assert.equal((await c.purchasing.recentMovements(50, playa.id)).length, 2);
+    assert.equal((await c.purchasing.recentMovements(50, centro.id)).length, 0);
 
     // Finanzas y fianzas.
     const entry = must(await c.finance.createEntry({
@@ -390,7 +396,7 @@ test('migración SQLite v13→v14: histórico asignado al principal, datos intac
       DROP TABLE locations; PRAGMA user_version = 13;`);
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 14);
+    assert.equal(upgraded.schemaVersion(), 15);
     await inTenant(async () => {
       const locations = await upgraded.listLocations();
       assert.equal(locations.length, 1);
