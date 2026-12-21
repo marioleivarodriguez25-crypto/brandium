@@ -211,9 +211,11 @@ export class ExperienceService {
     }
     for (const a of extras.inventory.attention.slice(0, 10)) {
       notes.push(this.note(
-        `stock:${a.ingredientId}:${a.stock}`, 'inventory', a.status === 'out' ? 'bad' : 'warn',
+        `stock:${a.ingredientId}:${a.locationId ?? ''}:${a.stock}`, 'inventory', a.status === 'out' ? 'bad' : 'warn',
         a.status === 'out' ? `Sin existencias: ${a.name}` : `Stock bajo: ${a.name}`,
-        a.status === 'out' ? 'Este ingrediente está agotado.' : 'Está en su stock mínimo o por debajo.',
+        a.status === 'out'
+          ? `Este ingrediente está agotado${a.locationName ? ` en ${a.locationName}` : ''}.`
+          : `Está en su stock mínimo o por debajo${a.locationName ? ` en ${a.locationName}` : ''}.`,
         '#/inventory',
       ));
     }

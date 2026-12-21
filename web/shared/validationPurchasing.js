@@ -198,7 +198,8 @@ export function validateMinStockInput(input, inventoryUnit) {
         errors.unit = 'La unidad debe ser del mismo tipo que la del ingrediente';
     if (Object.keys(errors).length > 0 || !u)
         return { ok: false, errors };
-    return { ok: true, value: { minStock, unit: u } };
+    const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+    return { ok: true, value: { minStock, unit: u, locationId } };
 }
 export function validateVoidInput(input) {
     const errors = {};

@@ -1,5 +1,5 @@
 import type {
-  FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
+  FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
 } from '../src/shared/types.ts';
 import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
@@ -23,6 +23,7 @@ import type { SmartImportKind } from '../src/imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../src/reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../src/deposits/store.ts';
 import type { LocationRecord, LocationsStore } from '../src/locations/store.ts';
+import { Decimal } from '../src/shared/engine/decimal.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -63,6 +64,7 @@ interface State {
   reportRuns: ReportRunRecord[];
   deposits: DepositRecord[];
   locations: LocationRecord[];
+  locationStock: IngredientLocationStock[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -84,7 +86,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [], locations: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [], locations: [], locationStock: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -180,12 +182,17 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async createIngredient(i: Ingredient) {
     if (i.supplierId && !this.s.suppliers.some((x) => x.id === i.supplierId)) throw new Error('FOREIGN KEY constraint failed');
     this.s.ingredients.push(clone(i));
+    // Stock por local: las existencias/mínimo de partida viven en el principal.
+    this.s.locationStock.push({
+      ingredientId: i.id, locationId: this.primaryLocation().id,
+      stockBase: i.stockBase, minStockBase: i.minStockBase, updatedAt: i.updatedAt,
+    });
   }
   async updateIngredient(i: Ingredient) {
     const idx = this.s.ingredients.findIndex((x) => x.id === i.id);
     if (idx < 0) return false;
-    const stock = this.s.ingredients[idx]!.stockBase; // el stock solo lo cambia el libro de movimientos
-    this.s.ingredients[idx] = { ...clone(i), stockBase: stock };
+    const prev = this.s.ingredients[idx]!; // stock y mínimo solo cambian por local (movimientos/mínimo)
+    this.s.ingredients[idx] = { ...clone(i), stockBase: prev.stockBase, minStockBase: prev.minStockBase };
     return true;
   }
   async deleteIngredient(id: string) {
@@ -194,6 +201,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
       || this.s.movements.some((m) => m.ingredientId === id)) throw new Error('FOREIGN KEY constraint failed');
     const n = this.s.ingredients.length;
     this.s.ingredients = this.s.ingredients.filter((x) => x.id !== id);
+    this.s.locationStock = this.s.locationStock.filter((x) => x.ingredientId !== id);
     this.s.history = this.s.history.filter((h) => h.ingredientId !== id);
     return this.s.ingredients.length < n;
   }
@@ -229,13 +237,51 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return true;
   }
 
-  // ───── Existencias ─────
-  async setIngredientStock(id: string, stockBase: string, updatedAt: string) {
-    const i = this.s.ingredients.find((x) => x.id === id);
-    if (!i) return false;
-    i.stockBase = stockBase;
+  // ───── Existencias por local ─────
+  private syncIngredientTotals(ingredientId: string, updatedAt: string): void {
+    const i = this.s.ingredients.find((x) => x.id === ingredientId);
+    if (!i) return;
+    const rows = this.s.locationStock.filter((x) => x.ingredientId === ingredientId);
+    i.stockBase = Decimal.sum(rows.map((r) => Decimal.parse(r.stockBase))).toString();
+    i.minStockBase = Decimal.sum(rows.map((r) => Decimal.parse(r.minStockBase))).toString();
     i.updatedAt = updatedAt;
+  }
+  async listLocationStock(f: { ingredientId?: string; locationId?: string } = {}) {
+    return clone(this.s.locationStock.filter((x) =>
+      (!f.ingredientId || x.ingredientId === f.ingredientId)
+      && (!f.locationId || x.locationId === f.locationId)));
+  }
+  async getLocationStock(ingredientId: string, locationId: string | null) {
+    const loc = locationId ?? this.primaryLocation().id;
+    const x = this.s.locationStock.find((r) => r.ingredientId === ingredientId && r.locationId === loc);
+    return x ? clone(x) : null;
+  }
+  private upsertLocationStock(
+    ingredientId: string, locationId: string | null,
+    patch: { stockBase?: string; minStockBase?: string }, updatedAt: string,
+  ): boolean {
+    if (!this.s.ingredients.some((x) => x.id === ingredientId)) return false;
+    const loc = locationId ?? this.primaryLocation().id;
+    if (!this.s.locations.some((l) => l.id === loc)) return false;
+    let row = this.s.locationStock.find((r) => r.ingredientId === ingredientId && r.locationId === loc);
+    if (!row) {
+      row = { ingredientId, locationId: loc, stockBase: '0', minStockBase: '0', updatedAt };
+      this.s.locationStock.push(row);
+    }
+    if (patch.stockBase !== undefined) row.stockBase = patch.stockBase;
+    if (patch.minStockBase !== undefined) row.minStockBase = patch.minStockBase;
+    row.updatedAt = updatedAt;
+    this.syncIngredientTotals(ingredientId, updatedAt);
     return true;
+  }
+  async setLocationStock(ingredientId: string, locationId: string | null, stockBase: string, updatedAt: string) {
+    return this.upsertLocationStock(ingredientId, locationId, { stockBase }, updatedAt);
+  }
+  async setLocationMinStock(ingredientId: string, locationId: string | null, minStockBase: string, updatedAt: string) {
+    return this.upsertLocationStock(ingredientId, locationId, { minStockBase }, updatedAt);
+  }
+  async setIngredientStock(id: string, stockBase: string, updatedAt: string) {
+    return this.setLocationStock(id, null, stockBase, updatedAt);
   }
   async ingredientDependencies(id: string) {
     return {
@@ -354,6 +400,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
       const gone = new Set(this.s.ingredients.filter((i) => !keep.includes(i)).map((i) => i.id));
       this.s.ingredients = keep;
       this.s.history = this.s.history.filter((h) => !gone.has(h.ingredientId));
+      this.s.locationStock = this.s.locationStock.filter((x) => !gone.has(x.ingredientId));
       return { recipes: before - this.s.recipes.length, ingredients: removed };
     });
   }
@@ -884,6 +931,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 14; }
+  schemaVersion(): number { return 15; }
   close(): void { /* nada que cerrar */ }
 }

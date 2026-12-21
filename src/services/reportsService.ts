@@ -152,11 +152,15 @@ export class ReportsService {
 
   private async inventory(generatedAt: string): Promise<Report> {
     const inv = await this.deps.purchasing.inventory();
+    const multi = inv.locations.length > 1;
     const rows: ReportRow[] = inv.rows
       .slice()
       .sort((a, b) => a.name.localeCompare(b.name, 'es'))
       .map((r) => ({
         name: r.name, category: r.category, supplier: r.supplier, stock: r.stock, unit: r.unit, minStock: r.minStock,
+        ...(multi ? {
+          byLocation: r.locations.map((l) => `${l.locationName}: ${l.stock} ${r.unit}`).join(' · '),
+        } : {}),
         status: STOCK_LABEL[r.status], costPerUnit: r.costPerUnit, value: r.value,
       }));
     return {
@@ -171,6 +175,7 @@ export class ReportsService {
         { key: 'stock', label: 'Existencias', type: 'qty' },
         { key: 'unit', label: 'Unidad', type: 'text' },
         { key: 'minStock', label: 'Stock mínimo', type: 'qty' },
+        ...(multi ? [{ key: 'byLocation', label: 'Existencias por local', type: 'text' as const }] : []),
         { key: 'status', label: 'Estado', type: 'text' },
         { key: 'costPerUnit', label: 'Coste por unidad', type: 'money' },
         { key: 'value', label: 'Valor estimado', type: 'money' },
@@ -178,7 +183,8 @@ export class ReportsService {
       rows,
       totals: { name: 'Total', value: inv.summary.totalValue },
       notes: [
-        'Valorado al último precio de compra (sin IVA). Las existencias negativas autorizadas valen 0.',
+        'Valorado al último precio de compra (sin IVA). Las existencias negativas autorizadas valen 0 en su local.',
+        ...(multi ? ['Existencias y mínimo son el total de todos los locales; el mínimo que alerta es el de cada local.'] : []),
         ...(inv.summary.hasStockData ? [] : ['Ningún ingrediente tiene movimientos todavía: el valor 0 significa "sin datos", no "valor cero".']),
       ],
     };

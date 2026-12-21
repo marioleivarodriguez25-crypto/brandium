@@ -873,7 +873,14 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     }
   }
 
-  add('GET', '/api/inventory', async (c) => json(c, 200, await purchasing.inventory()));
+  add('GET', '/api/inventory', async (c) => {
+    const locationId = c.query.get('locationId') ?? undefined;
+    const inv = await purchasing.inventory(locationId || undefined);
+    if (locationId && !inv.locations.some((l) => l.id === locationId)) {
+      throw new HttpError(400, 'El local no existe en esta empresa');
+    }
+    json(c, 200, inv);
+  });
   add('GET', '/api/inventory/movements', async (c) => json(c, 200, await purchasing.recentMovements(50, c.query.get('locationId') ?? undefined)));
   add('GET', '/api/ingredients/:id/movements', async (c) => sendResult(c.res, await purchasing.listMovements(c.id, 200, c.query.get('locationId') ?? undefined)));
   add('POST', '/api/ingredients/:id/movements', async (c) => {

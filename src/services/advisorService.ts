@@ -144,7 +144,12 @@ export class AdvisorService {
         costPerServing: r.costPerServing, marginPct: r.current?.grossMarginPct ?? null, marginPerServing: r.current?.grossMarginPerServing ?? null,
       })),
       priceAlerts: dash.priceAlerts.map((a) => ({ name: a.name, changePct: a.changePct, recipes: a.recipes.map((r) => ({ name: r.name, costIncreasePerServing: r.costIncreasePerServing })) })),
-      stock: inv.rows.filter((r) => r.status !== 'ok' && r.movementCount > 0).map((r) => ({ name: r.name, status: r.status as 'low' | 'out', stock: r.stock, minStock: r.minStock, unit: r.unit })),
+      stock: inv.rows.flatMap((r) => r.locations
+        .filter((l) => l.tracked && l.status !== 'ok' && l.movementCount > 0)
+        .map((l) => ({
+          name: r.name, locationName: inv.locations.length > 1 ? l.locationName : null,
+          status: l.status as 'low' | 'out', stock: l.stock, minStock: l.minStock, unit: r.unit,
+        }))),
       untrackedStock: inv.rows.filter((r) => r.movementCount === 0).map((r) => r.name).sort((a, b) => a.localeCompare(b, 'es')),
       pending: pending.value.purchases.map((p) => ({ supplier: p.supplierName, date: p.date, total: p.totals.total, ageDays: ageDays(p.date) })),
       supplierGaps: gaps,

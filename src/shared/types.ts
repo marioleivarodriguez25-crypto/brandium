@@ -25,9 +25,16 @@ export interface Ingredient extends IngredientInput {
   supplierId: string | null;
   /** ISO 8601. Se actualiza cuando cambia el precio, la cantidad o la unidad de compra. */
   priceUpdatedAt: string;
-  /** Existencias en UNIDAD BASE (g, ml, ud). Solo cambian mediante movimientos de inventario. */
+  /**
+   * Existencias TOTALES en UNIDAD BASE (g, ml, ud): suma exacta de las
+   * existencias por local (ingredient_location_stock). Solo cambian
+   * mediante movimientos de inventario en un local concreto.
+   */
   stockBase: string;
-  /** Stock mínimo en unidad base. 0 = sin mínimo definido. */
+  /**
+   * Suma de los mínimos por local en unidad base (compatibilidad: el
+   * mínimo que manda para alertar es el de cada local). 0 = sin mínimos.
+   */
   minStockBase: string;
   isDemo: boolean;
   createdAt: string;
@@ -105,6 +112,32 @@ export interface InventoryMovement {
 
 export type StockStatusCode = 'ok' | 'low' | 'out';
 
+/** Existencias de un ingrediente en UN local (unidad base, texto decimal exacto). */
+export interface IngredientLocationStock {
+  ingredientId: string;
+  locationId: string;
+  stockBase: string;
+  /** Mínimo de ESTE local. 0 = sin mínimo en este local. */
+  minStockBase: string;
+  updatedAt: string;
+}
+
+/** Desglose de existencias de un ingrediente en un local, para la UI/API. */
+export interface InventoryLocationView {
+  locationId: string;
+  locationName: string;
+  isPrimary: boolean;
+  active: boolean;
+  stock: string;
+  minStock: string;
+  status: StockStatusCode;
+  /** True si este local tiene mínimo, existencias o movimientos: solo entonces alerta. */
+  tracked: boolean;
+  value: string;
+  movementCount: number;
+  lastMovementAt: string | null;
+}
+
 export interface InventoryRowView {
   ingredientId: string;
   name: string;
@@ -122,18 +155,34 @@ export interface InventoryRowView {
   value: string;
   movementCount: number;
   lastMovementAt: string | null;
+  /** Local de la vista (null = todos los locales, stock/minStock son totales). */
+  locationId: string | null;
+  locationName: string | null;
+  /** Desglose por local (siempre presente; en vista de un local, solo ese). */
+  locations: InventoryLocationView[];
 }
 
 export interface InventorySummary {
   itemCount: number;
   totalValue: string;
+  /** Alertas ingrediente×local en el ámbito de la vista (un ingrediente puede alertar en varios locales). */
   lowCount: number;
   outCount: number;
   /** False si ningún ingrediente tiene movimientos: el valor 0 significa "sin datos", no "valor cero". */
   hasStockData: boolean;
 }
 
+export interface InventoryView {
+  rows: InventoryRowView[];
+  summary: InventorySummary;
+  /** Local seleccionado (null = todos). */
+  locationId: string | null;
+  locationName: string | null;
+  locations: { id: string; name: string; isPrimary: boolean; active: boolean }[];
+}
+
 export interface MovementView extends InventoryMovement {
+  locationName: string | null;
   /** Cantidad con signo en la unidad de inventario del ingrediente. */
   quantityInUnit: string;
   stockAfterInUnit: string;
@@ -412,7 +461,7 @@ export interface RecipeView extends Omit<Recipe, 'lines'> {
 export interface InventoryDashboard {
   summary: InventorySummary;
   /** Ingredientes sin existencias o con stock bajo, los agotados primero. */
-  attention: { ingredientId: string; name: string; status: StockStatusCode; stock: string; minStock: string; unit: UnitCode }[];
+  attention: { ingredientId: string; name: string; status: StockStatusCode; stock: string; minStock: string; unit: UnitCode; locationId: string | null; locationName: string | null }[];
 }
 
 export interface PurchasingDashboard {

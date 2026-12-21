@@ -69,8 +69,8 @@ describe('multilocal en PostgreSQL real', { skip }, () => {
       `SELECT table_name, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND column_name = 'location_id' ORDER BY table_name`);
     assert.deepEqual(cols.rows.map((x) => [x.table_name, x.is_nullable]), [
-      ['deposits', 'NO'], ['finance_entries', 'NO'], ['inventory_movements', 'NO'],
-      ['purchases', 'NO'], ['sales_records', 'NO'],
+      ['deposits', 'NO'], ['finance_entries', 'NO'], ['ingredient_location_stock', 'NO'],
+      ['inventory_movements', 'NO'], ['purchases', 'NO'], ['sales_records', 'NO'],
     ]);
   });
 

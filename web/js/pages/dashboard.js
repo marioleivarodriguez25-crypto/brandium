@@ -303,15 +303,15 @@ function operationsPanels(d) {
   out.push(
     h('div', { class: 'grid grid-kpi' },
       kpi({ label: 'Valor del inventario', value: hasInv ? money(inv.summary.totalValue) : '—', note: hasInv ? 'Existencias × último precio de compra' : 'Se calcula al recibir compras' }),
-      kpi({ label: 'Stock bajo', value: hasInv ? String(inv.summary.lowCount) : '—', tone: hasInv && inv.summary.lowCount ? 'warn' : null, note: 'Ingredientes en su mínimo o por debajo' }),
-      kpi({ label: 'Sin existencias', value: hasInv ? String(inv.summary.outCount) : '—', tone: hasInv && inv.summary.outCount ? 'bad' : null, note: 'Ingredientes agotados' }),
+      kpi({ label: 'Stock bajo', value: hasInv ? String(inv.summary.lowCount) : '—', tone: hasInv && inv.summary.lowCount ? 'warn' : null, note: 'Alertas por ingrediente y local en su mínimo o por debajo' }),
+      kpi({ label: 'Sin existencias', value: hasInv ? String(inv.summary.outCount) : '—', tone: hasInv && inv.summary.outCount ? 'bad' : null, note: 'Alertas por ingrediente y local agotados' }),
       kpi({ label: 'Compras del mes', value: hasPur ? money(pur.monthNet) : '—', note: hasPur ? `${pur.monthCount} recibida${pur.monthCount === 1 ? '' : 's'} · ${money(pur.monthTotal)} con IVA` : 'Registra tu primera compra' }),
     ),
   );
   const attention = h('div', { class: 'panel' }, h('div', { class: 'panel-title' }, 'Ingredientes que requieren atención'), h('p', { class: 'panel-sub' }, 'Agotados o en su stock mínimo.'));
   if (!hasInv) attention.append(h('p', { class: 'muted' }, 'Aún no hay movimientos de inventario. Recibe una compra para empezar a controlar existencias.'), h('a', { class: 'btn btn-sm', href: '#/purchases/orders/new', style: 'margin-top:10px' }, 'Registrar una compra'));
   else if (inv.attention.length === 0) attention.append(h('p', { class: 'muted' }, 'Todo el inventario está por encima de su mínimo.'));
-  else attention.append(h('div', { class: 'alert-list' }, inv.attention.slice(0, 8).map((a) => h('a', { class: 'alert-item', href: '#/inventory' }, h('div', null, h('div', { class: 'alert-name' }, a.name), h('div', { class: 'alert-detail' }, `${qty(a.stock)} ${UNITS[a.unit].symbol}${Decimal.parse(a.minStock).isZero() ? '' : ` · mínimo ${qty(a.minStock)} ${UNITS[a.unit].symbol}`}`)), statusBadge(a.status)))));
+  else attention.append(h('div', { class: 'alert-list' }, inv.attention.slice(0, 8).map((a) => h('a', { class: 'alert-item', href: '#/inventory' }, h('div', null, h('div', { class: 'alert-name' }, a.name), h('div', { class: 'alert-detail' }, `${a.locationName ? `${a.locationName} · ` : ''}${qty(a.stock)} ${UNITS[a.unit].symbol}${Decimal.parse(a.minStock).isZero() ? '' : ` · mínimo ${qty(a.minStock)} ${UNITS[a.unit].symbol}`}`)), statusBadge(a.status)))));
   const spend = h('div', { class: 'panel' }, h('div', { class: 'panel-title' }, 'Gasto por proveedor'), h('p', { class: 'panel-sub' }, 'Compras recibidas del mes en curso, sin IVA.'));
   if (pur.bySupplier.length === 0) spend.append(h('p', { class: 'muted' }, 'Este mes no hay compras recibidas.'));
   else {

@@ -1,4 +1,4 @@
-import type { FinanceEntry, Ingredient, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier } from '../shared/types.ts';
+import type { FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier } from '../shared/types.ts';
 
 /**
  * Contrato de persistencia. La aplicación solo depende de esta interfaz:
@@ -34,8 +34,24 @@ export interface Repository {
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
 
-  // ───── Existencias ─────
-  /** Fija las existencias (unidad base). Solo lo usa el libro de movimientos del servicio de inventario. */
+  // ───── Existencias por local ─────
+  /**
+   * Existencias separadas por (ingrediente, local) de la empresa activa.
+   * Solo existen filas para locales tocados (movimiento o mínimo); un local
+   * sin fila tiene 0 y sin mínimo. Ingredient.stockBase es el total exacto.
+   */
+  listLocationStock(filter?: { ingredientId?: string; locationId?: string }): Promise<IngredientLocationStock[]>;
+  /** Fila de un local (locationId null = principal); null si aún no existe. */
+  getLocationStock(ingredientId: string, locationId: string | null): Promise<IngredientLocationStock | null>;
+  /**
+   * Fija las existencias de un local (unidad base; null = principal),
+   * creando la fila si falta y resincronizando el total del ingrediente.
+   * False si el ingrediente o el local no existen en la empresa activa.
+   */
+  setLocationStock(ingredientId: string, locationId: string | null, stockBase: string, updatedAt: string): Promise<boolean>;
+  /** Fija el mínimo de un local (null = principal). Mismo contrato que setLocationStock. */
+  setLocationMinStock(ingredientId: string, locationId: string | null, minStockBase: string, updatedAt: string): Promise<boolean>;
+  /** Compatibilidad: fija las existencias del local principal. */
   setIngredientStock(id: string, stockBase: string, updatedAt: string): Promise<boolean>;
   /** Dependencias que impiden borrar un ingrediente sin perder historia. */
   ingredientDependencies(id: string): Promise<{ purchaseLines: number; movements: number }>;
