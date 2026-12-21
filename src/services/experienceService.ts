@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AccountsStore } from '../data/accountsStore.ts';
 import type { NotificationKind, NotificationRecord } from '../shared/accounts.ts';
 import { hasPermission, type TenantContext } from '../shared/tenancy.ts';
+import { runWithTenant } from '../tenancy/context.ts';
 import { isRecord } from '../shared/validation.ts';
 import type { FieldErrors } from '../shared/types.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
@@ -20,9 +21,12 @@ import type { DepositsService } from './depositsService.ts';
  * - El progreso de onboarding y el perfil del establecimiento viven en `settings`
  *   (clave-valor por empresa con RLS desde S2): persistente en PostgreSQL y SQLite,
  *   aislado por tenant y sin tabla nueva.
- * - Las notificaciones nacen SOLO de hechos reales del tenant (stock, Food Cost,
- *   precios, finanzas, suscripción, invitaciones). La sincronización es idempotente
- *   por dedupeKey: el mismo hecho no se notifica dos veces.
+ * - Las notificaciones nacen SOLO de hechos reales del tenant (stock por local,
+ *   fianzas por vencer/vencidas, Food Cost, precios, finanzas, suscripción,
+ *   invitaciones). La sincronización es idempotente por dedupeKey: el mismo
+ *   hecho no se notifica dos veces, ni al consultar ni desde el worker en
+ *   segundo plano (`syncNotificationsAllTenants`, temporizador del servidor
+ *   como el de informes programados; ver notificationsWorker.ts).
  * - Nada de cifras inventadas: sin datos, el dashboard devuelve estados vacíos.
  */
 
@@ -300,6 +304,33 @@ export class ExperienceService {
       if (await this.d.store.createNotification(n)) created++;
     }
     return { created };
+  }
+
+  /**
+   * Worker en segundo plano: sincroniza las notificaciones de cada empresa
+   * activa en su propio contexto (RLS), en serie para no saturar la base de
+   * datos ni bloquear peticiones. Solo reutiliza los hechos reales de
+   * `syncNotifications`; el dedupe (UNIQUE tenant_id+dedupe_key) evita
+   * duplicados entre pasadas y entre instancias. Si una empresa falla, se
+   * cuenta y se sigue con las demás.
+   */
+  async syncNotificationsAllTenants(
+    onTenantError?: (tenantId: string, err: unknown) => void,
+  ): Promise<{ tenants: number; created: number; failed: number }> {
+    const ids = await this.d.store.listActiveTenantIds();
+    let created = 0;
+    let failed = 0;
+    for (const tenantId of ids) {
+      const ctx: TenantContext = { tenantId, userId: null, role: 'owner' };
+      try {
+        const r = await runWithTenant(ctx, () => this.syncNotifications(ctx));
+        created += r.created;
+      } catch (err) {
+        failed++;
+        onTenantError?.(tenantId, err);
+      }
+    }
+    return { tenants: ids.length, created, failed };
   }
 
   async listNotifications(ctx: TenantContext, limit = 50): Promise<{

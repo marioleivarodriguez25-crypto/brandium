@@ -53,12 +53,27 @@ demo): `tenant_id` con FK, RLS activada y **forzada** con el patrón de S2/S4, �
 por empresa/fecha y no leídas, y `UNIQUE (tenant_id, dedupe_key)`.
 
 - **Solo hechos reales**: platos con Food Cost sobre objetivo, subidas de precio
-  (30 días), stock bajo/agotado, compras pendientes de recibir, resultado del mes en
-  negativo, invitaciones pendientes, pago de suscripción fallido, prueba por terminar
-  (≤3 días) y cancelación programada.
-- **Idempotente**: la sincronización se ejecuta al listar y el mismo hecho no se
-  notifica dos veces (dedupeKey). Si el hecho cambia (otro stock, otro resultado),
-  nace un aviso nuevo.
+  (30 días), stock bajo/agotado **por local**, fianzas por vencer (≤30 días) o
+  vencidas, compras pendientes de recibir, resultado del mes en negativo,
+  invitaciones pendientes, pago de suscripción fallido, prueba por terminar
+  (≤3 días) y cancelación programada. Ningún aviso nuevo sin fuente real.
+- **Worker en segundo plano**: temporizador dentro del proceso del servidor
+  (como el de informes programados, sin infraestructura externa) que sincroniza
+  cada empresa **activa** en su contexto RLS sin depender de consultar la
+  pantalla; la consulta sigue sincronizando igual. Intervalo con
+  `BRANDIUM_NOTIFICATIONS_INTERVAL_MS` (defecto 5 min, `0` lo apaga, fuera de
+  10 s–24 h impide arrancar), primera pasada al arrancar, empresas en serie,
+  sin solaparse consigo mismo y con parada limpia al apagar. Cada pasada deja
+  un log estructurado S7 (`notifications_worker_pass`: empresas, creadas,
+  fallidas, duración; sin secretos ni datos de empresa). En PostgreSQL, la
+  función estrecha `brandium_active_tenants` (migración `0017`, SECURITY
+  DEFINER como la de 0010) solo devuelve ids de empresas activas; el resto
+  sigue bajo RLS + FORCE. En la demo no corre (no hay servidor): los avisos
+  nacen al consultar, como antes.
+- **Idempotente**: el mismo hecho no se notifica dos veces (dedupeKey con
+  `UNIQUE (tenant_id, dedupe_key)`), ni entre pasadas del worker, ni entre la
+  pasada y la consulta, ni con varias instancias del servidor a la vez. Si el
+  hecho cambia (otro stock, otro resultado), nace un aviso nuevo.
 - **Leído/no leído** por empresa: `GET /api/notifications`,
   `POST /api/notifications/:id/read`, `POST /api/notifications/read-all`. Cualquier
   miembro puede leerlas y marcarlas; el aislamiento lo da el tenant (y la RLS).
@@ -92,5 +107,10 @@ validación en formularios. Ningún botón decorativo: cada acción visible func
   no de correos ni de llamadas nuevas a Stripe.
 - El cierre de empresa suspende el acceso; no borra datos ni cancela la suscripción de
   Stripe automáticamente (eso se hace en Facturación/portal).
-- La sincronización de notificaciones es al consultar (sin worker en segundo plano):
-  un hecho nuevo aparece en la siguiente visita al centro o al dashboard.
+- El worker vive en el proceso del servidor: si el servidor está parado no se
+  genera nada hasta que vuelve (la primera pasada al arrancar pone al día los
+  hechos vigentes; no se reconstruyen hechos ya resueltos mientras estaba
+  parado). Con varias instancias cada una hace su pasada, pero el dedupe en
+  base de datos evita avisos duplicados; el coste es trabajo repetido, no
+  duplicados. No hay envío push ni por correo de notificaciones: quedan en el
+  centro de notificaciones.

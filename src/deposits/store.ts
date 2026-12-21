@@ -1,9 +1,9 @@
 /**
  * Persistencia de fianzas (depósitos/garantías de hostelería).
- * Implementaciones: PostgreSQL (migración 0011, RLS + FORCE), SQLite (v13,
- * aislamiento por tenant_id en consultas) y memoria (demo). Todas las
- * operaciones usan la empresa activa del contexto validado, nunca un tenant
- * elegido por el cliente.
+ * Implementaciones: PostgreSQL (migraciones 0011 + 0015 proveedor, RLS +
+ * FORCE), SQLite (v13 + v17 proveedor, aislamiento por tenant_id en
+ * consultas) y memoria (demo). Todas las operaciones usan la empresa activa
+ * del contexto validado, nunca un tenant elegido por el cliente.
  *
  * Una fianza NO es gasto ni ingreso: es dinero inmovilizado y recuperable.
  * Por eso vive en su propia tabla y nunca entra en finance_entries ni en el
@@ -52,6 +52,14 @@ export interface DepositRecord {
   /** Local de la fianza (multilocal); si falta, el principal. */
   locationId?: string | null;
   concept: DepositConcept;
+  /**
+   * Proveedor del catálogo de la empresa vinculado a la fianza, si lo hay.
+   * Opcional: alquiler, suministros y fianzas antiguas usan solo el texto
+   * libre de contraparte. Si el proveedor se desactiva, el vínculo se
+   * conserva; no se puede borrar un proveedor con fianzas vinculadas
+   * (RESTRICT), para no perder la fianza ni su historial.
+   */
+  supplierId?: string | null;
   /** Contraparte: arrendador, proveedor, compañía de suministro… (texto libre). */
   counterparty: string;
   /** Importe entregado, decimal exacto en texto (nunca float). */

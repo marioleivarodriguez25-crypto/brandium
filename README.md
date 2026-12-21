@@ -110,13 +110,13 @@ Se aplica sola al abrir la base de datos y es idempotente. Antes de tocar una ba
 
 ## Fase 5: informes
 
-- **Cinco informes de solo lectura** (`src/services/reportsService.ts`): costes y rentabilidad de platos, inventario valorado, compras (por periodo), ingresos y gastos (por periodo) y resultado mensual. Cada uno es una tabla con columnas tipadas, así que pantalla, impresión y CSV usan exactamente los mismos datos.
+- **Cinco informes de solo lectura** (`src/services/reportsService.ts`): costes y rentabilidad de platos, inventario valorado, compras (por periodo), ingresos y gastos (por periodo) y resultado mensual. Cada uno es una tabla con columnas tipadas, así que pantalla, impresión, CSV y PDF usan exactamente los mismos datos. **Por local**: aceptan un local concreto o todos (selector sincronizado con el global); inventario con existencias de ese local, compras/movimientos/resultado solo con lo registrado en él sin repartir costes comunes, y costes de platos compartidos entre locales (dicho en el informe). Ver `docs/MULTILOCAL.md`.
 - **CSV para Excel en español**: separador `;`, decimales con coma, BOM UTF-8, CRLF y unidades en la cabecera (`(€)`, `(%)`). Los textos que empiezan por `= + - @` se neutralizan para evitar inyección de fórmulas; los números negativos no.
-- **PDF**: no hay librerías instalables, así que se usa la impresión del navegador (botón "Imprimir / Guardar PDF") con una hoja de estilos de impresión (sin menú, fondo blanco, cabecera con fecha de generación).
-- **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months` y `format=csv`.
-- **Fianzas** (ver `docs/DEPOSITS.md`): depósitos de alquiler/proveedor/suministro como dinero inmovilizado recuperable (no es gasto ni ingreso: no toca el resultado mensual ni el Food Cost), panel en Finanzas con total inmovilizado, próximas a vencer y vencidas, cierre con ajuste explícito trazable y avisos de vencimiento. Incluido en Profesional y Grupo.
-- **Informes programados** (ver `docs/SCHEDULED_REPORTS.md`): programación diaria/semanal/mensual por empresa en CSV o PDF real, historial con snapshot descargable y envío por correo solo si hay proveedor configurado (sin él, queda para descargar; no se simula el envío). Incluido en Profesional y Grupo.
-- **Límites**: no hay exportación a .xlsx real de estos informes; el PDF de la vista previa sigue siendo la impresión del navegador.
+- **PDF**: documento PDF real sin dependencias (`format=pdf`, mismos datos que pantalla y CSV) y además impresión del navegador con hoja de estilos de impresión. El nombre de fichero lleva local y periodo cuando hay filtro.
+- **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months`, `locationId` (sin él, todos los locales; desconocido o de otra empresa, 400) y `format=csv|pdf`.
+- **Fianzas** (ver `docs/DEPOSITS.md`): depósitos de alquiler/proveedor/suministro como dinero inmovilizado recuperable (no es gasto ni ingreso: no toca el resultado mensual ni el Food Cost), panel en Finanzas con total inmovilizado, próximas a vencer y vencidas, cierre con ajuste explícito trazable, avisos de vencimiento y contraparte vinculable a un proveedor del catálogo o en texto libre, con filtro por proveedor. Incluido en Profesional y Grupo.
+- **Informes programados** (ver `docs/SCHEDULED_REPORTS.md`): programación diaria/semanal/mensual por empresa en CSV o PDF real, con local guardado (uno concreto o todos), historial con snapshot descargable que muestra el local y envío por correo solo si hay proveedor configurado (sin él, queda para descargar; no se simula el envío). Incluido en Profesional y Grupo.
+- **Límites**: no hay exportación a .xlsx real de estos informes.
 
 ## Fase 6: Brandium AI
 
@@ -137,6 +137,7 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 - **Sesiones**: cookie `brandium_session` (HttpOnly, SameSite=Strict, `Secure` siempre en producción). En BD solo se guarda el SHA-256 del token. Caduca a las 12 h sin actividad y a los 7 días como máximo, rota al entrar y al cambiar la contraseña, y se puede cerrar en todos los dispositivos. Cambiar el rol, desactivar o restablecer la contraseña de un usuario cierra sus sesiones. Las mutaciones autenticadas exigen CSRF (`brandium_csrf` + `x-csrf-token`).
 - **Intentos de acceso**: 5 fallos por correo+IP (o 20 por IP) bloquean 15 minutos, con contador persistente en BD. El mensaje de error es el mismo exista o no la cuenta.
 - **Registro y recuperación (S3)**: registro público creando empresa propia o con código de invitación (rol invitado), verificación de correo (24 h) y recuperación de contraseña (1 h) con tokens de un solo uso. Correo con Resend o Postmark por variables de entorno; sin proveedor en producción el envío falla de forma explícita. Detalle en `docs/AUTH.md`.
+- **Verificación en dos pasos (2FA TOTP)**: voluntaria por usuario desde Mi cuenta (app de autenticación, código de 6 dígitos o código de recuperación de un solo uso). El secreto se muestra una vez y se guarda solo cifrado (AES-256-GCM) con la clave del entorno `BRANDIUM_2FA_ENCRYPTION_KEY`; sin esa variable no se puede activar. Activar/desactivar cierra las demás sesiones. Detalle y límites en `docs/AUTH.md`.
 - **Roles** (`src/server/permissions.ts`, una sola tabla): *propietario* (todo), *gestor* (crea/edita/borra datos de cocina, inventario, compras y finanzas), *solo lectura* (consulta, Brandium AI, comparador e informes). Lo que no está listado y modifica datos exige "gestor". Siempre queda al menos un propietario activo.
 - **Actividad**: cada cambio hecho con éxito, cada acceso y cada intento fallido se anota con usuario, fecha y acción. No se guarda el contenido enviado ni las lecturas. La tabla está protegida con disparadores contra UPDATE/DELETE.
 - **Negocio y objetivos**: nombre, datos fiscales, IVA y Food Cost por defecto (se proponen en formularios nuevos, no reescriben datos) y objetivo de ingresos mensuales (se muestra en Finanzas).
@@ -167,10 +168,15 @@ Onboarding en 6 pasos pausable y reanudable con progreso persistente por empresa
 financiero con periodos y solo datos reales del tenant (estados vacíos honestos), centro de
 cuenta (perfil, miembros, facturación/portal Stripe, seguridad, sesiones y cierre de empresa
 solo propietario), ayuda con guías/FAQ sin canales de soporte inventados y notificaciones
-persistentes leído/no leído aisladas por empresa que solo nacen de hechos reales (stock, Food
-Cost, precios, finanzas, suscripción, invitaciones). Migración PostgreSQL `0005_experience.sql`
-con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
-`tests/experience-s5.test.ts` y `tests/experience.postgres.test.ts`.
+persistentes leído/no leído aisladas por empresa que solo nacen de hechos reales (stock por
+local, fianzas por vencer/vencidas, Food Cost, precios, finanzas, suscripción, invitaciones),
+generadas también por un **worker en segundo plano** en el proceso del servidor (intervalo
+`BRANDIUM_NOTIFICATIONS_INTERVAL_MS`, defecto 5 min, `0` lo apaga; cada empresa activa en su
+contexto RLS, sin duplicados entre pasadas ni instancias gracias al dedupe en base de datos).
+Migraciones PostgreSQL `0005_experience.sql` y `0017_notificaciones_worker.sql` (función
+estrecha solo-ids) con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
+`tests/experience-s5.test.ts`, `tests/experience.postgres.test.ts`,
+`tests/notifications-worker.test.ts` y `tests/notifications-worker.postgres.test.ts`.
 
 ## Privacidad y RGPD (S6 · centro de privacidad, borradores legales)
 
@@ -194,7 +200,7 @@ jurídica. Migración PostgreSQL `0006_privacy.sql` con RLS + FORCE; SQLite v8. 
 
 Fase 7:
 - **Sin HTTPS propio**: el login protege el acceso, pero la contraseña viaja en claro si se sirve por HTTP. Para exponerlo fuera de tu red, ponlo detrás de un proxy con TLS (la cookie pasa a `Secure` con `X-Forwarded-Proto: https`) y no cambies `HOST` sin eso.
-- El límite de intentos usa la IP del socket: detrás de un proxy, todos comparten IP (el límite por correo+IP sigue aplicando). No hay doble factor. La verificación/recuperación por correo necesitan un proveedor real configurado (Resend/Postmark) con dominio verificado.
+- El límite de intentos usa la IP del socket: detrás de un proxy, todos comparten IP (el límite por correo+IP sigue aplicando). El 2FA TOTP es voluntario por usuario y necesita `BRANDIUM_2FA_ENCRYPTION_KEY` en el entorno para poder activarse. La verificación/recuperación por correo necesitan un proveedor real configurado (Resend/Postmark) con dominio verificado.
 - La restauración exige **reiniciar el servidor**; no se hace en caliente. Los usuarios y el registro vuelven al estado de la copia.
 - Los movimientos de inventario siguen sin guardar el usuario en su campo `actor`: quién los hizo consta en el registro de actividad, no en el libro.
 - Para el rol "solo lectura" la interfaz oculta los botones de edición, pero la garantía real es el servidor (responde 403).

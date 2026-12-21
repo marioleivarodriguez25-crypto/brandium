@@ -20,14 +20,33 @@ const STATUS_LABEL = {
 export function mount(container) {
   const root = h('div', { class: 'stack' }, loadingState());
   container.append(root);
+  let suppliers = [];
+  let supplierFilter = '';
 
   async function load() {
     try {
-      draw(await api.deposits());
+      const [data, sup] = await Promise.all([
+        api.deposits(supplierFilter ? { supplierId: supplierFilter } : {}),
+        api.suppliers().catch(() => suppliers),
+      ]);
+      suppliers = sup;
+      draw(data);
     } catch (e) {
       clear(root).append(errorState(e, () => { clear(root).append(loadingState()); load(); }));
     }
   }
+
+  // Contraparte visible: el proveedor vinculado manda; si no hay vínculo,
+  // el texto libre (alquiler, suministro, fianzas antiguas).
+  const counterpartyCell = (d) => {
+    if (d.supplierName) {
+      const sub = [d.supplierActive === false ? 'Proveedor inactivo' : null, d.counterparty || null]
+        .filter(Boolean).join(' · ');
+      return h('span', null, d.supplierName, sub ? h('span', { class: 'sub' }, sub) : null);
+    }
+    if (d.supplierId) return d.counterparty || h('span', { class: 'muted' }, 'Proveedor vinculado');
+    return d.counterparty || h('span', { class: 'muted' }, '—');
+  };
 
   const dueBadge = (d) => {
     if (!d.dueAt) return h('span', { class: 'muted' }, 'Sin fecha prevista');
@@ -44,9 +63,23 @@ export function mount(container) {
         'Una fianza no es un gasto: es dinero inmovilizado que esperas recuperar. '
         + 'No entra en el resultado mensual ni en el Food Cost. Si al cerrar no te devuelven todo, '
         + 'la parte retenida queda registrada como ajuste explícito, sin crear ningún apunte.'),
-      h('div', { class: 'toolbar' }, h('span'),
+      h('div', { class: 'toolbar' },
+        h('div', { class: 'toolbar-filters' },
+          h('label', { class: 'muted', style: 'font-size:12.5px' }, 'Proveedor ',
+          (() => {
+            const sel = select([
+              { value: '', label: 'Todos' },
+              { value: 'none', label: 'Sin proveedor vinculado' },
+              ...suppliers.map((x) => ({ value: x.id, label: x.active ? x.name : `${x.name} (inactivo)` })),
+            ], supplierFilter);
+            sel.addEventListener('change', () => { supplierFilter = sel.value; load(); });
+            return sel;
+          })())),
         h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openForm(null) },
           icon('plus', { size: 16, cls: '' }), 'Nueva fianza')),
+      supplierFilter
+        ? h('div', { class: 'notice' }, 'Filtro por proveedor activo: los totales de abajo son solo de las fianzas mostradas.')
+        : null,
       h('div', { class: 'grid grid-kpi grid-kpi-3' },
         kpi({ label: 'Inmovilizado activo', value: money(s.activeTotal), note: `${s.activeCount} fianza${s.activeCount === 1 ? '' : 's'} activa${s.activeCount === 1 ? '' : 's'}` }),
         kpi({ label: 'Próximas a vencer (30 días)', value: String(s.dueSoonCount), tone: s.dueSoonCount ? 'warn' : undefined }),
@@ -54,11 +87,17 @@ export function mount(container) {
     );
 
     if (data.deposits.length === 0 && data.history.length === 0) {
-      root.append(emptyState({
-        title: 'Aún no hay fianzas',
-        text: 'Registra la fianza del alquiler, de un proveedor o de un suministro para no perder de vista ese dinero.',
-        actions: [h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openForm(null) }, 'Registrar la primera')],
-      }));
+      root.append(supplierFilter
+        ? emptyState({
+          title: 'Sin fianzas para este filtro',
+          text: 'No hay fianzas activas ni cerradas con ese proveedor.',
+          actions: [h('button', { class: 'btn', type: 'button', onClick: () => { supplierFilter = ''; load(); } }, 'Quitar el filtro')],
+        })
+        : emptyState({
+          title: 'Aún no hay fianzas',
+          text: 'Registra la fianza del alquiler, de un proveedor o de un suministro para no perder de vista ese dinero.',
+          actions: [h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openForm(null) }, 'Registrar la primera')],
+        }));
       return;
     }
 
@@ -69,7 +108,7 @@ export function mount(container) {
           h('thead', null, h('tr', null, ['Concepto', 'Contraparte', 'Entregada', 'Vencimiento', 'Importe', ''].map((x, i) => h('th', { class: i === 4 ? 'r' : '' }, x)))),
           h('tbody', null, data.deposits.map((d) => h('tr', null,
             h('td', null, CONCEPT_LABEL[d.concept] ?? d.concept, d.notes ? h('span', { class: 'sub' }, d.notes) : null),
-            h('td', null, d.counterparty || h('span', { class: 'muted' }, '—')),
+            h('td', null, counterpartyCell(d)),
             h('td', { class: 'num' }, dateOnly(d.deliveredAt)),
             h('td', null, dueBadge(d)),
             h('td', { class: 'r num' }, h('strong', null, money(d.amount))),
@@ -93,7 +132,7 @@ export function mount(container) {
           h('thead', null, h('tr', null, ['Concepto', 'Contraparte', 'Cierre', 'Estado', 'Entregado', 'Devuelto', 'Retenido', ''].map((x, i) => h('th', { class: i >= 4 && i <= 6 ? 'r' : '' }, x)))),
           h('tbody', null, data.history.map((d) => h('tr', null,
             h('td', null, CONCEPT_LABEL[d.concept] ?? d.concept),
-            h('td', null, d.counterparty || h('span', { class: 'muted' }, '—')),
+            h('td', null, counterpartyCell(d)),
             h('td', { class: 'num' }, d.returnedAt ? dateOnly(d.returnedAt) : '—'),
             h('td', null, h('span', { class: `badge ${d.status === 'returned' ? 'good' : d.status === 'retained' ? 'bad' : 'warn'}` }, STATUS_LABEL[d.status])),
             h('td', { class: 'r num' }, money(d.amount)),
@@ -127,10 +166,22 @@ export function mount(container) {
   }
 
   function openForm(existing) {
-    const v = existing ?? { concept: 'rent', counterparty: '', amount: '', deliveredAt: todayYmd(), dueAt: '', notes: '' };
+    const v = existing ?? { concept: 'rent', supplierId: null, counterparty: '', amount: '', deliveredAt: todayYmd(), dueAt: '', notes: '' };
     const f = {
       concept: field({ label: 'Concepto', control: select(CONCEPTS, v.concept) }),
-      counterparty: field({ label: 'Contraparte (opcional)', control: textInput(v.counterparty, { maxlength: 160, placeholder: 'Arrendador, proveedor…' }) }),
+      supplierId: field({
+        label: 'Proveedor vinculado (opcional)',
+        hint: suppliers.length
+          ? 'Si lo vinculas, la fianza se muestra con ese proveedor. Desactivarlo después no rompe el vínculo.'
+          : 'Aún no hay proveedores en el catálogo: usa la contraparte en texto libre.',
+        control: select([
+          { value: '', label: 'Sin proveedor (texto libre)' },
+          ...suppliers
+            .filter((x) => x.active || x.id === v.supplierId)
+            .map((x) => ({ value: x.id, label: x.active ? x.name : `${x.name} (inactivo)` })),
+        ], v.supplierId ?? ''),
+      }),
+      counterparty: field({ label: 'Contraparte en texto libre (opcional)', control: textInput(v.counterparty, { maxlength: 160, placeholder: 'Arrendador, compañía de suministro…' }), hint: 'Para alquiler, suministros u otro detalle si ya vinculaste un proveedor.' }),
       amount: field({ label: 'Importe entregado', control: decimalInput(v.amount === '' ? '' : String(v.amount).replace('.', ','), { placeholder: '0,00' }), addon: '€', hint: 'Dinero inmovilizado: no cuenta como gasto.' }),
       deliveredAt: field({ label: 'Fecha de entrega', control: h('input', { class: 'input', type: 'date', value: v.deliveredAt }) }),
       dueAt: field({ label: 'Vencimiento / devolución prevista (opcional)', control: h('input', { class: 'input', type: 'date', value: v.dueAt ?? '' }), hint: 'Te avisaremos 30 días antes y si vence sin resolver.' }),
@@ -145,6 +196,7 @@ export function mount(container) {
       const data = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.control.value]));
       data.amount = norm(data.amount);
       data.dueAt = data.dueAt || null;
+      data.supplierId = data.supplierId || null;
       applyErrors(f, {});
       save.disabled = true;
       try {

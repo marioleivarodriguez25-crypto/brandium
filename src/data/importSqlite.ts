@@ -15,16 +15,20 @@ import { SqliteRepository } from './sqlite.ts';
  * - Idempotente: cada fila se inserta con ON CONFLICT DO NOTHING conservando su id, así que
  *   repetir la importación no duplica datos. Las relaciones se conservan porque los ids no cambian.
  * - Las sesiones NO se importan: tras migrar, todo el mundo inicia sesión de nuevo.
+ * - El 2FA SÍ se importa (secreto cifrado y códigos de recuperación hasheados):
+ *   migrar no debe bajar la seguridad. Para que los códigos TOTP verifiquen en
+ *   destino hace falta la MISMA BRANDIUM_2FA_ENCRYPTION_KEY en su entorno; sin
+ *   ella, la entrada sigue siendo posible con un código de recuperación.
  * - Debe ejecutarse con un usuario de PostgreSQL con permisos de escritura sobre todas las
  *   empresas (el de migraciones), no con el usuario de aplicación restringido por RLS.
  */
 
 const TABLES = [
-  'tenants', 'users', 'memberships', 'invitations',
+  'tenants', 'users', 'user_two_factor', 'user_recovery_codes', 'memberships', 'invitations',
   'locations',
   'suppliers', 'ingredients', 'ingredient_location_stock', 'recipes', 'recipe_lines',
   'purchases', 'purchase_lines', 'ingredient_price_history',
-  'inventory_movements', 'finance_entries', 'settings', 'audit_log',
+  'inventory_movements', 'finance_entries', 'deposits', 'settings', 'audit_log',
   'sales_records', 'sales_product_mappings', 'sales_history',
 ] as const;
 

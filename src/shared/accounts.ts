@@ -66,6 +66,41 @@ export interface AuthTokenRecord {
   createdAt: string;
 }
 
+/**
+ * Verificación en dos pasos TOTP de un usuario (identidad global, como
+ * users/sessions: sin tenant_id). El secreto solo vive cifrado
+ * (AES-256-GCM, clave en el entorno del servidor; ver src/services/totp.ts):
+ * nunca en claro, nunca en la exportación RGPD ni en logs. `pending` es una
+ * activación empezada y aún sin confirmar con un código válido (caduca);
+ * hasta confirmarla no afecta al inicio de sesión.
+ */
+export interface TwoFactorRecord {
+  userId: string;
+  /** Secreto TOTP cifrado (`v1.…`), jamás el secreto en claro ni en base32. */
+  secretCiphertext: string;
+  status: 'pending' | 'enabled';
+  /** Último contador TOTP aceptado (anti-replay: un código no vale dos veces). */
+  lastUsedCounter: number | null;
+  /** Caducidad de la activación pendiente; null si ya está activado. */
+  pendingExpiresAt: string | null;
+  createdAt: string;
+  confirmedAt: string | null;
+  updatedAt: string;
+}
+
+/**
+ * Código de recuperación 2FA de un solo uso. En la base solo vive su
+ * SHA-256 (el código tiene 60 bits de entropía, como los tokens de correo);
+ * el código en claro se muestra una sola vez al generarlo.
+ */
+export interface RecoveryCodeRecord {
+  id: string;
+  userId: string;
+  codeHash: string;
+  createdAt: string;
+  usedAt: string | null;
+}
+
 export interface AuditEntry {
   id: number;
   /** Empresa a la que pertenece el registro (S2). Null solo en registros globales anteriores a S2. */

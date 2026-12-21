@@ -1,4 +1,4 @@
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, SessionRecord, TwoFactorRecord, UserRecord } from '../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../shared/tenancy.ts';
 
 /**
@@ -68,6 +68,29 @@ export interface AccountsStore {
   /** Borra los eventos de una clave (p. ej. fallos de login tras entrar bien). */
   clearAuthEvents(keyHash: string): Promise<void>;
 
+  // ───── Verificación en dos pasos TOTP (identidad global, sin tenant_id ni RLS,
+  // como auth_tokens: el login ocurre antes de elegir empresa). El secreto llega
+  // ya cifrado desde el servicio y los códigos de recuperación ya hasheados:
+  // la persistencia nunca ve ninguno de los dos en claro.
+  getTwoFactor(userId: string): Promise<TwoFactorRecord | null>;
+  /** Guarda/actualiza la activación pendiente (no pisa una ya activada: lo garantiza el servicio). */
+  savePendingTwoFactor(record: TwoFactorRecord): Promise<void>;
+  /** Activa el 2FA y sustituye los códigos de recuperación, en una sola operación. */
+  activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]): Promise<void>;
+  /** Desactiva el 2FA: borra el registro y todos sus códigos de recuperación. */
+  disableTwoFactor(userId: string): Promise<void>;
+  /** Sustituye todos los códigos de recuperación (los anteriores dejan de valer). */
+  replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]): Promise<void>;
+  /** Consume un código de recuperación de forma atómica: true solo si estaba sin usar. */
+  consumeRecoveryCode(userId: string, codeHash: string, usedAt: string): Promise<boolean>;
+  /** Códigos de recuperación que quedan sin usar. */
+  countUnusedRecoveryCodes(userId: string): Promise<number>;
+  /**
+   * Marca un contador TOTP como usado solo si es mayor que el último aceptado
+   * (anti-replay atómico). True si este código era el primero en usarlo.
+   */
+  markTotpCounterUsed(userId: string, counter: number, updatedAt: string): Promise<boolean>;
+
   // ───── Notificaciones persistentes por empresa (S5) ─────
   /** Inserta si no existe ya una con esa dedupeKey en la empresa activa. True si se creó. */
   createNotification(n: NotificationRecord): Promise<boolean>;
@@ -75,6 +98,13 @@ export interface AccountsStore {
   countUnreadNotifications(): Promise<number>;
   markNotificationRead(id: string, readAt: string): Promise<boolean>;
   markAllNotificationsRead(readAt: string): Promise<number>;
+  /**
+   * Solo ids de empresas activas, para el worker de notificaciones del
+   * servidor: ningún dato de empresa sale por aquí. En PostgreSQL es la
+   * función estrecha SECURITY DEFINER de 0017 (como la de informes
+   * programados en 0010); el resto sigue bajo RLS por empresa.
+   */
+  listActiveTenantIds(): Promise<string[]>;
 
   getSettings(): Promise<Record<string, string>>;
   setSettings(values: Record<string, string>, updatedAt: string): Promise<void>;

@@ -64,7 +64,7 @@ function setup(seed = true) {
 }
 
 test('esquema SQLite v11 (beta v9 + ventas v10 + importación v11)', () => {
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 18);
 });
 
 test('feedback: crear clasificado, validar y gestionar estados con permisos', async () => {

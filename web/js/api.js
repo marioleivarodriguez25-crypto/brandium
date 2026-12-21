@@ -202,7 +202,10 @@ export const api = {
   createFinanceEntry: (body) => request('POST', '/api/finance/entries', body),
   updateFinanceEntry: (id, body) => request('PUT', `/api/finance/entries/${id}`, body),
   deleteFinanceEntry: (id) => request('DELETE', `/api/finance/entries/${id}`),
-  deposits: () => request('GET', '/api/deposits'),
+  deposits: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/deposits${q.size ? `?${q}` : ''}`);
+  },
   // Locales (multilocal)
   locations: () => request('GET', '/api/locations'),
   createLocation: (body) => request('POST', '/api/locations', body),
@@ -250,6 +253,12 @@ export const api = {
   sessions: () => request('GET', '/api/auth/sessions'),
   revokeSession: (id) => request('DELETE', `/api/auth/sessions/${id}`),
   changePassword: (body) => request('POST', '/api/auth/password', body),
+  // Verificación en dos pasos (2FA TOTP) de la propia cuenta
+  twoFactorStatus: () => request('GET', '/api/auth/two-factor'),
+  twoFactorSetup: (body) => request('POST', '/api/auth/two-factor/setup', body),
+  twoFactorConfirm: (body) => request('POST', '/api/auth/two-factor/confirm', body),
+  twoFactorDisable: (body) => request('POST', '/api/auth/two-factor/disable', body),
+  twoFactorRecoveryCodes: (body) => request('POST', '/api/auth/two-factor/recovery-codes', body),
   settings: () => request('GET', '/api/settings'),
   saveSettings: (body) => request('PUT', '/api/settings', body),
   users: () => request('GET', '/api/users'),

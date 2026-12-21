@@ -4,6 +4,12 @@ import type { Repository } from '../data/repository.ts';
 import type { BillingStore } from '../billing/store.ts';
 import type { PrivacyStore } from '../privacy/store.ts';
 import type { LocationsStore } from '../locations/store.ts';
+import type { SalesStore } from '../sales/store.ts';
+import type { ScheduledReportsStore } from '../reports/store.ts';
+import type { DepositsStore } from '../deposits/store.ts';
+import type { SmartImportStore } from '../imports/store.ts';
+import { SMART_IMPORT_KINDS } from '../imports/definitions.ts';
+import type { BetaStore } from '../beta/store.ts';
 import { legalDocumentBody } from '../privacy/legalDocuments.ts';
 import {
   BREACH_NOTIFICATION_HOURS, COOKIE_INVENTORY, DEFAULT_COOKIE_PREFERENCES, INCIDENT_RISK_LEVELS,
@@ -34,6 +40,11 @@ export interface PrivacyDeps {
   settings: SettingsService;
   billing?: BillingStore | undefined;
   locations?: LocationsStore | undefined;
+  sales?: SalesStore | undefined;
+  scheduledReports?: ScheduledReportsStore | undefined;
+  deposits?: DepositsStore | undefined;
+  smartImport?: SmartImportStore | undefined;
+  beta?: BetaStore | undefined;
   /** Verifica la contraseña del usuario para acciones sensibles (eliminación). */
   confirmPassword?: ((userId: string, password: string) => Promise<boolean>) | undefined;
   now?: () => Date;
@@ -46,7 +57,9 @@ const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim
 export const DATA_INVENTORY = [
   { category: 'Cuenta', data: 'Nombre, correo, hash Argon2id, verificación, sesiones hasheadas', purpose: 'Acceso y seguridad', retention: 'Mientras dure la cuenta; sesiones caducan (12 h inactividad / 7 días máximo)' },
   { category: 'Empresa y equipo', data: 'Empresa, membresías, roles, invitaciones, ajustes (razón social, NIF, dirección)', purpose: 'Prestar el servicio multi-empresa', retention: 'Mientras dure la relación contractual' },
-  { category: 'Datos del negocio', data: 'Proveedores/contactos, ingredientes, recetas, compras, inventario, finanzas', purpose: 'Gestión financiera del restaurante (encargado)', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
+  { category: 'Datos del negocio', data: 'Locales, proveedores/contactos, ingredientes e histórico de precios, recetas, compras, inventario y stock por local, finanzas, ventas e historial, fianzas', purpose: 'Gestión financiera del restaurante (encargado)', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
+  { category: 'Informes e importaciones', data: 'Programaciones e historial de informes (metadatos y destinatarios), trabajos de importación con su trazabilidad, catálogo de productos, mapeos de columnas y borradores de factura (sin la imagen, que no se persiste)', purpose: 'Informes periódicos e importación de datos del negocio', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
+  { category: 'Feedback beta', data: 'Comentarios de la beta privada con autor, módulo, severidad y resolución', purpose: 'Mejorar el producto durante la beta', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
   { category: 'Facturación', data: 'Cliente/suscripción/facturas sincronizados de Stripe', purpose: 'Cobro y obligaciones contables/fiscales', retention: 'Plazos legales contables y fiscales aplicables' },
   { category: 'Actividad y seguridad', data: 'Registro de actividad, eventos de autenticación con claves hasheadas, notificaciones', purpose: 'Seguridad, auditoría y avisos', retention: 'Según política de conservación documentada' },
   { category: 'Privacidad', data: 'Aceptaciones documentales, solicitudes de derechos, decisiones de cookies, incidentes', purpose: 'Demostrar cumplimiento y atender derechos', retention: 'Mientras pueda exigirse responsabilidad' },
@@ -59,6 +72,62 @@ export const PROVIDER_INVENTORY = [
   { name: 'Hosting y PostgreSQL', service: 'Alojamiento de la aplicación y base de datos', data: 'Todos los datos del servicio', location: '[PENDIENTE: contratar, preferiblemente UE]', transfers: '[PENDIENTE]', contract: 'No contratado todavía', status: 'not_contracted' },
   { name: 'GitHub', service: 'Repositorio de código (público, decisión de Mario pendiente)', data: 'Código fuente, sin datos de clientes', location: 'EE. UU. (Microsoft)', transfers: 'Documentar antes del lanzamiento', contract: 'Cuenta personal; revisar antes de producción', status: 'pending_review' },
 ] as const;
+
+/** Tope por sección con límite de listado (movimientos, auditoría, historial…). */
+export const EXPORT_SECTION_LIMIT = 100000;
+
+/** Secciones de datos (arrays) de la exportación completa, en orden de lectura. */
+export const EXPORT_DATA_SECTIONS = [
+  'users', 'invitations', 'locations', 'ingredients', 'ingredientPriceHistory',
+  'recipes', 'suppliers', 'locationStock', 'inventoryMovements', 'purchases',
+  'financeEntries', 'sales', 'saleProductMappings', 'saleHistory', 'deposits',
+  'reportSchedules', 'reportRuns', 'importJobs', 'importJobItems',
+  'productCatalog', 'importColumnMappings', 'invoiceDrafts', 'betaFeedback',
+  'notifications', 'legalAcceptances', 'privacyRequests', 'privacyRequestEvents',
+  'cookieConsents', 'securityIncidents', 'auditLog',
+] as const;
+
+/** Qué NO entra en la exportación y por qué (también va en el manifest). */
+export const EXPORT_EXCLUSIONS = [
+  'Hashes de contraseña y contraseñas: nunca se exportan.',
+  'Tokens de sesión, invitación, verificación y recuperación (ni sus hashes): son credenciales.',
+  'Claves de Stripe (secretas o publicables), secretos de webhook y cualquier credencial: viven en el entorno del servidor, no en los datos de la empresa. Del 2FA solo se exporta si está activado y desde cuándo: ni el secreto TOTP (cifrado en reposo) ni los códigos de recuperación (ni sus hashes) salen nunca.',
+  'Hash del correo de la prueba gratuita (antiabuso) y eventos antiabuso de autenticación (claves hasheadas de correo/IP).',
+  'Snapshot completo de cada informe programado generado: se exportan sus metadatos (informe, formato, local, destinatarios, fechas, estado); el contenido es un derivado de los datos ya exportados y puede regenerarse.',
+  'Imagen de las facturas importadas: no se persiste en Brandium; se exportan los metadatos y la extracción del borrador.',
+  'Configuración interna de la empresa (tenants.config): clave/valor interno sin uso de negocio hoy; los ajustes del negocio sí se exportan en settings.',
+  'Datos de otras empresas y cuentas de usuarios que no son miembros de esta empresa.',
+  'Copias de seguridad e infraestructura: no forman parte de la exportación de la empresa.',
+] as const;
+
+/**
+ * Claves que nunca salen en una exportación, aunque aparezcan anidadas en
+ * registros de módulos futuros. `fileSha256` (huella del fichero importado)
+ * no es una credencial y se conserva como metadato de trazabilidad.
+ */
+const SECRET_KEY = /^(password|passwordhash|token|tokenhash|accesstoken|refreshtoken|sessiontoken|csrftoken|secret|secretciphertext|clientsecret|webhooksecret|stripesecretkey|apikey|totpsecret|twofactorsecret|recoverycode|recoverycodes|privatekey|credentials?|authorization|cookie|emailhash)$/i;
+const HASH_KEY = /hash$/i;
+const SECRET_VALUE = /\b(?:sk|rk|whsec)_(?:live|test)_[A-Za-z0-9_]+|\$argon2(?:id|i|d)\$[^\s"']+/g;
+
+/**
+ * Defensa en profundidad sobre la exportación ya construida: elimina claves
+ * de secreto/hash y redacta valores con forma de clave secreta de Stripe o
+ * hash Argon2 aunque alguien los hubiera pegado en un campo libre (notas…).
+ */
+export function scrubExportSecrets(value: unknown): unknown {
+  if (typeof value === 'string') return value.replace(SECRET_VALUE, '[redactado]');
+  if (Array.isArray(value)) return value.map(scrubExportSecrets);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SECRET_KEY.test(key)) continue;
+      if (HASH_KEY.test(key) && key !== 'fileSha256') continue;
+      out[key] = scrubExportSecrets(v);
+    }
+    return out;
+  }
+  return value;
+}
 
 export class PrivacyService {
   private readonly d: PrivacyDeps;
@@ -263,41 +332,166 @@ export class PrivacyService {
 
   // ───── Exportación ─────
 
-  /** Datos exportables de la empresa activa. Nunca hashes, tokens ni secretos. */
+  /**
+   * Exportación completa de la empresa activa (solo owner/admin, permiso
+   * `privacy:export`). Incluye todos los módulos con datos de la empresa:
+   * cuenta/equipo/invitaciones, ajustes, locales, Kitchen (ingredientes,
+   * histórico de precios, recetas), proveedores, stock por local y
+   * movimientos, compras, finanzas, ventas (con borrados suaves,
+   * correspondencias e historial), fianzas, informes programados
+   * (programaciones e historial con metadatos, sin el snapshot del informe),
+   * Importación Inteligente (trabajos, trazabilidad, catálogo, mapeos y
+   * borradores de factura), feedback beta, notificaciones, privacidad
+   * (aceptaciones, solicitudes y eventos, cookies, incidentes), facturación
+   * sincronizada y auditoría.
+   *
+   * Nunca incluye secretos: sin hashes de contraseña, tokens de
+   * sesión/invitación/verificación/recuperación (ni sus hashes), claves de
+   * Stripe, secretos 2FA ni credenciales. Además de no leerlos, el resultado
+   * pasa por `scrubExportSecrets` como defensa en profundidad. Todo se lee
+   * con el contexto de la empresa activa (RLS en PostgreSQL): nunca datos de
+   * otra empresa. Ver docs/PRIVACY.md §9 para el detalle y los límites.
+   */
   async exportData(ctx: TenantContext): Promise<ServiceResult<Record<string, unknown>>> {
     if (!hasPermission(ctx.role, 'privacy:export')) {
       return fail(403, 'Solo propietario/administrador puede exportar los datos de la empresa', { code: 'forbidden' });
     }
-    const [tenant, members, settings, ingredients, recipes, suppliers, movements, purchases, finance, audit] =
-      await Promise.all([
-        this.d.store.getTenant(ctx.tenantId),
-        this.d.store.listMembers(ctx.tenantId),
-        this.d.settings.get(),
-        this.d.repo.listIngredients(),
-        this.d.repo.listRecipes(),
-        this.d.repo.listSuppliers(),
-        this.d.repo.listMovements({ limit: 100000 }),
-        this.d.repo.listPurchases(),
-        this.d.repo.listFinanceEntries(),
-        this.d.store.listAudit({ limit: 100000 }),
+    const LIMIT = EXPORT_SECTION_LIMIT;
+    const unavailable: string[] = [];
+    const optional = async <T>(name: string, present: boolean, load: () => Promise<T>, empty: T): Promise<T> => {
+      if (!present) { unavailable.push(name); return empty; }
+      return load();
+    };
+    const [tenant, members, settings, ingredients, priceHistory, recipes, suppliers,
+      locationStock, movements, purchases, finance, audit, invitations, notifications,
+      legalAcceptances, privacyRequests, securityIncidents] = await Promise.all([
+      this.d.store.getTenant(ctx.tenantId),
+      this.d.store.listMembers(ctx.tenantId),
+      this.d.settings.get(),
+      this.d.repo.listIngredients(),
+      this.d.repo.listAllPriceHistory(),
+      this.d.repo.listRecipes(),
+      this.d.repo.listSuppliers(),
+      this.d.repo.listLocationStock(),
+      this.d.repo.listMovements({ limit: LIMIT }),
+      this.d.repo.listPurchases(),
+      this.d.repo.listFinanceEntries(),
+      this.d.store.listAudit({ limit: LIMIT }),
+      this.d.store.listInvitations(ctx.tenantId),
+      this.d.store.listNotifications(LIMIT),
+      this.d.privacy.listLegalAcceptances(),
+      this.d.privacy.listPrivacyRequests(),
+      this.d.privacy.listSecurityIncidents(),
+    ]);
+    // Datos de cuenta de cada miembro (sin passwordHash: se construye campo a campo).
+    const users = await Promise.all(members.map(async (m) => {
+      const u = await this.d.store.getUser(m.userId);
+      // Del 2FA solo el estado (activado y desde cuándo): el secreto cifrado y
+      // los códigos de recuperación hasheados no se leen para exportar.
+      const twoFactor = await this.d.store.getTwoFactor(m.userId);
+      return {
+        userId: m.userId, name: m.name, email: m.email, role: m.role, active: m.active,
+        memberSince: m.createdAt,
+        accountCreatedAt: u?.createdAt ?? null, accountUpdatedAt: u?.updatedAt ?? null,
+        emailVerifiedAt: u?.emailVerifiedAt ?? null, lastLoginAt: u?.lastLoginAt ?? null,
+        twoFactorEnabled: twoFactor?.status === 'enabled',
+        twoFactorConfirmedAt: twoFactor?.status === 'enabled' ? twoFactor.confirmedAt : null,
+      };
+    }));
+    const [privacyRequestEvents, cookieConsents] = await Promise.all([
+      Promise.all(privacyRequests.map((r) => this.d.privacy.listPrivacyRequestEvents(r.id)))
+        .then((lists) => lists.flat()),
+      Promise.all(members.map((m) => this.d.privacy.listCookieConsents(m.userId)))
+        .then((lists) => lists.flat()),
+    ]);
+    const locations = await optional('locations', !!this.d.locations,
+      () => this.d.locations!.listLocations(), []);
+    const sales = await optional('sales', !!this.d.sales, async () => ({
+      sales: await this.d.sales!.listSales({ includeDeleted: true }),
+      saleProductMappings: await this.d.sales!.listMappings(),
+      saleHistory: await this.d.sales!.listHistory(),
+    }), { sales: [], saleProductMappings: [], saleHistory: [] });
+    const scheduled = await optional('scheduledReports', !!this.d.scheduledReports, async () => ({
+      reportSchedules: await this.d.scheduledReports!.listSchedules(),
+      // Historial con metadatos: el snapshot completo del informe no se
+      // incluye (es un derivado de los datos exportados; ver docs/PRIVACY.md).
+      reportRuns: (await this.d.scheduledReports!.listRuns(LIMIT))
+        .map(({ report: _report, ...run }) => run),
+    }), { reportSchedules: [], reportRuns: [] });
+    // Fianzas con su vínculo a proveedor (supplierId; el proveedor va en su
+    // sección). Se normaliza a null para que JSON y CSV lo lleven siempre,
+    // también en fianzas antiguas de solo texto libre.
+    const deposits = await optional('deposits', !!this.d.deposits,
+      async () => (await this.d.deposits!.listDeposits())
+        .map((d) => ({ ...d, supplierId: d.supplierId ?? null })), []);
+    const imports = await optional('smartImport', !!this.d.smartImport, async () => {
+      const importJobs = await this.d.smartImport!.listImportJobs(LIMIT);
+      const [importJobItems, productCatalog, invoiceDrafts, mappings] = await Promise.all([
+        Promise.all(importJobs.map((j) => this.d.smartImport!.listImportJobItems(j.id)))
+          .then((lists) => lists.flat()),
+        this.d.smartImport!.listProducts(),
+        this.d.smartImport!.listInvoiceDrafts(LIMIT),
+        Promise.all(SMART_IMPORT_KINDS.map((k) => this.d.smartImport!.listColumnMappings(k)))
+          .then((lists) => lists.flat()),
       ]);
-    const locations = this.d.locations ? await this.d.locations.listLocations() : [];
-    const billing = this.d.billing
-      ? {
-          customer: await this.d.billing.getBillingCustomer(),
-          subscription: await this.d.billing.getCurrentSubscription(),
-          payments: await this.d.billing.listPaymentRecords(1000),
-        }
-      : null;
-    return ok({
+      return { importJobs, importJobItems, productCatalog, invoiceDrafts, importColumnMappings: mappings };
+    }, { importJobs: [], importJobItems: [], productCatalog: [], invoiceDrafts: [], importColumnMappings: [] });
+    const betaFeedback = await optional('beta', !!this.d.beta,
+      () => this.d.beta!.listFeedback(), []);
+    const billing = await optional('billing', !!this.d.billing, async () => {
+      const trial = await this.d.billing!.getTrial();
+      return {
+        customer: await this.d.billing!.getBillingCustomer(),
+        subscription: await this.d.billing!.getCurrentSubscription(),
+        payments: await this.d.billing!.listPaymentRecords(LIMIT),
+        // Prueba gratuita sin el hash del correo (antiabuso, no es dato exportable).
+        trial: trial ? {
+          planId: trial.planId, startedAt: trial.startedAt, endsAt: trial.endsAt,
+          convertedAt: trial.convertedAt, createdAt: trial.createdAt, updatedAt: trial.updatedAt,
+        } : null,
+        // Los eventos de webhook son globales: solo los de esta empresa.
+        events: (await this.d.billing!.listBillingEvents(LIMIT))
+          .filter((e) => e.tenantId === ctx.tenantId),
+      };
+    }, null);
+
+    const data: Record<string, unknown> = {
       exportedAt: this.now().toISOString(),
-      tenant: tenant ? { id: tenant.id, name: tenant.name, legalName: tenant.legalName, status: tenant.status, createdAt: tenant.createdAt } : null,
+      exportVersion: 2,
+      tenant: tenant ? {
+        id: tenant.id, name: tenant.name, legalName: tenant.legalName,
+        status: tenant.status, createdAt: tenant.createdAt, updatedAt: tenant.updatedAt,
+      } : null,
       settings,
-      users: members.map((m) => ({ userId: m.userId, name: m.name, email: m.email, role: m.role, active: m.active, memberSince: m.createdAt })),
-      locations, ingredients, recipes, suppliers, inventoryMovements: movements, purchases,
-      financeEntries: finance, auditLog: audit, billing,
-      note: 'Exportación de la empresa activa. No incluye contraseñas, hashes, tokens de sesión ni claves secretas.',
-    });
+      users,
+      // Invitaciones sin tokenHash (campo a campo).
+      invitations: invitations.map((i) => ({
+        id: i.id, email: i.email, role: i.role, status: i.status, invitedBy: i.invitedBy,
+        expiresAt: i.expiresAt, acceptedAt: i.acceptedAt, createdAt: i.createdAt, updatedAt: i.updatedAt,
+      })),
+      locations, ingredients, ingredientPriceHistory: priceHistory, recipes, suppliers,
+      locationStock, inventoryMovements: movements, purchases, financeEntries: finance,
+      sales: sales.sales, saleProductMappings: sales.saleProductMappings, saleHistory: sales.saleHistory,
+      deposits,
+      reportSchedules: scheduled.reportSchedules, reportRuns: scheduled.reportRuns,
+      importJobs: imports.importJobs, importJobItems: imports.importJobItems,
+      productCatalog: imports.productCatalog, importColumnMappings: imports.importColumnMappings,
+      invoiceDrafts: imports.invoiceDrafts,
+      betaFeedback, notifications,
+      legalAcceptances, privacyRequests, privacyRequestEvents, cookieConsents, securityIncidents,
+      billing, auditLog: audit,
+      note: 'Exportación completa de la empresa activa. No incluye contraseñas, hashes, tokens de sesión/invitación/recuperación, claves secretas ni credenciales. Ver manifest para secciones, exclusiones y límites.',
+    };
+    const scrubbed = scrubExportSecrets(data) as Record<string, unknown>;
+    scrubbed.manifest = {
+      sections: Object.fromEntries(EXPORT_DATA_SECTIONS.map((key) => [
+        key, Array.isArray(scrubbed[key]) ? (scrubbed[key] as unknown[]).length : null,
+      ])),
+      unavailableModules: unavailable,
+      sectionLimit: LIMIT,
+      excluded: EXPORT_EXCLUSIONS,
+    };
+    return ok(scrubbed);
   }
 
   // ───── Eliminación ─────
@@ -416,24 +610,44 @@ export function buildZip(files: Array<{ name: string; content: string }>): Uint8
   return out;
 }
 
-export const EXPORT_SECTIONS = ['users', 'ingredients', 'recipes', 'suppliers', 'inventory', 'purchases', 'finance'] as const;
+/**
+ * Secciones CSV descargables (`?format=csv&section=…`): nombre público →
+ * clave de la exportación. Los nombres históricos (inventory, finance) se
+ * mantienen; el resto usa el nombre de la sección en la exportación.
+ */
+export const EXPORT_CSV_SECTIONS: Record<string, string> = {
+  users: 'users', invitations: 'invitations', locations: 'locations',
+  ingredients: 'ingredients', 'price-history': 'ingredientPriceHistory',
+  recipes: 'recipes', suppliers: 'suppliers', 'location-stock': 'locationStock',
+  inventory: 'inventoryMovements', purchases: 'purchases', finance: 'financeEntries',
+  sales: 'sales', 'sale-mappings': 'saleProductMappings', 'sale-history': 'saleHistory',
+  deposits: 'deposits', 'report-schedules': 'reportSchedules', 'report-runs': 'reportRuns',
+  imports: 'importJobs', 'import-items': 'importJobItems', products: 'productCatalog',
+  'import-mappings': 'importColumnMappings', 'invoice-drafts': 'invoiceDrafts',
+  feedback: 'betaFeedback', notifications: 'notifications',
+  'legal-acceptances': 'legalAcceptances', 'privacy-requests': 'privacyRequests',
+  'privacy-request-events': 'privacyRequestEvents', 'cookie-consents': 'cookieConsents',
+  'security-incidents': 'securityIncidents', audit: 'auditLog',
+};
 
+export const EXPORT_SECTIONS = Object.keys(EXPORT_CSV_SECTIONS);
+
+/** Ficheros del ZIP: JSON completo + un CSV por sección + LEEME. */
 export function exportFiles(data: Record<string, unknown>): Array<{ name: string; content: string }> {
   const rows = (key: string): Array<Record<string, unknown>> =>
     (Array.isArray(data[key]) ? data[key] as Array<Record<string, unknown>> : []);
+  const csvFiles = Object.entries(EXPORT_CSV_SECTIONS)
+    .map(([section, key]) => ({ name: `${section}.csv`, content: toCsv(rows(key)) }));
+  const manifest = (data.manifest ?? {}) as { excluded?: string[] };
   return [
     { name: 'brandium-export.json', content: JSON.stringify(data, null, 2) },
-    { name: 'usuarios.csv', content: toCsv(rows('users')) },
-    { name: 'ingredientes.csv', content: toCsv(rows('ingredients')) },
-    { name: 'recetas.csv', content: toCsv(rows('recipes')) },
-    { name: 'proveedores.csv', content: toCsv(rows('suppliers')) },
-    { name: 'movimientos-inventario.csv', content: toCsv(rows('inventoryMovements')) },
-    { name: 'compras.csv', content: toCsv(rows('purchases')) },
-    { name: 'finanzas.csv', content: toCsv(rows('financeEntries')) },
+    ...csvFiles,
     {
       name: 'LEEME.txt',
-      content: 'Exportación de datos de tu empresa en Brandium.\n'
-        + 'No incluye contraseñas, hashes, tokens de sesión ni claves secretas.\n'
+      content: 'Exportación completa de datos de tu empresa en Brandium (JSON + un CSV por sección).\n'
+        + 'No incluye contraseñas, hashes, tokens de sesión/invitación/recuperación, claves secretas ni credenciales.\n'
+        + 'El manifest dentro del JSON detalla secciones, recuentos, exclusiones y límites.\n'
+        + (manifest.excluded?.length ? `Excluido:\n${manifest.excluded.map((e) => `- ${e}`).join('\n')}\n` : '')
         + 'Los registros contables y de facturación pueden conservarse por obligación legal tras una supresión.\n',
     },
   ];

@@ -6,8 +6,9 @@ import type { KitchenService } from '../services/kitchenService.ts';
 import type { PurchasingService } from '../services/purchasingService.ts';
 import type { FinanceService } from '../services/financeService.ts';
 import type { AdvisorService } from '../services/advisorService.ts';
-import { REPORT_IDS, type ReportsService } from '../services/reportsService.ts';
+import { REPORT_IDS, reportFilename, type ReportsService } from '../services/reportsService.ts';
 import { reportToCsv } from '../services/reportCsv.ts';
+import { reportToPdf } from '../services/reportPdf.ts';
 import type { ServiceResult } from '../services/result.ts';
 import type { AuthContext, AuthService } from '../services/authService.ts';
 import type { AuditService } from '../services/auditService.ts';
@@ -15,7 +16,7 @@ import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
 import type { BillingService } from '../services/billingService.ts';
 import type { ExperienceService } from '../services/experienceService.ts';
-import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
+import { buildZip, exportFiles, toCsv, EXPORT_CSV_SECTIONS, type PrivacyService } from '../services/privacyService.ts';
 import type { BetaService } from '../services/betaService.ts';
 import type { SalesService } from '../services/salesService.ts';
 import type { SmartImportService } from '../services/smartImportService.ts';
@@ -370,6 +371,28 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       if (!result.ok) return sendResult(c.res, result);
       sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
     });
+    // Verificación en dos pasos (2FA TOTP): cualquier usuario autenticado sobre
+    // su propia cuenta (permiso 'authenticated' de /api/auth/*). La auditoría
+    // registra solo la acción: ni el secreto ni los códigos van al registro.
+    add('GET', '/api/auth/two-factor', async (c) =>
+      json(c, 200, await auth.twoFactorStatus(c.auth as AuthContext)));
+    add('POST', '/api/auth/two-factor/setup', async (c) =>
+      sendResult(c.res, await auth.beginTwoFactorSetup(c.auth as AuthContext, await readJson(c.req), c.ip)));
+    add('POST', '/api/auth/two-factor/confirm', async (c) => {
+      const result = await auth.confirmTwoFactorSetup(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Activar verificación en dos pasos (2FA)' });
+      return sendResult(c.res, result);
+    });
+    add('POST', '/api/auth/two-factor/disable', async (c) => {
+      const result = await auth.disableTwoFactor(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Desactivar verificación en dos pasos (2FA)' });
+      return sendResult(c.res, result);
+    });
+    add('POST', '/api/auth/two-factor/recovery-codes', async (c) => {
+      const result = await auth.regenerateRecoveryCodes(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Regenerar códigos de recuperación 2FA' });
+      return sendResult(c.res, result);
+    });
     add('GET', '/api/auth/sessions', async (c) => json(c, 200, await auth.listSessions(c.auth as AuthContext)));
     add('DELETE', '/api/auth/sessions/:id', async (c) => sendResult(c.res, await auth.revokeSession(c.auth as AuthContext, c.id)));
     add('POST', '/api/auth/password', async (c) => {
@@ -715,7 +738,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     if (admin.deposits) {
       const deposits = admin.deposits;
       const dctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
-      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview(c.query.get('locationId') ?? undefined)));
+      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview(
+        c.query.get('locationId') ?? undefined, c.query.get('supplierId') ?? undefined)));
       add('POST', '/api/deposits', async (c) =>
         sendResult(c.res, await deposits.create(dctx(c), await readJson(c.req)), 201));
       add('PUT', '/api/deposits/:id', async (c) =>
@@ -788,12 +812,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
           });
           return void c.res.end(zip);
         }
-        const sectionMap: Record<string, string> = {
-          users: 'users', ingredients: 'ingredients', recipes: 'recipes', suppliers: 'suppliers',
-          inventory: 'inventoryMovements', purchases: 'purchases', finance: 'financeEntries',
-        };
         const section = c.query.get('section') ?? '';
-        const key = sectionMap[section];
+        const key = EXPORT_CSV_SECTIONS[section];
         if (!key) throw new HttpError(400, 'Sección CSV no válida');
         const rows = Array.isArray(result.value[key]) ? result.value[key] as Array<Record<string, unknown>> : [];
         c.res.writeHead(200, {
@@ -853,22 +873,28 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       add('GET', `/api/reports/${rid}`, async (c) => {
         const q = c.query;
         const format = q.get('format');
-        if (format && format !== 'json' && format !== 'csv') throw new HttpError(400, 'Formato no válido (json o csv)');
+        if (format && format !== 'json' && format !== 'csv' && format !== 'pdf') throw new HttpError(400, 'Formato no válido (json, csv o pdf)');
         const months = q.get('months');
         const result = await reports.build(rid, {
           ...(q.get('from') ? { from: q.get('from') as string } : {}),
           ...(q.get('to') ? { to: q.get('to') as string } : {}),
           ...(q.get('month') ? { month: q.get('month') as string } : {}),
           ...(months ? { months: Number(months) } : {}),
+          // Sin locationId (o vacío) = todos los locales; con él, solo ese
+          // (el servicio valida que exista en la empresa: 400 si no).
+          ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}),
         });
-        if (!result.ok || format !== 'csv') return sendResult(c.res, result);
+        if (!result.ok || (format !== 'csv' && format !== 'pdf')) return sendResult(c.res, result);
+        const isPdf = format === 'pdf';
+        const data = isPdf ? reportToPdf(result.value) : reportToCsv(result.value);
         c.res.writeHead(200, {
           ...SECURITY_HEADERS,
-          'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="brandium-${rid}-${result.value.generatedAt.slice(0, 10)}.csv"`,
+          'Content-Type': isPdf ? 'application/pdf' : 'text/csv; charset=utf-8',
+          ...(isPdf ? { 'Content-Length': String((data as Buffer).length) } : {}),
+          'Content-Disposition': `attachment; filename="${reportFilename(result.value, isPdf ? 'pdf' : 'csv')}"`,
           'Cache-Control': 'no-store',
         });
-        c.res.end(reportToCsv(result.value));
+        c.res.end(data);
       });
     }
   }

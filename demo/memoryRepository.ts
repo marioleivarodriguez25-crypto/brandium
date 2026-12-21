@@ -1,7 +1,7 @@
 import type {
   FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
 } from '../src/shared/types.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, SessionRecord, TwoFactorRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
 import { currentTenantId } from '../src/tenancy/context.ts';
@@ -73,6 +73,8 @@ interface Global {
   sessions: SessionRecord[];
   authTokens: AuthTokenRecord[];
   authEvents: Array<{ key: string; at: string }>;
+  twoFactor: TwoFactorRecord[];
+  recoveryCodes: RecoveryCodeRecord[];
   tenants: Tenant[];
   memberships: Membership[];
   invitations: Invitation[];
@@ -90,7 +92,7 @@ const empty = (): State => ({
 });
 
 const emptyGlobal = (): Global => ({
-  users: [], sessions: [], authTokens: [], authEvents: [],
+  users: [], sessions: [], authTokens: [], authEvents: [], twoFactor: [], recoveryCodes: [],
   tenants: [{
     id: DEFAULT_TENANT_ID, name: DEFAULT_TENANT_NAME, legalName: null, status: 'active', config: {},
     createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
@@ -306,13 +308,18 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return true;
   }
   async deleteSupplier(id: string) {
-    if (this.s.purchases.some((p) => p.supplierId === id) || this.s.ingredients.some((i) => i.supplierId === id)) throw new Error('FOREIGN KEY constraint failed'); // RESTRICT, igual que SQLite
+    if (this.s.purchases.some((p) => p.supplierId === id) || this.s.ingredients.some((i) => i.supplierId === id)
+      || this.s.deposits.some((d) => d.supplierId === id)) throw new Error('FOREIGN KEY constraint failed'); // RESTRICT, igual que SQLite
     const n = this.s.suppliers.length;
     this.s.suppliers = this.s.suppliers.filter((x) => x.id !== id);
     return this.s.suppliers.length < n;
   }
   async supplierDependencies(id: string) {
-    return { ingredients: this.s.ingredients.filter((i) => i.supplierId === id).length, purchases: this.s.purchases.filter((p) => p.supplierId === id).length };
+    return {
+      ingredients: this.s.ingredients.filter((i) => i.supplierId === id).length,
+      purchases: this.s.purchases.filter((p) => p.supplierId === id).length,
+      deposits: this.s.deposits.filter((d) => d.supplierId === id).length,
+    };
   }
 
   // ───── Movimientos (libro inmutable) ─────
@@ -462,6 +469,41 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
   async pruneAuthEvents(beforeIso: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.at > beforeIso); }
   async clearAuthEvents(keyHash: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.key !== keyHash); }
+  // 2FA TOTP (demo): el secreto llega cifrado con clave efímera de la pestaña
+  // y los códigos de recuperación hasheados, igual que en el servidor real.
+  async getTwoFactor(userId: string) { const r = this.g.twoFactor.find((x) => x.userId === userId); return r ? clone(r) : null; }
+  async savePendingTwoFactor(record: TwoFactorRecord) {
+    if (!this.g.users.some((u) => u.id === record.userId)) throw new Error('FOREIGN KEY constraint failed');
+    const i = this.g.twoFactor.findIndex((x) => x.userId === record.userId);
+    if (i >= 0) this.g.twoFactor[i] = clone(record); else this.g.twoFactor.push(clone(record));
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]) {
+    await this.savePendingTwoFactor(record);
+    this.g.recoveryCodes = [...this.g.recoveryCodes.filter((c) => c.userId !== record.userId), ...clone(recoveryCodes)];
+  }
+  async disableTwoFactor(userId: string) {
+    this.g.twoFactor = this.g.twoFactor.filter((x) => x.userId !== userId);
+    this.g.recoveryCodes = this.g.recoveryCodes.filter((c) => c.userId !== userId);
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]) {
+    this.g.recoveryCodes = [...this.g.recoveryCodes.filter((c) => c.userId !== userId), ...clone(recoveryCodes)];
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string) {
+    const c = this.g.recoveryCodes.find((x) => x.userId === userId && x.codeHash === codeHash && !x.usedAt);
+    if (!c) return false;
+    c.usedAt = usedAt;
+    return true;
+  }
+  async countUnusedRecoveryCodes(userId: string) {
+    return this.g.recoveryCodes.filter((c) => c.userId === userId && !c.usedAt).length;
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string) {
+    const r = this.g.twoFactor.find((x) => x.userId === userId && x.status === 'enabled');
+    if (!r || (r.lastUsedCounter !== null && r.lastUsedCounter >= counter)) return false;
+    r.lastUsedCounter = counter;
+    r.updatedAt = updatedAt;
+    return true;
+  }
   async createNotification(n: NotificationRecord) {
     if (this.s.notifications.some((x) => x.dedupeKey === n.dedupeKey)) return false;
     this.s.notifications.push({ ...clone(n), tenantId: currentTenantId() });
@@ -481,6 +523,10 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     let count = 0;
     for (const n of this.s.notifications) if (!n.readAt) { n.readAt = readAt; count++; }
     return count;
+  }
+  async listActiveTenantIds() {
+    // En la demo el worker no corre (no hay servidor); equivalente en memoria.
+    return this.g.tenants.filter((t) => t.status === 'active').map((t) => t.id);
   }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
@@ -715,6 +761,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
 
   // ───── Informes programados: estado por empresa, sin mezcla entre tenants ─────
   async createSchedule(r: ReportScheduleRecord) {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_schedules location');
+    }
     this.s.reportSchedules.push({ ...clone(r), tenantId: currentTenantId() });
   }
   async listSchedules() {
@@ -725,6 +774,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return x ? clone(x) : null;
   }
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_schedules location');
+    }
     const i = this.s.reportSchedules.findIndex((x) => x.id === r.id);
     if (i < 0) return false;
     this.s.reportSchedules[i] = { ...clone(r), tenantId: currentTenantId() };
@@ -737,6 +789,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return this.s.reportSchedules.length < n;
   }
   async createRun(r: ReportRunRecord) {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_runs location');
+    }
     if (r.scheduleId && this.s.reportRuns.some(
       (x) => x.scheduleId === r.scheduleId && x.scheduledFor === r.scheduledFor)) {
       throw new Error('UNIQUE constraint failed: report_runs_schedule_due');
@@ -762,7 +817,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
 
   // ───── Fianzas: estado por empresa, sin mezcla entre tenants ─────
   async createDeposit(r: DepositRecord) {
-    this.s.deposits.push({ ...clone(r), tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
+    // FK emulada: el proveedor vinculado debe ser de esta empresa.
+    if (r.supplierId && !this.s.suppliers.some((x) => x.id === r.supplierId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.deposits.push({ ...clone(r), supplierId: r.supplierId ?? null, tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
   }
   async listDeposits() {
     return clone([...this.s.deposits].sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
@@ -774,7 +831,8 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const i = this.s.deposits.findIndex((x) => x.id === r.id);
     if (i < 0) return false;
-    this.s.deposits[i] = { ...clone(r), tenantId: currentTenantId(), locationId: r.locationId ?? this.s.deposits[i]!.locationId ?? this.primaryLocation().id };
+    if (r.supplierId && !this.s.suppliers.some((x) => x.id === r.supplierId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.deposits[i] = { ...clone(r), supplierId: r.supplierId ?? null, tenantId: currentTenantId(), locationId: r.locationId ?? this.s.deposits[i]!.locationId ?? this.primaryLocation().id };
     return true;
   }
   async deleteDeposit(id: string): Promise<boolean> {
@@ -931,6 +989,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 15; }
+  schemaVersion(): number { return 18; }
   close(): void { /* nada que cerrar */ }
 }

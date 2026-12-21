@@ -8,7 +8,7 @@ import type {
 import type { UnitCode } from '../shared/engine/units.ts';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, SessionRecord, TwoFactorRecord, UserRecord, Role } from '../shared/accounts.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import type {
@@ -38,7 +38,7 @@ import { Decimal } from '../shared/engine/decimal.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 18;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -751,6 +751,33 @@ CREATE TABLE IF NOT EXISTS ingredient_location_stock (
 CREATE INDEX IF NOT EXISTS idx_ingredient_location_stock_tenant_location
   ON ingredient_location_stock(tenant_id, location_id);
 `;
+
+/** Migración v18 (2FA TOTP): verificación en dos pasos por usuario.
+ *  Identidad global (sin tenant_id), como users/sessions/auth_tokens: el login
+ *  ocurre antes de elegir empresa. El secreto solo vive CIFRADO
+ *  (AES-256-GCM, clave en el entorno; src/services/totp.ts) y los códigos de
+ *  recuperación solo hasheados (SHA-256). En PostgreSQL manda 0016. */
+const MIGRATION_V18_TABLES = `
+CREATE TABLE IF NOT EXISTS user_two_factor (
+  user_id           TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  secret_ciphertext TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('pending','enabled')),
+  last_used_counter INTEGER,
+  pending_expires_at TEXT,
+  created_at        TEXT NOT NULL,
+  confirmed_at      TEXT,
+  updated_at        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_recovery_codes (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash  TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  used_at    TEXT,
+  UNIQUE (user_id, code_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON user_recovery_codes(user_id);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -1026,6 +1053,63 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         throw err;
       }
     }
+    if (version < 16) {
+      if (version >= 1) this.backupBeforeMigration(path, 16);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV16();
+        this.db.exec('PRAGMA user_version = 16');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 17) {
+      if (version >= 1) this.backupBeforeMigration(path, 17);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV17();
+        this.db.exec('PRAGMA user_version = 17');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 18) {
+      if (version >= 1) this.backupBeforeMigration(path, 18);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V18_TABLES);
+        this.db.exec('PRAGMA user_version = 18');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  /** v17 fianzas-proveedor: supplier_id opcional en deposits (NULL = solo
+   *  texto libre; las fianzas existentes quedan así). FK simple a suppliers
+   *  con RESTRICT como ingredientes; el servicio valida que el proveedor sea
+   *  de la empresa. En PostgreSQL manda 0015 con FK compuesta y RLS. */
+  private migrateV17(): void {
+    this.addColumn('deposits', 'supplier_id', 'TEXT REFERENCES suppliers(id) ON DELETE RESTRICT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_deposits_tenant_supplier ON deposits(tenant_id, supplier_id)');
+  }
+
+  /** v16 informes por local: location_id en programaciones e historial
+   *  (NULL = todos los locales; lo existente no cambia) y nombre del local
+   *  al generar. Sin RLS en SQLite: aislamiento por tenant_id y el servicio
+   *  valida que el local sea de la empresa. En PostgreSQL manda 0014. */
+  private migrateV16(): void {
+    this.addColumn('report_schedules', 'location_id', 'TEXT REFERENCES locations(id) ON DELETE RESTRICT');
+    this.addColumn('report_runs', 'location_id', 'TEXT REFERENCES locations(id) ON DELETE RESTRICT');
+    this.addColumn('report_runs', 'location_name', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_report_schedules_tenant_location ON report_schedules(tenant_id, location_id)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_report_runs_tenant_location ON report_runs(tenant_id, location_id)');
   }
 
   /** v15 stock por local: existencias y mínimo históricos al principal, sin pérdida. */
@@ -1365,6 +1449,87 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     this.db.prepare('DELETE FROM auth_events WHERE key = ?').run(keyHash);
   }
 
+  // ───── Verificación en dos pasos TOTP (identidad global; secreto cifrado,
+  // códigos de recuperación hasheados: aquí nunca llega nada en claro) ─────
+  async getTwoFactor(userId: string): Promise<TwoFactorRecord | null> {
+    const r = this.db.prepare('SELECT * FROM user_two_factor WHERE user_id = ?').get(userId) as Row | undefined;
+    return r ? {
+      userId: r.user_id as string, secretCiphertext: r.secret_ciphertext as string,
+      status: r.status as TwoFactorRecord['status'],
+      lastUsedCounter: (r.last_used_counter as number | null) ?? null,
+      pendingExpiresAt: (r.pending_expires_at as string | null) ?? null,
+      createdAt: r.created_at as string,
+      confirmedAt: (r.confirmed_at as string | null) ?? null,
+      updatedAt: r.updated_at as string,
+    } : null;
+  }
+  private upsertTwoFactor(r: TwoFactorRecord): void {
+    this.db.prepare(
+      `INSERT INTO user_two_factor (user_id, secret_ciphertext, status, last_used_counter, pending_expires_at, created_at, confirmed_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(user_id) DO UPDATE SET secret_ciphertext=excluded.secret_ciphertext, status=excluded.status,
+         last_used_counter=excluded.last_used_counter, pending_expires_at=excluded.pending_expires_at,
+         created_at=excluded.created_at, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at`,
+    ).run(r.userId, r.secretCiphertext, r.status, r.lastUsedCounter, r.pendingExpiresAt, r.createdAt, r.confirmedAt, r.updatedAt);
+  }
+  private insertRecoveryCodes(codes: RecoveryCodeRecord[]): void {
+    const stmt = this.db.prepare('INSERT INTO user_recovery_codes (id, user_id, code_hash, created_at, used_at) VALUES (?,?,?,?,?)');
+    for (const c of codes) stmt.run(c.id, c.userId, c.codeHash, c.createdAt, c.usedAt);
+  }
+  async savePendingTwoFactor(record: TwoFactorRecord): Promise<void> {
+    this.upsertTwoFactor(record);
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.upsertTwoFactor(record);
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(record.userId);
+      this.insertRecoveryCodes(recoveryCodes);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async disableTwoFactor(userId: string): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM user_two_factor WHERE user_id = ?').run(userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
+      this.insertRecoveryCodes(recoveryCodes);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string): Promise<boolean> {
+    return Number(this.db.prepare(
+      'UPDATE user_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL',
+    ).run(usedAt, userId, codeHash).changes) > 0;
+  }
+  async countUnusedRecoveryCodes(userId: string): Promise<number> {
+    return Number((this.db.prepare(
+      'SELECT COUNT(*) AS n FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL',
+    ).get(userId) as Row).n);
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string): Promise<boolean> {
+    return Number(this.db.prepare(
+      `UPDATE user_two_factor SET last_used_counter = ?, updated_at = ?
+        WHERE user_id = ? AND status = 'enabled' AND (last_used_counter IS NULL OR last_used_counter < ?)`,
+    ).run(counter, updatedAt, userId, counter).changes) > 0;
+  }
+
   // ───── Notificaciones persistentes (S5) ─────
   async createNotification(n: NotificationRecord): Promise<boolean> {
     const r = this.db.prepare(
@@ -1392,6 +1557,12 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async markAllNotificationsRead(readAt: string): Promise<number> {
     const r = this.db.prepare('UPDATE notifications SET read_at = ? WHERE tenant_id = ? AND read_at IS NULL').run(readAt, this.tid());
     return Number(r.changes);
+  }
+  async listActiveTenantIds(): Promise<string[]> {
+    // Solo ids de empresas activas para el worker; sin datos de ninguna.
+    return (this.db.prepare(
+      "SELECT id FROM tenants WHERE status = 'active' ORDER BY created_at, id",
+    ).all() as Row[]).map((r) => r.id as string);
   }
 
   // ───── Privacidad y cumplimiento legal (S6) ─────
@@ -1565,6 +1736,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       dayOfMonth: r.day_of_month === null ? null : Number(r.day_of_month),
       timeOfDay: r.time_of_day as string, timezone: r.timezone as string,
       recipients: JSON.parse(r.recipients_json as string) as string[],
+      locationId: (r.location_id as string | null) ?? null,
       active: r.active === 1,
       lastRunAt: (r.last_run_at as string | null) ?? null,
       nextRunAt: (r.next_run_at as string | null) ?? null,
@@ -1575,10 +1747,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createSchedule(r: ReportScheduleRecord): Promise<void> {
     this.db.prepare(
       `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
-         time_of_day, timezone, recipients_json, active, last_run_at, next_run_at, created_by, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         time_of_day, timezone, recipients_json, location_id, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(r.id, this.tid(), r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth,
-      r.timeOfDay, r.timezone, JSON.stringify(r.recipients), r.active ? 1 : 0,
+      r.timeOfDay, r.timezone, JSON.stringify(r.recipients), r.locationId, r.active ? 1 : 0,
       r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt);
   }
   async listSchedules(): Promise<ReportScheduleRecord[]> {
@@ -1593,10 +1765,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
     const res = this.db.prepare(
       `UPDATE report_schedules SET report_id=?, format=?, frequency=?, day_of_week=?, day_of_month=?,
-         time_of_day=?, timezone=?, recipients_json=?, active=?, last_run_at=?, next_run_at=?, updated_at=?
+         time_of_day=?, timezone=?, recipients_json=?, location_id=?, active=?, last_run_at=?, next_run_at=?, updated_at=?
        WHERE id=? AND tenant_id=?`,
     ).run(r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-      JSON.stringify(r.recipients), r.active ? 1 : 0, r.lastRunAt, r.nextRunAt, r.updatedAt, r.id, this.tid());
+      JSON.stringify(r.recipients), r.locationId, r.active ? 1 : 0, r.lastRunAt, r.nextRunAt, r.updatedAt, r.id, this.tid());
     return Number(res.changes) > 0;
   }
   async deleteSchedule(id: string): Promise<boolean> {
@@ -1612,6 +1784,8 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       status: r.status as ReportRunRecord['status'],
       deliveryStatus: r.delivery_status as ReportRunRecord['deliveryStatus'],
       recipients: JSON.parse(r.recipients_json as string) as string[],
+      locationId: (r.location_id as string | null) ?? null,
+      locationName: (r.location_name as string | null) ?? null,
       scheduledFor: r.scheduled_for as string, generatedAt: r.generated_at as string,
       report: r.report_json ? JSON.parse(r.report_json as string) : null,
       errorMessage: (r.error_message as string | null) ?? null,
@@ -1621,10 +1795,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createRun(r: ReportRunRecord): Promise<void> {
     this.db.prepare(
       `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
-         recipients_json, scheduled_for, generated_at, report_json, error_message, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         recipients_json, location_id, location_name, scheduled_for, generated_at, report_json, error_message, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(r.id, this.tid(), r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
-      JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+      JSON.stringify(r.recipients), r.locationId, r.locationName, r.scheduledFor, r.generatedAt,
       r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt);
   }
   async listRuns(limit = 50): Promise<ReportRunRecord[]> {
@@ -1651,6 +1825,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       id: r.id as string, tenantId: r.tenant_id as string,
       locationId: (r.location_id as string | null) ?? null,
       concept: r.concept as DepositRecord['concept'],
+      supplierId: (r.supplier_id as string | null) ?? null,
       counterparty: r.counterparty as string,
       amount: r.amount as string,
       deliveredAt: r.delivered_at as string,
@@ -1667,11 +1842,11 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async createDeposit(r: DepositRecord): Promise<void> {
     this.db.prepare(
-      `INSERT INTO deposits (id, tenant_id, location_id, concept, counterparty, amount, delivered_at, due_at,
+      `INSERT INTO deposits (id, tenant_id, location_id, concept, supplier_id, counterparty, amount, delivered_at, due_at,
          status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
          created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    ).run(r.id, this.tid(), this.locOrPrimary(r.locationId), r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), this.locOrPrimary(r.locationId), r.concept, r.supplierId ?? null, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
       r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt);
   }
@@ -1686,10 +1861,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const res = this.db.prepare(
-      `UPDATE deposits SET location_id=COALESCE(?, location_id), concept=?, counterparty=?, amount=?, delivered_at=?, due_at=?, status=?,
+      `UPDATE deposits SET location_id=COALESCE(?, location_id), concept=?, supplier_id=?, counterparty=?, amount=?, delivered_at=?, due_at=?, status=?,
          returned_amount=?, retained_amount=?, returned_at=?, notes=?, events_json=?, updated_at=?
        WHERE id=? AND tenant_id=?`,
-    ).run(r.locationId ?? null, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
+    ).run(r.locationId ?? null, r.concept, r.supplierId ?? null, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
       r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
       JSON.stringify(r.events), r.updatedAt, r.id, this.tid());
     return Number(res.changes) > 0;
@@ -2742,10 +2917,11 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     return Number(res.changes) > 0;
   }
 
-  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
+  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number; deposits: number }> {
     const a = this.db.prepare('SELECT COUNT(*) AS n FROM ingredients WHERE supplier_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
     const b = this.db.prepare('SELECT COUNT(*) AS n FROM purchases WHERE supplier_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
-    return { ingredients: Number(a.n), purchases: Number(b.n) };
+    const c = this.db.prepare('SELECT COUNT(*) AS n FROM deposits WHERE supplier_id = ? AND tenant_id = ?').get(id, this.tid()) as Row;
+    return { ingredients: Number(a.n), purchases: Number(b.n), deposits: Number(c.n) };
   }
 
   // ───── Movimientos ─────

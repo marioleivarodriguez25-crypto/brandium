@@ -20,9 +20,11 @@ import { BetaService } from '../services/betaService.ts';
 import { SalesService } from '../services/salesService.ts';
 import { SmartImportService } from '../services/smartImportService.ts';
 import { ScheduledReportsService } from '../services/scheduledReportsService.ts';
+import { NotificationsWorker, notificationsIntervalFromEnv } from '../services/notificationsWorker.ts';
 import { DepositsService } from '../services/depositsService.ts';
 import { LocationsService } from '../services/locationsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
+import { twoFactorKeyFromEnv } from '../services/totp.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
 import { logEvent } from './observability.ts';
@@ -44,7 +46,7 @@ const repo = data.repo;
 const service = new KitchenService({ repo });
 const purchasing = new PurchasingService({ repo, locations: data.locations });
 const finance = new FinanceService({ repo, locations: data.locations });
-const reports = new ReportsService({ kitchen: service, purchasing, finance });
+const reports = new ReportsService({ kitchen: service, purchasing, finance, locations: data.locations });
 const advisor = new AdvisorService({ repo, kitchen: service, purchasing, finance });
 // Correo transaccional (S3): proveedor por entorno; una configuración inválida
 // (p. ej. MAIL_PROVIDER=dev en producción o falta la clave) impide arrancar.
@@ -86,14 +88,28 @@ const billing = new BillingService({
       .filter((m) => m.role === 'owner')
       .map((m) => m.tenant.id),
 });
+// 2FA TOTP: la clave que cifra los secretos en reposo vive solo en el entorno
+// (BRANDIUM_2FA_ENCRYPTION_KEY, 32 bytes base64/hex). Sin ella el 2FA no se
+// puede activar; una clave presente pero inválida impide arrancar.
+let twoFactorKey;
+try {
+  twoFactorKey = twoFactorKeyFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+console.log(twoFactorKey
+  ? 'Verificación en dos pasos (2FA): disponible para activar en Mi cuenta.'
+  : 'Verificación en dos pasos (2FA): sin configurar (falta BRANDIUM_2FA_ENCRYPTION_KEY; no se puede activar). Ver docs/AUTH.md.');
 const settings = new SettingsService(data.store);
 const audit = new AuditService(data.store);
 const auth = new AuthService({
     store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl,
+    twoFactorEncryptionKey: twoFactorKey,
     assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
-const deposits = new DepositsService({ store: data.deposits, locations: data.locations });
+const deposits = new DepositsService({ store: data.deposits, locations: data.locations, suppliers: repo });
 const locations = new LocationsService({
   store: data.locations, sales: data.sales, repo, deposits: data.deposits,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
@@ -103,7 +119,7 @@ const salesService = new SalesService({ sales: data.sales, locations: data.locat
 // Informes programados: correo solo si hay proveedor real (mailerFromEnv);
 // sin él, los informes quedan en el historial para descargar.
 const scheduledReports = new ScheduledReportsService({
-  store: data.scheduledReports, reports, mailer: mail.mailer,
+  store: data.scheduledReports, reports, locations: data.locations, mailer: mail.mailer,
 });
 const admin = {
   auth,
@@ -127,6 +143,8 @@ const admin = {
   }),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing, locations: data.locations,
+    sales: data.sales, scheduledReports: data.scheduledReports, deposits: data.deposits,
+    smartImport: data.smartImport, beta: data.beta,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
   }),
 };
@@ -142,6 +160,33 @@ const reportsTimer = setInterval(() => {
 }, 60_000);
 reportsTimer.unref();
 
+// Worker de notificaciones: genera los avisos de hechos reales (stock por
+// local, fianzas, Food Cost…) de cada empresa activa en su contexto RLS,
+// sin depender de consultar la pantalla. Intervalo configurable
+// (BRANDIUM_NOTIFICATIONS_INTERVAL_MS, defecto 5 min, 0 = apagado); una
+// configuración inválida impide arrancar. El dedupe evita duplicados entre
+// pasadas e instancias; cada pasada deja un log estructurado sin secretos.
+let notificationsIntervalMs;
+try {
+  notificationsIntervalMs = notificationsIntervalFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+const notificationsWorker = new NotificationsWorker({
+  intervalMs: notificationsIntervalMs,
+  log: logEvent,
+  runPass: () => experience.syncNotificationsAllTenants((tenantId, err) => {
+    logEvent('warn', 'notifications_worker_tenant_error', {
+      tenantId, error: err instanceof Error ? err.message : 'error desconocido',
+    });
+  }),
+});
+console.log(notificationsWorker.enabled
+  ? `Notificaciones: worker en segundo plano cada ${Math.round(notificationsIntervalMs / 1000)} s.`
+  : 'Notificaciones: worker apagado (BRANDIUM_NOTIFICATIONS_INTERVAL_MS=0); nacen al consultar.');
+notificationsWorker.start();
+
 server.listen(port, host, () => {
   logEvent('info', 'server_started', { appEnv, host, port, db: data.describe });
 });
@@ -155,8 +200,13 @@ function shutdown(signal: string): void {
   logEvent('info', 'server_shutdown', { signal });
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
+  clearInterval(reportsTimer);
   server.close(() => {
-    data.close().finally(() => process.exit(0));
+    // Parada limpia del worker: espera su pasada en curso antes de cerrar la BD.
+    notificationsWorker.stop()
+      .catch(() => undefined)
+      .then(() => data.close())
+      .finally(() => process.exit(0));
   });
 }
 process.on('SIGINT', () => shutdown('SIGINT'));

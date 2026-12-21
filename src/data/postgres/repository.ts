@@ -5,7 +5,7 @@ import type {
   Recipe, RecipeLine, Supplier,
 } from '../../shared/types.ts';
 import type { UnitCode } from '../../shared/engine/units.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, Role, SessionRecord, TwoFactorRecord, UserRecord } from '../../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../../shared/tenancy.ts';
 import { tenantContext } from '../../tenancy/context.ts';
 import type { Repository } from '../repository.ts';
@@ -554,12 +554,13 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     if (!isUuid(id)) return false;
     return (await this.q('DELETE FROM suppliers WHERE id = $1::uuid AND tenant_id = brandium_current_tenant() RETURNING id', [id])).length > 0;
   }
-  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
-    if (!isUuid(id)) return { ingredients: 0, purchases: 0 };
+  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number; deposits: number }> {
+    if (!isUuid(id)) return { ingredients: 0, purchases: 0, deposits: 0 };
     const r = (await this.q(
       `SELECT (SELECT count(*) FROM ingredients WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS i,
-              (SELECT count(*) FROM purchases WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS p`, [id]))[0]!;
-    return { ingredients: n(r.i), purchases: n(r.p) };
+              (SELECT count(*) FROM purchases WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS p,
+              (SELECT count(*) FROM deposits WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS d`, [id]))[0]!;
+    return { ingredients: n(r.i), purchases: n(r.p), deposits: n(r.d) };
   }
 
   // ───── Movimientos (libro inmutable) ─────
@@ -897,6 +898,94 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     await this.qg('DELETE FROM auth_events WHERE key = $1', [keyHash]);
   }
 
+  // ───── Verificación en dos pasos TOTP (identidad global sin RLS, como auth_tokens;
+  // el secreto llega cifrado y los códigos de recuperación hasheados) ─────
+  async getTwoFactor(userId: string): Promise<TwoFactorRecord | null> {
+    if (!isUuid(userId)) return null;
+    const r = await this.qg(
+      `SELECT user_id::text AS user_id, secret_ciphertext, status,
+              last_used_counter::text AS last_used_counter,
+              ${TS('pending_expires_at')} AS pending_expires_at,
+              ${TS('created_at')} AS created_at, ${TS('confirmed_at')} AS confirmed_at,
+              ${TS('updated_at')} AS updated_at
+         FROM user_two_factor WHERE user_id = $1::uuid`, [userId]);
+    const x = r[0];
+    return x ? {
+      userId: s(x.user_id), secretCiphertext: s(x.secret_ciphertext),
+      status: s(x.status) as TwoFactorRecord['status'],
+      lastUsedCounter: sn(x.last_used_counter) === null ? null : Number(sn(x.last_used_counter)),
+      pendingExpiresAt: sn(x.pending_expires_at), createdAt: s(x.created_at),
+      confirmedAt: sn(x.confirmed_at), updatedAt: s(x.updated_at),
+    } : null;
+  }
+  private async upsertTwoFactor(r: TwoFactorRecord): Promise<void> {
+    await this.qg(
+      `INSERT INTO user_two_factor (user_id, secret_ciphertext, status, last_used_counter, pending_expires_at, created_at, confirmed_at, updated_at)
+       VALUES ($1::uuid,$2,$3,$4::bigint,$5::timestamptz,$6::timestamptz,$7::timestamptz,$8::timestamptz)
+       ON CONFLICT (user_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, status=EXCLUDED.status,
+         last_used_counter=EXCLUDED.last_used_counter, pending_expires_at=EXCLUDED.pending_expires_at,
+         created_at=EXCLUDED.created_at, confirmed_at=EXCLUDED.confirmed_at, updated_at=EXCLUDED.updated_at`,
+      [r.userId, r.secretCiphertext, r.status, r.lastUsedCounter, r.pendingExpiresAt, r.createdAt, r.confirmedAt, r.updatedAt],
+    );
+  }
+  private async insertRecoveryCodes(codes: RecoveryCodeRecord[]): Promise<void> {
+    for (const c of codes) {
+      await this.qg(
+        `INSERT INTO user_recovery_codes (id, user_id, code_hash, created_at, used_at)
+         VALUES ($1::uuid,$2::uuid,$3,$4::timestamptz,$5::timestamptz)`,
+        [c.id, c.userId, c.codeHash, c.createdAt, c.usedAt],
+      );
+    }
+  }
+  async savePendingTwoFactor(record: TwoFactorRecord): Promise<void> {
+    await this.upsertTwoFactor(record);
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    // Una transacción: activación y códigos nuevos entran juntos o no entra nada.
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.upsertTwoFactor(record);
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [record.userId]);
+      await this.insertRecoveryCodes(recoveryCodes);
+    });
+  }
+  async disableTwoFactor(userId: string): Promise<void> {
+    if (!isUuid(userId)) return;
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [userId]);
+      await this.qg('DELETE FROM user_two_factor WHERE user_id = $1::uuid', [userId]);
+    });
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [userId]);
+      await this.insertRecoveryCodes(recoveryCodes);
+    });
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string): Promise<boolean> {
+    if (!isUuid(userId)) return false;
+    const r = await this.qg(
+      `UPDATE user_recovery_codes SET used_at = $3::timestamptz
+        WHERE user_id = $1::uuid AND code_hash = $2 AND used_at IS NULL RETURNING id`,
+      [userId, codeHash, usedAt]);
+    return r.length > 0;
+  }
+  async countUnusedRecoveryCodes(userId: string): Promise<number> {
+    if (!isUuid(userId)) return 0;
+    return n((await this.qg(
+      'SELECT count(*)::int AS n FROM user_recovery_codes WHERE user_id = $1::uuid AND used_at IS NULL',
+      [userId]))[0]!.n);
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string): Promise<boolean> {
+    if (!isUuid(userId)) return false;
+    const r = await this.qg(
+      `UPDATE user_two_factor SET last_used_counter = $2::bigint, updated_at = $3::timestamptz
+        WHERE user_id = $1::uuid AND status = 'enabled'
+          AND (last_used_counter IS NULL OR last_used_counter < $2::bigint)
+        RETURNING user_id`,
+      [userId, counter, updatedAt]);
+    return r.length > 0;
+  }
+
   // ───── Notificaciones persistentes (S5) ─────
   async createNotification(n: NotificationRecord): Promise<boolean> {
     const r = await this.q(
@@ -933,6 +1022,11 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       `UPDATE notifications SET read_at = $1::timestamptz
         WHERE tenant_id = brandium_current_tenant() AND read_at IS NULL RETURNING id::text AS id`, [readAt]);
     return r.length;
+  }
+  async listActiveTenantIds(): Promise<string[]> {
+    // Función estrecha de 0017: solo ids de empresas activas, sin datos.
+    const r = await this.qg('SELECT brandium_active_tenants()::text AS id');
+    return r.map((x) => s(x.id));
   }
 
   // ───── Privacidad y cumplimiento legal (S6) ─────
@@ -1140,6 +1234,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       dayOfMonth: x.day_of_month === null || x.day_of_month === undefined ? null : n(x.day_of_month),
       timeOfDay: s(x.time_of_day), timezone: s(x.timezone),
       recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      locationId: sn(x.location_id),
       active: b(x.active), lastRunAt: sn(x.last_run_at), nextRunAt: sn(x.next_run_at),
       createdBy: sn(x.created_by), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
     };
@@ -1147,18 +1242,18 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private scheduleCols(): string {
     return `id::text AS id, tenant_id::text AS tenant_id, report_id, format, frequency,
       day_of_week::int AS day_of_week, day_of_month::int AS day_of_month, time_of_day, timezone,
-      recipients::text AS recipients, active::int AS active,
+      recipients::text AS recipients, location_id::text AS location_id, active::int AS active,
       ${TS('last_run_at')} AS last_run_at, ${TS('next_run_at')} AS next_run_at,
       created_by::text AS created_by, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
   }
   async createSchedule(r: ReportScheduleRecord): Promise<void> {
     await this.q(
       `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
-         time_of_day, timezone, recipients, active, last_run_at, next_run_at, created_by, created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5::int,$6::int,$7,$8,$9::jsonb,$10::boolean,
-         $11::timestamptz,$12::timestamptz,$13::uuid,$14::timestamptz,$15::timestamptz)`,
+         time_of_day, timezone, recipients, location_id, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5::int,$6::int,$7,$8,$9::jsonb,$10::uuid,$11::boolean,
+         $12::timestamptz,$13::timestamptz,$14::uuid,$15::timestamptz,$16::timestamptz)`,
       [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt]);
+       JSON.stringify(r.recipients), r.locationId, r.active, r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt]);
   }
   async listSchedules(): Promise<ReportScheduleRecord[]> {
     const r = await this.q(
@@ -1176,11 +1271,11 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
     const rows = await this.q(
       `UPDATE report_schedules SET report_id=$2, format=$3, frequency=$4, day_of_week=$5::int,
-         day_of_month=$6::int, time_of_day=$7, timezone=$8, recipients=$9::jsonb, active=$10::boolean,
-         last_run_at=$11::timestamptz, next_run_at=$12::timestamptz, updated_at=$13::timestamptz
+         day_of_month=$6::int, time_of_day=$7, timezone=$8, recipients=$9::jsonb, location_id=$10::uuid,
+         active=$11::boolean, last_run_at=$12::timestamptz, next_run_at=$13::timestamptz, updated_at=$14::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.updatedAt]);
+       JSON.stringify(r.recipients), r.locationId, r.active, r.lastRunAt, r.nextRunAt, r.updatedAt]);
     return rows.length > 0;
   }
   async deleteSchedule(id: string): Promise<boolean> {
@@ -1198,6 +1293,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       status: s(x.status) as ReportRunRecord['status'],
       deliveryStatus: s(x.delivery_status) as ReportRunRecord['deliveryStatus'],
       recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      locationId: sn(x.location_id), locationName: sn(x.location_name),
       scheduledFor: s(x.scheduled_for), generatedAt: s(x.generated_at),
       report: x.report_json ? JSON.parse(s(x.report_json)) : null,
       errorMessage: sn(x.error_message), createdAt: s(x.created_at),
@@ -1206,17 +1302,18 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private runCols(): string {
     return `id::text AS id, tenant_id::text AS tenant_id, schedule_id::text AS schedule_id,
       report_id, format, status, delivery_status, recipients::text AS recipients,
+      location_id::text AS location_id, location_name,
       ${TS('scheduled_for')} AS scheduled_for, ${TS('generated_at')} AS generated_at,
       report_json::text AS report_json, error_message, ${TS('created_at')} AS created_at`;
   }
   async createRun(r: ReportRunRecord): Promise<void> {
     await this.q(
       `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
-         recipients, scheduled_for, generated_at, report_json, error_message, created_at)
+         recipients, location_id, location_name, scheduled_for, generated_at, report_json, error_message, created_at)
        VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7::jsonb,
-         $8::timestamptz,$9::timestamptz,$10::jsonb,$11,$12::timestamptz)`,
+         $8::uuid,$9,$10::timestamptz,$11::timestamptz,$12::jsonb,$13,$14::timestamptz)`,
       [r.id, r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
-       JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+       JSON.stringify(r.recipients), r.locationId, r.locationName, r.scheduledFor, r.generatedAt,
        r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt]);
   }
   async listRuns(limit = 50): Promise<ReportRunRecord[]> {
@@ -1240,11 +1337,12 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     return r.map((x) => s(x.id));
   }
 
-  // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011) ─────
+  // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011; proveedor en 0015) ─────
   private depositFrom(x: Row): DepositRecord {
     return {
       id: s(x.id), tenantId: s(x.tenant_id), locationId: sn(x.location_id),
       concept: s(x.concept) as DepositRecord['concept'],
+      supplierId: sn(x.supplier_id),
       counterparty: s(x.counterparty),
       amount: s(x.amount),
       deliveredAt: s(x.delivered_at),
@@ -1260,7 +1358,8 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     };
   }
   private depositCols(): string {
-    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, concept, counterparty,
+    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, concept,
+      supplier_id::text AS supplier_id, counterparty,
       amount::text AS amount, ${DT('delivered_at')} AS delivered_at, ${DT('due_at')} AS due_at,
       status, returned_amount::text AS returned_amount, retained_amount::text AS retained_amount,
       ${DT('returned_at')} AS returned_at, notes, events_json::text AS events_json,
@@ -1268,15 +1367,16 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createDeposit(r: DepositRecord): Promise<void> {
     await this.q(
-      `INSERT INTO deposits (id, tenant_id, location_id, concept, counterparty, amount, delivered_at, due_at,
+      `INSERT INTO deposits (id, tenant_id, location_id, concept, supplier_id, counterparty, amount, delivered_at, due_at,
          status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
          created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2,$3,$4::numeric,$5::date,$6::date,
+       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2,$17::uuid,$3,$4::numeric,$5::date,$6::date,
          $7,$8::numeric,$9::numeric,$10::date,$11,$12::jsonb,$13::uuid,
          $14::timestamptz,$15::timestamptz)`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
        r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
+       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt,
+       isUuid(r.locationId) ? r.locationId : null, isUuid(r.supplierId) ? r.supplierId : null]);
   }
   async listDeposits(): Promise<DepositRecord[]> {
     const r = await this.q(
@@ -1293,13 +1393,14 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const rows = await this.q(
-      `UPDATE deposits SET location_id=COALESCE($14::uuid, location_id), concept=$2, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
+      `UPDATE deposits SET location_id=COALESCE($14::uuid, location_id), concept=$2, supplier_id=$15::uuid, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
          due_at=$6::date, status=$7, returned_amount=$8::numeric, retained_amount=$9::numeric,
          returned_at=$10::date, notes=$11, events_json=$12::jsonb, updated_at=$13::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
        r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
+       JSON.stringify(r.events), r.updatedAt,
+       isUuid(r.locationId) ? r.locationId : null, isUuid(r.supplierId) ? r.supplierId : null]);
     return rows.length > 0;
   }
   async deleteDeposit(id: string): Promise<boolean> {

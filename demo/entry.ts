@@ -56,13 +56,16 @@ const repo = new MemoryRepository();
 const kitchen = new KitchenService({ repo });
 const purchasing = new PurchasingService({ repo, locations: repo });
 const finance = new FinanceService({ repo, locations: repo });
-const reports = new ReportsService({ kitchen, purchasing, finance });
+const reports = new ReportsService({ kitchen, purchasing, finance, locations: repo });
 const advisor = new AdvisorService({ repo, kitchen, purchasing, finance });
 // Demo: hash trivial (scrypt no existe en el navegador). Las contraseñas de la demo son públicas.
 // Demo: el correo se escribe en la consola del navegador (no se envía nada); así el
 // registro con verificación se puede probar copiando el enlace del log.
 const auth = new AuthService({
   store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}`,
+  // 2FA en la demo: clave de cifrado efímera generada en la pestaña (cuentas
+  // ficticias, datos solo en memoria; al recargar desaparecen clave y 2FA).
+  twoFactorEncryptionKey: crypto.getRandomValues(new Uint8Array(32)),
   // Entorno explícito: el bundler puede sustituir process.env.NODE_ENV por
   // «production» y el correo de desarrollo se negaría a construirse.
   mailer: new DevLogMailer({ env: { NODE_ENV: 'development' } }), appBaseUrl: '',
@@ -76,7 +79,7 @@ const billing = new BillingService({
 });
 const settings = new SettingsService(repo);
 const audit = new AuditService(repo);
-const deposits = new DepositsService({ store: repo, locations: repo });
+const deposits = new DepositsService({ store: repo, locations: repo, suppliers: repo });
 const locations = new LocationsService({
   store: repo, sales: repo, repo, deposits: repo,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
@@ -84,6 +87,7 @@ const locations = new LocationsService({
 const experience = new ExperienceService({ store: repo, settings, kitchen, purchasing, finance, audit, billing, deposits });
 const privacy = new PrivacyService({
   store: repo, privacy: repo, repo, settings, billing: repo, locations: repo,
+  sales: repo, scheduledReports: repo, deposits: repo, smartImport: repo, beta: repo,
   confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
@@ -92,7 +96,7 @@ const smartImport = new SmartImportService({
   repo, locations: repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
 });
 // Demo: sin proveedor de correo real; los informes programados quedan para descargar.
-const scheduledReports = new ScheduledReportsService({ store: repo, reports, mailer: new UnconfiguredMailer({ log: () => {} }) });
+const scheduledReports = new ScheduledReportsService({ store: repo, reports, locations: repo, mailer: new UnconfiguredMailer({ log: () => {} }) });
 const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports, deposits, locations };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
