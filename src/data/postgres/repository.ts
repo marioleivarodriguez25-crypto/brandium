@@ -24,6 +24,7 @@ import type {
   ProductCatalogRecord, SmartImportStore,
 } from '../../imports/store.ts';
 import type { SmartImportKind } from '../../imports/definitions.ts';
+import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../../reports/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -106,7 +107,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -1007,6 +1008,117 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [f.id, f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt]);
     return rows.length > 0;
+  }
+
+  // ───── Informes programados: programaciones e historial (RLS + FORCE en 0010) ─────
+  private scheduleFrom(x: Row): ReportScheduleRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id),
+      reportId: s(x.report_id) as ReportScheduleRecord['reportId'],
+      format: s(x.format) as ReportScheduleRecord['format'],
+      frequency: s(x.frequency) as ReportScheduleRecord['frequency'],
+      dayOfWeek: x.day_of_week === null || x.day_of_week === undefined ? null : n(x.day_of_week),
+      dayOfMonth: x.day_of_month === null || x.day_of_month === undefined ? null : n(x.day_of_month),
+      timeOfDay: s(x.time_of_day), timezone: s(x.timezone),
+      recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      active: b(x.active), lastRunAt: sn(x.last_run_at), nextRunAt: sn(x.next_run_at),
+      createdBy: sn(x.created_by), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  private scheduleCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, report_id, format, frequency,
+      day_of_week::int AS day_of_week, day_of_month::int AS day_of_month, time_of_day, timezone,
+      recipients::text AS recipients, active::int AS active,
+      ${TS('last_run_at')} AS last_run_at, ${TS('next_run_at')} AS next_run_at,
+      created_by::text AS created_by, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+  }
+  async createSchedule(r: ReportScheduleRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
+         time_of_day, timezone, recipients, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5::int,$6::int,$7,$8,$9::jsonb,$10::boolean,
+         $11::timestamptz,$12::timestamptz,$13::uuid,$14::timestamptz,$15::timestamptz)`,
+      [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
+       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt]);
+  }
+  async listSchedules(): Promise<ReportScheduleRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.scheduleCols()} FROM report_schedules
+        WHERE tenant_id = brandium_current_tenant() ORDER BY created_at, seq`);
+    return r.map((x) => this.scheduleFrom(x));
+  }
+  async getSchedule(id: string): Promise<ReportScheduleRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.scheduleCols()} FROM report_schedules
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.scheduleFrom(r[0]) : null;
+  }
+  async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
+    const rows = await this.q(
+      `UPDATE report_schedules SET report_id=$2, format=$3, frequency=$4, day_of_week=$5::int,
+         day_of_month=$6::int, time_of_day=$7, timezone=$8, recipients=$9::jsonb, active=$10::boolean,
+         last_run_at=$11::timestamptz, next_run_at=$12::timestamptz, updated_at=$13::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
+       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.updatedAt]);
+    return rows.length > 0;
+  }
+  async deleteSchedule(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const rows = await this.q(
+      `DELETE FROM report_schedules WHERE id=$1::uuid AND tenant_id = brandium_current_tenant()
+        RETURNING id::text AS id`, [id]);
+    return rows.length > 0;
+  }
+  private runFrom(x: Row): ReportRunRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), scheduleId: sn(x.schedule_id),
+      reportId: s(x.report_id) as ReportRunRecord['reportId'],
+      format: s(x.format) as ReportRunRecord['format'],
+      status: s(x.status) as ReportRunRecord['status'],
+      deliveryStatus: s(x.delivery_status) as ReportRunRecord['deliveryStatus'],
+      recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      scheduledFor: s(x.scheduled_for), generatedAt: s(x.generated_at),
+      report: x.report_json ? JSON.parse(s(x.report_json)) : null,
+      errorMessage: sn(x.error_message), createdAt: s(x.created_at),
+    };
+  }
+  private runCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, schedule_id::text AS schedule_id,
+      report_id, format, status, delivery_status, recipients::text AS recipients,
+      ${TS('scheduled_for')} AS scheduled_for, ${TS('generated_at')} AS generated_at,
+      report_json::text AS report_json, error_message, ${TS('created_at')} AS created_at`;
+  }
+  async createRun(r: ReportRunRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
+         recipients, scheduled_for, generated_at, report_json, error_message, created_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7::jsonb,
+         $8::timestamptz,$9::timestamptz,$10::jsonb,$11,$12::timestamptz)`,
+      [r.id, r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
+       JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+       r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt]);
+  }
+  async listRuns(limit = 50): Promise<ReportRunRecord[]> {
+    const n2 = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const r = await this.q(
+      `SELECT ${this.runCols()} FROM report_runs
+        WHERE tenant_id = brandium_current_tenant() ORDER BY created_at DESC, seq DESC LIMIT $1::int`, [n2]);
+    return r.map((x) => this.runFrom(x));
+  }
+  async getRun(id: string): Promise<ReportRunRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.runCols()} FROM report_runs
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.runFrom(r[0]) : null;
+  }
+  async listDueTenantIds(nowIso: string): Promise<string[]> {
+    // Función estrecha de 0010: solo ids, sin datos de empresa (ver migración).
+    const r = await this.qg(
+      'SELECT brandium_due_report_tenants($1::timestamptz)::text AS id', [nowIso]);
+    return r.map((x) => s(x.id));
   }
 
   // ───── Brandium Sales: ventas, correspondencias e historial (RLS + FORCE en 0008) ─────

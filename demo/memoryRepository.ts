@@ -20,6 +20,7 @@ import type {
   ProductCatalogRecord, SmartImportStore,
 } from '../src/imports/store.ts';
 import type { SmartImportKind } from '../src/imports/definitions.ts';
+import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../src/reports/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -56,6 +57,8 @@ interface State {
   productCatalog: ProductCatalogRecord[];
   importColumnMappings: ImportColumnMappingRecord[];
   invoiceDrafts: InvoiceDraftRecord[];
+  reportSchedules: ReportScheduleRecord[];
+  reportRuns: ReportRunRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -77,7 +80,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -90,7 +93,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -602,6 +605,53 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return true;
   }
 
+  // ───── Informes programados: estado por empresa, sin mezcla entre tenants ─────
+  async createSchedule(r: ReportScheduleRecord) {
+    this.s.reportSchedules.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async listSchedules() {
+    return clone([...this.s.reportSchedules].sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
+  }
+  async getSchedule(id: string) {
+    const x = this.s.reportSchedules.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
+    const i = this.s.reportSchedules.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    this.s.reportSchedules[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
+  }
+  async deleteSchedule(id: string): Promise<boolean> {
+    const n = this.s.reportSchedules.length;
+    this.s.reportSchedules = this.s.reportSchedules.filter((r) => r.id !== id);
+    for (const run of this.s.reportRuns) if (run.scheduleId === id) run.scheduleId = null;
+    return this.s.reportSchedules.length < n;
+  }
+  async createRun(r: ReportRunRecord) {
+    if (r.scheduleId && this.s.reportRuns.some(
+      (x) => x.scheduleId === r.scheduleId && x.scheduledFor === r.scheduledFor)) {
+      throw new Error('UNIQUE constraint failed: report_runs_schedule_due');
+    }
+    this.s.reportRuns.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async listRuns(limit = 50) {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return clone([...this.s.reportRuns]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, n));
+  }
+  async getRun(id: string) {
+    const x = this.s.reportRuns.find((r) => r.id === id);
+    return x ? clone(x) : null;
+  }
+  async listDueTenantIds(nowIso: string) {
+    const active = new Set(this.g.tenants.filter((t) => t.status === 'active').map((t) => t.id));
+    return [...this.tenants.entries()]
+      .filter(([id, state]) => active.has(id) && state.reportSchedules.some(
+        (r) => r.active && r.nextRunAt !== null && r.nextRunAt <= nowIso))
+      .map(([id]) => id);
+  }
+
   // ───── Brandium Sales: estado por empresa, sin mezcla entre tenants ─────
   async createSale(r: SaleRecord) {
     if (r.recipeId && !this.s.recipes.some((x) => x.id === r.recipeId)) throw new Error('FOREIGN KEY constraint failed');
@@ -749,6 +799,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 11; }
+  schemaVersion(): number { return 12; }
   close(): void { /* nada que cerrar */ }
 }

@@ -69,6 +69,12 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/import' || path.startsWith('/api/import/')) {
     return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
   }
+  // Informes programados: consultar y descargar es lectura; crear, editar,
+  // pausar, eliminar y generar ahora es de propietario/admin (settings:write).
+  if (path === '/api/reports/schedules' || path.startsWith('/api/reports/schedules/')
+    || path === '/api/reports/runs' || path.startsWith('/api/reports/runs/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'settings:write';
+  }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

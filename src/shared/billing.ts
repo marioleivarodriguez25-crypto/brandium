@@ -9,8 +9,8 @@
  * servidor (ver src/billing/config.ts y docs/BILLING.md). El frontend solo envía el
  * identificador del plan; el importe que se cobra lo fija Stripe con su Price.
  *
- * Funcionalidades que aún no existen (fianzas, multilocal, OCR, informes
- * programados, comparativa entre locales) figuran
+ * Funcionalidades que aún no existen (fianzas, multilocal, OCR,
+ * comparativa entre locales) figuran
  * como entitlements con `available: false`: la UI las marca «Próximamente» y nunca
  * las anuncia como disponibles hoy. Grupo queda en lista de espera (no comprable)
  * hasta que exista multilocal; se activa con BILLING_GRUPO_PURCHASABLE=1.
@@ -50,7 +50,7 @@ export const ENTITLEMENT_KEYS = [
   'multiLocation', // varios locales (aún no existe)
   'locationComparison', // comparativa entre locales (aún no existe)
   'ocr', // OCR de albaranes/facturas (aún no existe)
-  'scheduledReports', // informes programados (aún no existe)
+  'scheduledReports', // informes programados CSV/PDF con historial (Profesional y Grupo)
   'prioritySupport', // soporte prioritario
 ] as const;
 export type EntitlementKey = (typeof ENTITLEMENT_KEYS)[number];
@@ -110,7 +110,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       multiLocation: ent('Varios locales', false, false),
       locationComparison: ent('Comparativa entre locales', false, false),
       ocr: ent('OCR de albaranes y facturas', false, false),
-      scheduledReports: ent('Informes programados', false, false),
+      scheduledReports: ent('Informes programados', false, true),
       prioritySupport: ent('Soporte prioritario', false),
     },
   },
@@ -138,7 +138,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       multiLocation: ent('Varios locales', false, false),
       locationComparison: ent('Comparativa entre locales', false, false),
       ocr: ent('OCR de albaranes y facturas', false, false),
-      scheduledReports: ent('Informes programados', false, false),
+      scheduledReports: ent('Informes programados', true, true),
       prioritySupport: ent('Soporte prioritario', false),
     },
   },
@@ -167,7 +167,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       multiLocation: ent('Hasta 3 locales', true, false),
       locationComparison: ent('Comparativa entre locales', true, false),
       ocr: ent('OCR de albaranes y facturas', true, false),
-      scheduledReports: ent('Informes programados', true, false),
+      scheduledReports: ent('Informes programados', true, true),
       prioritySupport: ent('Soporte prioritario', true),
     },
   },

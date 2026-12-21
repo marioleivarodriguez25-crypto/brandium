@@ -19,6 +19,7 @@ import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/p
 import type { BetaService } from '../services/betaService.ts';
 import type { SalesService } from '../services/salesService.ts';
 import type { SmartImportService } from '../services/smartImportService.ts';
+import type { ScheduledReportsService } from '../services/scheduledReportsService.ts';
 import { isSmartImportKind } from '../imports/definitions.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
@@ -46,6 +47,8 @@ export interface AdminServices {
   sales?: SalesService;
   /** Importación Inteligente: CSV/Excel por tipo, asistente inicial y facturas/OCR. */
   smartImport?: SmartImportService;
+  /** Informes programados: programaciones, historial y descarga. */
+  scheduledReports?: ScheduledReportsService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -669,6 +672,34 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         sendResult(c.res, await smart.reviewInvoice(ictx(c), c.id, await readJson(c.req, false, MAX_SMART_IMPORT_BODY))));
       add('POST', '/api/import/invoices/:id/confirm', async (c) =>
         sendResult(c.res, await smart.confirmInvoice(ictx(c), c.id, await readJson(c.req, true))));
+    }
+
+    // Informes programados: programaciones por empresa, historial con
+    // snapshot y descarga CSV/PDF. Al consultar se generan los vencidos.
+    if (admin.scheduledReports) {
+      const scheduled = admin.scheduledReports;
+      const rctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/reports/schedules', async (c) =>
+        json(c, 200, await scheduled.overview(rctx(c))));
+      add('POST', '/api/reports/schedules', async (c) =>
+        sendResult(c.res, await scheduled.create(rctx(c), await readJson(c.req)), 201));
+      add('PUT', '/api/reports/schedules/:id', async (c) =>
+        sendResult(c.res, await scheduled.update(rctx(c), c.id, await readJson(c.req))));
+      add('DELETE', '/api/reports/schedules/:id', async (c) =>
+        sendResult(c.res, await scheduled.remove(rctx(c), c.id), 204));
+      add('POST', '/api/reports/schedules/:id/run', async (c) =>
+        sendResult(c.res, await scheduled.runNow(rctx(c), c.id), 201));
+      add('GET', '/api/reports/runs/:id/download', async (c) => {
+        const result = await scheduled.download(c.id);
+        if (!result.ok) return sendResult(c.res, result);
+        c.res.writeHead(200, {
+          ...SECURITY_HEADERS, 'Content-Type': result.value.contentType,
+          'Content-Length': String(result.value.data.length),
+          'Content-Disposition': `attachment; filename="${result.value.filename}"`,
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(result.value.data);
+      });
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;
