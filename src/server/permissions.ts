@@ -80,6 +80,11 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/deposits' || path.startsWith('/api/deposits/')) {
     return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
   }
+  // Locales (multilocal): consultar y comparar es lectura; crear, editar y
+  // desactivar es de propietario/admin (settings:write).
+  if (path === '/api/locations' || path.startsWith('/api/locations/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'settings:write';
+  }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

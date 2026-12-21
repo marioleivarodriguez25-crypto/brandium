@@ -177,7 +177,7 @@ export function checkUserLimit(entitlement: Entitlement, currentMembers: number)
   };
 }
 
-/** Límite de locales: hoy cada empresa es un local; se aplica al crear empresas. */
+/** Límite de locales activos del plan efectivo (multilocal y alta de empresas). */
 export function checkLocationLimit(entitlement: Entitlement, currentLocations: number): LimitCheck {
   const plan = effectivePlan(entitlement);
   const limit = plan.limits.maxLocations;

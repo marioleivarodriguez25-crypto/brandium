@@ -3,6 +3,7 @@ import type { AccountsStore } from '../data/accountsStore.ts';
 import type { Repository } from '../data/repository.ts';
 import type { BillingStore } from '../billing/store.ts';
 import type { PrivacyStore } from '../privacy/store.ts';
+import type { LocationsStore } from '../locations/store.ts';
 import { legalDocumentBody } from '../privacy/legalDocuments.ts';
 import {
   BREACH_NOTIFICATION_HOURS, COOKIE_INVENTORY, DEFAULT_COOKIE_PREFERENCES, INCIDENT_RISK_LEVELS,
@@ -32,6 +33,7 @@ export interface PrivacyDeps {
   repo: Repository;
   settings: SettingsService;
   billing?: BillingStore | undefined;
+  locations?: LocationsStore | undefined;
   /** Verifica la contraseña del usuario para acciones sensibles (eliminación). */
   confirmPassword?: ((userId: string, password: string) => Promise<boolean>) | undefined;
   now?: () => Date;
@@ -279,6 +281,7 @@ export class PrivacyService {
         this.d.repo.listFinanceEntries(),
         this.d.store.listAudit({ limit: 100000 }),
       ]);
+    const locations = this.d.locations ? await this.d.locations.listLocations() : [];
     const billing = this.d.billing
       ? {
           customer: await this.d.billing.getBillingCustomer(),
@@ -291,7 +294,7 @@ export class PrivacyService {
       tenant: tenant ? { id: tenant.id, name: tenant.name, legalName: tenant.legalName, status: tenant.status, createdAt: tenant.createdAt } : null,
       settings,
       users: members.map((m) => ({ userId: m.userId, name: m.name, email: m.email, role: m.role, active: m.active, memberSince: m.createdAt })),
-      ingredients, recipes, suppliers, inventoryMovements: movements, purchases,
+      locations, ingredients, recipes, suppliers, inventoryMovements: movements, purchases,
       financeEntries: finance, auditLog: audit, billing,
       note: 'Exportación de la empresa activa. No incluye contraseñas, hashes, tokens de sesión ni claves secretas.',
     });

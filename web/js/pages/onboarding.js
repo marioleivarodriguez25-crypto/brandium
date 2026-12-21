@@ -222,7 +222,7 @@ export function mount(container) {
     if (step === 3) {
       fields = {
         employeesCount: field({ label: 'Número de empleados', hint: 'Aproximado; ayuda a interpretar tus costes de personal.', control: textInput(s.employeesCount ?? '', { inputmode: 'numeric', placeholder: 'p. ej. 6' }) }),
-        locationsCount: field({ label: 'Número de establecimientos', hint: 'Informativo por ahora: Brandium trabaja con la empresa activa que elijas.', control: textInput(s.locationsCount ?? '1', { inputmode: 'numeric' }) }),
+        locationsCount: field({ label: 'Número de establecimientos', hint: 'Informativo: los locales reales se gestionan en Configuración → Locales.', control: textInput(s.locationsCount ?? '1', { inputmode: 'numeric' }) }),
         serviceType: field({ label: 'Tipo de servicio principal', control: select(SERVICE_TYPES, s.serviceType ?? '') }),
         costPreferences: field({ label: '¿Qué quieres vigilar sobre todo?', hint: 'Tu indicador prioritario; el resto seguirá disponible en Dashboard e Informes.', control: select(COST_PREFERENCES, s.costPreferences ?? '') }),
       };

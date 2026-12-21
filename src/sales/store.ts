@@ -15,6 +15,8 @@ import type { SaleKind, SaleSource } from '../shared/sales.ts';
 export interface SaleRecord {
   id: string;
   tenantId: string;
+  /** Local de la venta (multilocal); si falta, el principal. */
+  locationId?: string | null;
   /** Fecha de la venta, YYYY-MM-DD (hoy o anterior; nunca futura). */
   date: string;
   /** Receta de Kitchen vinculada; null = pendiente de vinculación. */
@@ -70,6 +72,7 @@ export interface SaleHistoryEntry {
 }
 
 export interface SaleListFilter {
+  locationId?: string;
   from?: string;
   to?: string;
   recipeId?: string;

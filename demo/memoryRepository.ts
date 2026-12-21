@@ -22,6 +22,7 @@ import type {
 import type { SmartImportKind } from '../src/imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../src/reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../src/deposits/store.ts';
+import type { LocationRecord, LocationsStore } from '../src/locations/store.ts';
 
 /**
  * Repositorio en memoria para la demo en el navegador (sin SQLite). Hace cumplir las mismas
@@ -61,6 +62,7 @@ interface State {
   reportSchedules: ReportScheduleRecord[];
   reportRuns: ReportRunRecord[];
   deposits: DepositRecord[];
+  locations: LocationRecord[];
 }
 
 /** Identidad global: usuarios, sesiones, empresas, membresías e invitaciones. */
@@ -82,7 +84,7 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [], locations: [],
 });
 
 const emptyGlobal = (): Global => ({
@@ -95,7 +97,7 @@ const emptyGlobal = (): Global => ({
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -106,6 +108,53 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     let state = this.tenants.get(id);
     if (!state) { state = empty(); this.tenants.set(id, state); }
     return state;
+  }
+
+  /** Local principal de la empresa activa; lo crea si aún no existe (demo). */
+  private primaryLocation(): LocationRecord {
+    let loc = this.s.locations.find((l) => l.isPrimary);
+    if (!loc) {
+      const tenant = this.g.tenants.find((t) => t.id === currentTenantId());
+      const stamp = new Date().toISOString();
+      loc = {
+        id: globalThis.crypto.randomUUID(), tenantId: currentTenantId(),
+        name: tenant?.name || 'Local principal', address: null,
+        isPrimary: true, active: true, createdAt: stamp, updatedAt: stamp,
+      };
+      this.s.locations.push(loc);
+    }
+    return loc;
+  }
+  private locOrPrimary(id: string | null | undefined): string {
+    if (id) {
+      if (!this.s.locations.some((l) => l.id === id)) throw new Error('FOREIGN KEY constraint failed: location');
+      return id;
+    }
+    return this.primaryLocation().id;
+  }
+
+  // ───── Locales (multilocal) ─────
+  async createLocation(r: LocationRecord) {
+    if (r.isPrimary && this.s.locations.some((l) => l.isPrimary)) throw new Error('UNIQUE constraint failed: locations primary');
+    this.s.locations.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async listLocations() {
+    this.primaryLocation();
+    return clone([...this.s.locations].sort((a, b) =>
+      Number(b.isPrimary) - Number(a.isPrimary) || Number(b.active) - Number(a.active) || nocase(a.name, b.name)));
+  }
+  async getLocation(id: string) {
+    const x = this.s.locations.find((l) => l.id === id);
+    return x ? clone(x) : null;
+  }
+  async updateLocation(r: LocationRecord): Promise<boolean> {
+    const i = this.s.locations.findIndex((x) => x.id === r.id);
+    if (i < 0) return false;
+    if (r.isPrimary && this.s.locations.some((l) => l.id !== r.id && l.isPrimary)) {
+      throw new Error('UNIQUE constraint failed: locations primary');
+    }
+    this.s.locations[i] = { ...clone(r), tenantId: currentTenantId() };
+    return true;
   }
 
   // ───── Transacciones ─────
@@ -224,10 +273,10 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async addMovement(m: InventoryMovement) {
     this.requireIngredient(m.ingredientId);
     if (m.idempotencyKey && this.s.movements.some((x) => x.idempotencyKey === m.idempotencyKey)) throw new Error('UNIQUE constraint failed: inventory_movements.idempotency_key');
-    this.s.movements.push(clone(m));
+    this.s.movements.push({ ...clone(m), locationId: this.locOrPrimary(m.locationId) });
   }
-  async listMovements(f: { ingredientId?: string; purchaseId?: string; limit?: number } = {}) {
-    let list = this.s.movements.map((m, i) => ({ m, i })).filter(({ m }) => (!f.ingredientId || m.ingredientId === f.ingredientId) && (!f.purchaseId || m.purchaseId === f.purchaseId));
+  async listMovements(f: { ingredientId?: string; purchaseId?: string; locationId?: string; limit?: number } = {}) {
+    let list = this.s.movements.map((m, i) => ({ m, i })).filter(({ m }) => (!f.ingredientId || m.ingredientId === f.ingredientId) && (!f.purchaseId || m.purchaseId === f.purchaseId) && (!f.locationId || m.locationId === f.locationId));
     list.sort((a, b) => b.m.createdAt.localeCompare(a.m.createdAt) || b.i - a.i);
     if (f.limit) list = list.slice(0, f.limit);
     return clone(list.map((x) => x.m));
@@ -258,13 +307,13 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async createPurchase(p: Purchase) {
     if (p.idempotencyKey && this.s.purchases.some((x) => x.idempotencyKey === p.idempotencyKey)) throw new Error('UNIQUE constraint failed: purchases.idempotency_key');
     this.checkPurchase(p);
-    this.s.purchases.push(clone(p));
+    this.s.purchases.push({ ...clone(p), locationId: this.locOrPrimary(p.locationId) });
   }
   async updatePurchase(p: Purchase) {
     const idx = this.s.purchases.findIndex((x) => x.id === p.id);
     if (idx < 0) return false;
     this.checkPurchase(p);
-    this.s.purchases[idx] = { ...clone(p), idempotencyKey: this.s.purchases[idx]!.idempotencyKey };
+    this.s.purchases[idx] = { ...clone(p), locationId: p.locationId ?? this.s.purchases[idx]!.locationId ?? this.primaryLocation().id, idempotencyKey: this.s.purchases[idx]!.idempotencyKey };
     return true;
   }
   async deletePurchase(id: string) {
@@ -281,11 +330,11 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return clone(list.map((x) => x.e));
   }
   async getFinanceEntry(id: string) { const e = this.s.finance.find((x) => x.id === id); return e ? clone(e) : null; }
-  async createFinanceEntry(e: FinanceEntry) { this.s.finance.push(clone(e)); }
+  async createFinanceEntry(e: FinanceEntry) { this.s.finance.push({ ...clone(e), locationId: this.locOrPrimary(e.locationId) }); }
   async updateFinanceEntry(e: FinanceEntry) {
     const idx = this.s.finance.findIndex((x) => x.id === e.id);
     if (idx < 0) return false;
-    this.s.finance[idx] = clone(e);
+    this.s.finance[idx] = { ...clone(e), locationId: e.locationId ?? this.s.finance[idx]!.locationId ?? this.primaryLocation().id };
     return true;
   }
   async deleteFinanceEntry(id: string) { const n = this.s.finance.length; this.s.finance = this.s.finance.filter((x) => x.id !== id); return this.s.finance.length < n; }
@@ -405,6 +454,16 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async createTenant(tenant: Tenant) {
     if (this.g.tenants.some((x) => x.id === tenant.id)) throw new Error('UNIQUE constraint failed: tenants.id');
     this.g.tenants.push(clone(tenant));
+    // Multilocal: toda empresa nace con su local principal.
+    const state = this.tenants.get(tenant.id) ?? empty();
+    if (!state.locations.some((l) => l.isPrimary)) {
+      state.locations.push({
+        id: globalThis.crypto.randomUUID(), tenantId: tenant.id,
+        name: tenant.name || 'Local principal', address: null,
+        isPrimary: true, active: true, createdAt: tenant.createdAt, updatedAt: tenant.updatedAt,
+      });
+    }
+    this.tenants.set(tenant.id, state);
   }
   async getTenant(id: string) { const x = this.g.tenants.find((t) => t.id === id); return x ? clone(x) : null; }
   async updateTenant(tenant: Tenant) { const i = this.g.tenants.findIndex((x) => x.id === tenant.id); if (i < 0) return false; this.g.tenants[i] = clone(tenant); return true; }
@@ -656,7 +715,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
 
   // ───── Fianzas: estado por empresa, sin mezcla entre tenants ─────
   async createDeposit(r: DepositRecord) {
-    this.s.deposits.push({ ...clone(r), tenantId: currentTenantId() });
+    this.s.deposits.push({ ...clone(r), tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
   }
   async listDeposits() {
     return clone([...this.s.deposits].sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
@@ -668,7 +727,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const i = this.s.deposits.findIndex((x) => x.id === r.id);
     if (i < 0) return false;
-    this.s.deposits[i] = { ...clone(r), tenantId: currentTenantId() };
+    this.s.deposits[i] = { ...clone(r), tenantId: currentTenantId(), locationId: r.locationId ?? this.s.deposits[i]!.locationId ?? this.primaryLocation().id };
     return true;
   }
   async deleteDeposit(id: string): Promise<boolean> {
@@ -682,7 +741,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     if (r.recipeId && !this.s.recipes.some((x) => x.id === r.recipeId)) throw new Error('FOREIGN KEY constraint failed');
     if (r.externalId && !r.deletedAt && this.s.salesRecords.some(
       (x) => x.externalId === r.externalId && !x.deletedAt)) throw new Error('UNIQUE constraint failed: sales_records_external');
-    this.s.salesRecords.push({ ...clone(r), tenantId: currentTenantId() });
+    this.s.salesRecords.push({ ...clone(r), tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
   }
   async getSale(id: string, includeDeleted = false) {
     const x = this.s.salesRecords.find((r) => r.id === id && (includeDeleted || !r.deletedAt));
@@ -696,7 +755,8 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
         && (!filter.recipeId || r.recipeId === filter.recipeId)
         && (!filter.pendingOnly || r.recipeId === null)
         && (!filter.kind || r.kind === filter.kind)
-        && (!filter.source || r.source === filter.source))
+        && (!filter.source || r.source === filter.source)
+        && (!filter.locationId || r.locationId === filter.locationId))
       .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)));
   }
   async updateSale(r: SaleRecord): Promise<boolean> {
@@ -707,7 +767,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
       (x) => x.id !== r.id && x.externalId === r.externalId && !x.deletedAt)) {
       throw new Error('UNIQUE constraint failed: sales_records_external');
     }
-    this.s.salesRecords[i] = { ...clone(r), tenantId: currentTenantId() };
+    this.s.salesRecords[i] = { ...clone(r), tenantId: currentTenantId(), locationId: r.locationId ?? this.s.salesRecords[i]!.locationId ?? this.primaryLocation().id };
     return true;
   }
   async listMappings() {
@@ -824,6 +884,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 13; }
+  schemaVersion(): number { return 14; }
   close(): void { /* nada que cerrar */ }
 }

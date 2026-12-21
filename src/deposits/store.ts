@@ -49,6 +49,8 @@ export interface DepositEvent {
 export interface DepositRecord {
   id: string;
   tenantId: string;
+  /** Local de la fianza (multilocal); si falta, el principal. */
+  locationId?: string | null;
   concept: DepositConcept;
   /** Contraparte: arrendador, proveedor, compañía de suministro… (texto libre). */
   counterparty: string;

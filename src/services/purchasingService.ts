@@ -57,6 +57,10 @@ import {
 } from '../shared/validationPurchasing.ts';
 import { KitchenService } from './kitchenService.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import type { LocationsStore } from '../locations/store.ts';
+import { resolveLocationId } from '../locations/resolve.ts';
+import { currentTenantId } from '../tenancy/context.ts';
+import { isRecord } from '../shared/validation.ts';
 
 /**
  * Inventario, compras y proveedores.
@@ -69,6 +73,7 @@ import { fail, ok, type ServiceResult } from './result.ts';
 
 export interface PurchasingDeps {
   repo: Repository;
+  locations?: LocationsStore;
   now?: () => Date;
   newId?: () => string;
   /** Zona horaria del negocio para "compras del mes". */
@@ -76,6 +81,7 @@ export interface PurchasingDeps {
 }
 
 export interface PurchaseFilter {
+  locationId?: string;
   supplierId?: string;
   status?: PurchaseStatus;
   from?: string;
@@ -119,12 +125,14 @@ function historyFrom(i: Ingredient, id: string, recordedAt: string, source: 'pur
 
 export class PurchasingService {
   private readonly repo: Repository;
+  private readonly locations: LocationsStore | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly timeZone: string;
 
   constructor(deps: PurchasingDeps) {
     this.repo = deps.repo;
+    this.locations = deps.locations;
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
@@ -190,16 +198,16 @@ export class PurchasingService {
     return new Map((await this.repo.listPurchases()).map((p) => [p.id, p.documentNumber]));
   }
 
-  async listMovements(ingredientId: string, limit = 200): Promise<ServiceResult<MovementView[]>> {
+  async listMovements(ingredientId: string, limit = 200, locationId?: string): Promise<ServiceResult<MovementView[]>> {
     const ing = await this.repo.getIngredient(ingredientId);
     if (!ing) return fail(404, 'Ingrediente no encontrado');
-    const [moves, docs] = await Promise.all([this.repo.listMovements({ ingredientId, limit }), this.docMap()]);
+    const [moves, docs] = await Promise.all([this.repo.listMovements({ ingredientId, limit, ...(locationId ? { locationId } : {}) }), this.docMap()]);
     return ok(await Promise.all(moves.map((m) => this.toMovementView(m, ing, docs))));
   }
 
   /** Últimos movimientos de todo el inventario (para la vista general). */
-  async recentMovements(limit = 50): Promise<{ ingredientName: string; view: MovementView }[]> {
-    const [moves, ingredients, docs] = await Promise.all([this.repo.listMovements({ limit }), this.repo.listIngredients(), this.docMap()]);
+  async recentMovements(limit = 50, locationId?: string): Promise<{ ingredientName: string; view: MovementView }[]> {
+    const [moves, ingredients, docs] = await Promise.all([this.repo.listMovements({ limit, ...(locationId ? { locationId } : {}) }), this.repo.listIngredients(), this.docMap()]);
     const map = new Map(ingredients.map((i) => [i.id, i]));
     const out: { ingredientName: string; view: MovementView }[] = [];
     for (const m of moves) {
@@ -253,9 +261,12 @@ export class PurchasingService {
         });
       }
 
+      const loc = await resolveLocationId(this.locations, currentTenantId(), req.locationId ?? undefined);
+      if (!loc.ok) return loc;
       const stamp = this.now().toISOString();
       const movement: InventoryMovement = {
         id: this.newId(),
+        locationId: loc.value,
         ingredientId,
         type: req.type,
         quantityBase: delta.toString(),
@@ -414,6 +425,7 @@ export class PurchasingService {
     const iNames = new Map(ingredients.map((i) => [i.id, i.name]));
     const q = filter.q?.trim().toLowerCase();
     const views = all
+      .filter((p) => !filter.locationId || p.locationId === filter.locationId)
       .filter((p) => !filter.supplierId || p.supplierId === filter.supplierId)
       .filter((p) => !filter.status || p.status === filter.status)
       .filter((p) => !filter.from || p.date >= filter.from)
@@ -464,7 +476,11 @@ export class PurchasingService {
         });
       }
     }
-    return ok(v.value);
+    const loc = await resolveLocationId(this.locations, currentTenantId(),
+      isRecord(raw) && 'locationId' in raw ? raw.locationId : undefined,
+      excludeId ? (await this.repo.getPurchase(excludeId))?.locationId ?? null : null);
+    if (!loc.ok) return loc;
+    return ok({ ...v.value, locationId: loc.value });
   }
 
   async createPurchase(raw: unknown): Promise<ServiceResult<CreatePurchaseResult>> {
@@ -509,6 +525,7 @@ export class PurchasingService {
         // Ya movió existencias y costes: solo se corrigen datos administrativos. Lo demás exige anular y rehacer,
         // para que el historial conserve qué pasó realmente.
         const same =
+          (checked.value.locationId ?? null) === (existing.locationId ?? null) &&
           checked.value.supplierId === existing.supplierId &&
           checked.value.date === existing.date &&
           JSON.stringify(checked.value.lines) === JSON.stringify(existing.lines);
@@ -519,7 +536,7 @@ export class PurchasingService {
       const updated: Purchase = {
         ...existing,
         ...(existing.status === 'pending'
-          ? { supplierId: checked.value.supplierId, date: checked.value.date, lines: checked.value.lines }
+          ? { supplierId: checked.value.supplierId, date: checked.value.date, lines: checked.value.lines, locationId: checked.value.locationId }
           : {}),
         documentNumber: checked.value.documentNumber,
         notes: checked.value.notes,
@@ -579,6 +596,7 @@ export class PurchasingService {
         const after = before.add(qBase);
         await this.repo.addMovement({
           id: this.newId(),
+          locationId: p.locationId ?? null,
           ingredientId: ing.id,
           type: 'purchase_in',
           quantityBase: qBase.toString(),
@@ -713,6 +731,7 @@ export class PurchasingService {
           const after = before.sub(qBase);
           await this.repo.addMovement({
             id: this.newId(),
+            locationId: p.locationId ?? null,
             ingredientId: ing.id,
             type: 'void_reversal',
             quantityBase: qBase.neg().toString(),
@@ -904,7 +923,7 @@ export class PurchasingService {
 
 // ───────────────────────── Auxiliares ─────────────────────────
 
-type PurchaseBody = Pick<Purchase, 'supplierId' | 'date' | 'documentNumber' | 'notes' | 'lines'>;
+type PurchaseBody = Pick<Purchase, 'locationId' | 'supplierId' | 'date' | 'documentNumber' | 'notes' | 'lines'>;
 
 function summarize(rows: readonly InventoryRowView[]): InventorySummary {
   return {

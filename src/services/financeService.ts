@@ -9,15 +9,21 @@ import type { FinanceEntry, FinanceEntryView, Purchase } from '../shared/types.t
 import { validateFinanceEntryInput } from '../shared/validationFinance.ts';
 import { isValidDate } from '../shared/validationPurchasing.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import type { LocationsStore } from '../locations/store.ts';
+import { resolveLocationId } from '../locations/resolve.ts';
+import { currentTenantId } from '../tenancy/context.ts';
+import { isRecord } from '../shared/validation.ts';
 
 export interface FinanceDeps {
   repo: Repository;
+  locations?: LocationsStore;
   now?: () => Date;
   newId?: () => string;
   timeZone?: string;
 }
 
 export interface FinanceFilter {
+  locationId?: string;
   kind?: 'income' | 'expense';
   category?: string;
   from?: string;
@@ -110,12 +116,14 @@ const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 export class FinanceService {
   private readonly repo: Repository;
+  private readonly locations: LocationsStore | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly timeZone: string;
 
   constructor(deps: FinanceDeps) {
     this.repo = deps.repo;
+    this.locations = deps.locations;
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
@@ -131,6 +139,7 @@ export class FinanceService {
     if (filter.kind && filter.kind !== 'income' && filter.kind !== 'expense') return fail(400, 'El tipo no es válido');
     const q = filter.q?.trim().toLowerCase();
     const entries = (await this.repo.listFinanceEntries())
+      .filter((e) => !filter.locationId || e.locationId === filter.locationId)
       .filter((e) => !filter.kind || e.kind === filter.kind)
       .filter((e) => !filter.category || e.category === filter.category)
       .filter((e) => !filter.from || e.date >= filter.from)
@@ -146,8 +155,10 @@ export class FinanceService {
   async createEntry(raw: unknown): Promise<ServiceResult<FinanceEntryView>> {
     const v = validateFinanceEntryInput(raw);
     if (!v.ok) return fail(400, 'Revisa los campos marcados', { errors: v.errors });
+    const loc = await resolveLocationId(this.locations, currentTenantId(), isRecord(raw) ? raw.locationId : undefined);
+    if (!loc.ok) return loc;
     const stamp = this.now().toISOString();
-    const entry: FinanceEntry = { ...v.value, id: this.newId(), createdAt: stamp, updatedAt: stamp };
+    const entry: FinanceEntry = { ...v.value, locationId: loc.value, id: this.newId(), createdAt: stamp, updatedAt: stamp };
     await this.repo.createFinanceEntry(entry);
     return ok(view(entry));
   }
@@ -157,7 +168,10 @@ export class FinanceService {
     if (!existing) return fail(404, 'El apunte no existe');
     const v = validateFinanceEntryInput(raw);
     if (!v.ok) return fail(400, 'Revisa los campos marcados', { errors: v.errors });
-    const entry: FinanceEntry = { ...v.value, id, createdAt: existing.createdAt, updatedAt: this.now().toISOString() };
+    const loc = await resolveLocationId(this.locations, currentTenantId(),
+      isRecord(raw) && 'locationId' in raw ? raw.locationId : undefined, existing.locationId ?? null);
+    if (!loc.ok) return loc;
+    const entry: FinanceEntry = { ...v.value, locationId: loc.value, id, createdAt: existing.createdAt, updatedAt: this.now().toISOString() };
     await this.repo.updateFinanceEntry(entry);
     return ok(view(entry));
   }
@@ -168,13 +182,15 @@ export class FinanceService {
   }
 
   /** Resumen del mes `month` (por defecto el actual) con los `monthsBack` últimos meses (3–24, por defecto 6). */
-  async summary(opts: { month?: string; months?: number } = {}): Promise<ServiceResult<FinanceSummaryView>> {
+  async summary(opts: { month?: string; months?: number; locationId?: string } = {}): Promise<ServiceResult<FinanceSummaryView>> {
     const month = opts.month ?? this.currentMonth();
     if (!MONTH_PATTERN.test(month)) return fail(400, 'El mes no es válido (usa AAAA-MM)');
     const count = opts.months ?? 6;
     if (!Number.isInteger(count) || count < 2 || count > 24) return fail(400, 'El número de meses debe estar entre 2 y 24');
 
-    const [entries, purchases, suppliers] = await Promise.all([this.repo.listFinanceEntries(), this.repo.listPurchases(), this.repo.listSuppliers()]);
+    const [allEntries, allPurchases, suppliers] = await Promise.all([this.repo.listFinanceEntries(), this.repo.listPurchases(), this.repo.listSuppliers()]);
+    const entries = opts.locationId ? allEntries.filter((e) => e.locationId === opts.locationId) : allEntries;
+    const purchases = opts.locationId ? allPurchases.filter((p) => p.locationId === opts.locationId) : allPurchases;
     const received = purchases.filter((p) => p.status === 'received').map((p) => ({ p, date: p.date, net: purchaseNet(p) }));
     const amountEntries = entries.map((e) => ({ kind: e.kind, date: e.date, net: Decimal.parse(e.net).round(2) }));
     const months = monthRange(month, count);

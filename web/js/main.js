@@ -19,7 +19,7 @@ import * as help from './pages/help.js';
 import * as notifications from './pages/notifications.js';
 import * as beta from './pages/beta.js';
 import { showAuth } from './pages/auth.js';
-import { api } from './api.js';
+import { api, selectedLocationId, setSelectedLocationId } from './api.js';
 import { TENANT_ROLE_LABELS, canTenant, refreshSettings, session, setSession } from './session.js';
 
 const NAV = [
@@ -61,7 +61,7 @@ const ROUTES = [
   { pattern: /^\/reports\/?(costs|inventory|purchases|movements|result)?$/, nav: 'reports', title: 'Informes', page: (c, m) => reports.mount(c, m[1]) },
   { pattern: /^\/ai\/?(ask|simulate)?$/, nav: 'ai', title: 'Brandium AI', page: (c, m) => ai.mount(c, m[1]) },
   { pattern: /^\/settings\/?$/, redirect: '#/settings/business' },
-  { pattern: /^\/settings\/(business|users|companies|account|activity|billing|backup|privacy)$/, nav: 'settings', title: 'Configuración', page: (c, m) => settings.mount(c, m[1]) },
+  { pattern: /^\/settings\/(business|users|companies|locations|account|activity|billing|backup|privacy)$/, nav: 'settings', title: 'Configuración', page: (c, m) => settings.mount(c, m[1]) },
 ];
 
 const sidebar = document.getElementById('sidebar');
@@ -104,7 +104,21 @@ window.addEventListener('brandium:notifications', (e) => {
   patchUnreadBadge();
 });
 
+let sidebarLocations = null;
+async function refreshSidebarLocations() {
+  if (!session.user) return;
+  try {
+    const res = await api.locations();
+    sidebarLocations = res.locations ?? [];
+    // Si el local elegido ya no existe o está desactivado, volver a «todos».
+    const sel = selectedLocationId();
+    if (sel && !sidebarLocations.some((l) => l.id === sel && l.active)) setSelectedLocationId('');
+  } catch { sidebarLocations = null; }
+}
+
+let lastNav = null;
 function renderSidebar(activeId) {
+  lastNav = activeId;
   clear(sidebar);
   sidebar.append(
     h('div', { class: 'brand' }, brandMark(), h('div', { class: 'brand-text' }, h('div', { class: 'brand-name' }, 'Brandium'), h('div', { class: 'brand-tag' }, 'Controla. Comprende. Rentabiliza.'))),
@@ -131,6 +145,17 @@ function renderSidebar(activeId) {
                   catch { location.reload(); }
                 },
               }, session.memberships.map((m) => h('option', { value: m.tenant.id, selected: m.tenant.id === session.tenant?.id ? true : null }, m.tenant.name)))
+            : null,
+          sidebarLocations && sidebarLocations.filter((l) => l.active).length > 1
+            ? h('select', {
+                class: 'input tenant-select', 'aria-label': 'Local activo (filtra listados y asigna registros nuevos)',
+                title: 'Local activo: filtra ventas, compras, finanzas y fianzas; los registros nuevos se asignan a este local',
+                onChange: (e) => { setSelectedLocationId(e.target.value); location.reload(); },
+              },
+              h('option', { value: '', selected: !selectedLocationId() ? true : null }, 'Todos los locales'),
+              sidebarLocations.filter((l) => l.active).map((l) =>
+                h('option', { value: l.id, selected: l.id === selectedLocationId() ? true : null },
+                  l.isPrimary ? `${l.name} (principal)` : l.name)))
             : null,
           h('a', { class: 'user-name user-link', href: '#/settings/account', title: 'Mi cuenta', onClick: closeMenu }, icon('user', { size: 14, cls: '' }), h('span', { class: 'user-name-text' }, session.user.name)),
           h('div', { class: 'user-role' }, TENANT_ROLE_LABELS[session.tenantRole] ?? session.user.role),
@@ -249,6 +274,7 @@ function startApp() {
   document.getElementById('app').hidden = false;
   started = true;
   render();
+  refreshSidebarLocations().then(() => { if (started) renderSidebar(lastNav); });
   refreshUnread(true);
   onboardingGate();
 }

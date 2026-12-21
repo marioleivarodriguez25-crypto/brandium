@@ -9,6 +9,8 @@ import type { FieldErrors } from '../shared/types.ts';
 import { isRecord } from '../shared/validation.ts';
 import { isValidDate } from '../shared/validationPurchasing.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import type { LocationsStore } from '../locations/store.ts';
+import { resolveLocationId } from '../locations/resolve.ts';
 
 /**
  * Fianzas (depósitos/garantías): dinero inmovilizado y recuperable.
@@ -59,6 +61,7 @@ export interface DepositsOverview {
 }
 
 interface DepositInput {
+  locationId?: unknown;
   concept: DepositConcept;
   counterparty: string;
   amount: string;
@@ -108,17 +111,19 @@ function validateInput(input: unknown): { ok: true; value: DepositInput } | { ok
   if (notes.length > NOTES_MAX) errors.notes = `Las notas no pueden pasar de ${NOTES_MAX} caracteres`;
 
   if (Object.keys(errors).length > 0 || !concept || !amount) return { ok: false, errors };
-  return { ok: true, value: { concept, counterparty, amount: amount.toString(), deliveredAt, dueAt, notes } };
+  return { ok: true, value: { locationId: input.locationId, concept, counterparty, amount: amount.toString(), deliveredAt, dueAt, notes } };
 }
 
 export class DepositsService {
   private readonly store: DepositsStore;
+  private readonly locations: LocationsStore | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly timeZone: string;
 
-  constructor(deps: { store: DepositsStore; now?: () => Date; newId?: () => string; timeZone?: string }) {
+  constructor(deps: { store: DepositsStore; locations?: LocationsStore; now?: () => Date; newId?: () => string; timeZone?: string }) {
     this.store = deps.store;
+    this.locations = deps.locations;
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
@@ -142,9 +147,11 @@ export class DepositsService {
     };
   }
 
-  async overview(): Promise<DepositsOverview> {
+  async overview(locationId?: string): Promise<DepositsOverview> {
     const today = this.today();
-    const all = (await this.store.listDeposits()).map((r) => this.view(r, today));
+    const all = (await this.store.listDeposits())
+      .filter((r) => !locationId || r.locationId === locationId)
+      .map((r) => this.view(r, today));
     const active = all.filter((d) => d.status === 'active');
     const closed = all.filter((d) => d.status !== 'active');
     const sum = (rows: DepositView[], f: (d: DepositView) => string) =>
@@ -189,9 +196,12 @@ export class DepositsService {
     if (denied) return denied;
     const v = validateInput(raw);
     if (!v.ok) return fail(400, 'Revisa los campos marcados', { errors: v.errors });
+    const loc = await resolveLocationId(this.locations, ctx.tenantId, v.value.locationId);
+    if (!loc.ok) return loc;
+    const { locationId: _rawLoc, ...fields } = v.value;
     const stamp = this.now().toISOString();
     const record: DepositRecord = {
-      id: this.newId(), tenantId: ctx.tenantId, ...v.value,
+      id: this.newId(), tenantId: ctx.tenantId, locationId: loc.value, ...fields,
       status: 'active', returnedAmount: '0', retainedAmount: '0', returnedAt: null,
       events: [], createdBy: ctx.userId, createdAt: stamp, updatedAt: stamp,
     };
@@ -212,8 +222,11 @@ export class DepositsService {
     if (existing.status !== 'active' && !Decimal.parse(v.value.amount).eq(existing.amount)) {
       return fail(409, 'Esta fianza ya está cerrada: reábrela antes de cambiar su importe');
     }
+    const loc = await resolveLocationId(this.locations, ctx.tenantId, v.value.locationId, existing.locationId ?? null);
+    if (!loc.ok) return loc;
+    const { locationId: _rawLoc, ...fields } = v.value;
     const record: DepositRecord = {
-      ...existing, ...v.value, updatedAt: this.now().toISOString(),
+      ...existing, ...fields, locationId: loc.value, updatedAt: this.now().toISOString(),
     };
     record.events = [...existing.events, this.event('updated', record, 'Fianza editada')];
     if (!(await this.store.updateDeposit(record))) return fail(404, 'La fianza no existe');

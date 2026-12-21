@@ -18,6 +18,8 @@ import type { KitchenService } from './kitchenService.ts';
 import { buildZip } from './privacyService.ts';
 import type { Report } from './reportsService.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
+import type { LocationsStore } from '../locations/store.ts';
+import { resolveLocationId } from '../locations/resolve.ts';
 
 /**
  * Brandium Sales: ventas y devoluciones por plato/producto, importación del TPV
@@ -40,6 +42,7 @@ import { fail, ok, type ServiceResult } from './result.ts';
 
 export interface SalesDeps {
   sales: SalesStore;
+  locations?: LocationsStore;
   repo: Repository;
   kitchen: KitchenService;
   now?: () => Date;
@@ -339,6 +342,7 @@ const view = (r: SaleRecord): SaleView => ({
 });
 
 interface ValidatedSale {
+  locationId?: unknown;
   date: string;
   recipeId: string | null;
   productName: string;
@@ -470,6 +474,7 @@ export class SalesService {
 
     if (Object.keys(errors).length > 0 || !kind) return fail(400, 'Revisa los datos', { errors });
     return ok({
+      locationId: pick('locationId', base?.locationId ?? undefined),
       date, recipeId, productName, externalId, kind,
       quantity, unitPriceGross, vatRatePct, discountPct, notes,
     });
@@ -496,9 +501,11 @@ export class SalesService {
     if (v.value.recipeId && !recipe) return fail(400, 'La receta no existe en esta empresa', { errors: { recipeId: 'La receta no existe' } });
     const free = await this.assertExternalFree(v.value.externalId);
     if (!free.ok) return free;
+    const loc = await resolveLocationId(this.d.locations, ctx.tenantId, v.value.locationId);
+    if (!loc.ok) return loc;
     const stamp = this.now().toISOString();
     const record: SaleRecord = {
-      id: this.newId(), tenantId: ctx.tenantId, date: v.value.date,
+      id: this.newId(), tenantId: ctx.tenantId, locationId: loc.value, date: v.value.date,
       recipeId: v.value.recipeId,
       productName: v.value.productName || (recipe as RecipeView).name,
       externalId: v.value.externalId, source: 'manual', kind: v.value.kind,
@@ -519,7 +526,7 @@ export class SalesService {
 
   async list(
     ctx: TenantContext,
-    filter: { from?: string; to?: string; recipeId?: string; pending?: boolean; kind?: string; source?: string; q?: string; limit?: number; offset?: number } = {},
+    filter: { locationId?: string; from?: string; to?: string; recipeId?: string; pending?: boolean; kind?: string; source?: string; q?: string; limit?: number; offset?: number } = {},
   ): Promise<ServiceResult<{ sales: SaleView[]; count: number; pendingCount: number }>> {
     if (!this.canRead(ctx)) return this.forbidden();
     const range = this.validateRange(filter.from, filter.to, true);
@@ -535,6 +542,7 @@ export class SalesService {
       return fail(400, 'Paginación no válida (limit 1-5000, offset >= 0)');
     }
     let records = await this.d.sales.listSales({
+      ...(filter.locationId ? { locationId: filter.locationId } : {}),
       ...(filter.from ? { from: filter.from } : {}),
       ...(filter.to ? { to: filter.to } : {}),
       ...(filter.recipeId ? { recipeId: filter.recipeId } : {}),
@@ -572,11 +580,13 @@ export class SalesService {
     if (v.value.recipeId && !recipe) return fail(400, 'La receta no existe en esta empresa', { errors: { recipeId: 'La receta no existe' } });
     const free = await this.assertExternalFree(v.value.externalId, id);
     if (!free.ok) return free;
+    const loc = await resolveLocationId(this.d.locations, ctx.tenantId, v.value.locationId, current.locationId ?? null);
+    if (!loc.ok) return loc;
     // Snapshot: solo se recaptura si cambia la receta vinculada. Editar fecha,
     // unidades o precio conserva el coste histórico original.
     const recipeChanged = v.value.recipeId !== current.recipeId;
     const updated: SaleRecord = {
-      ...current,
+      ...current, locationId: loc.value,
       date: v.value.date, recipeId: v.value.recipeId,
       productName: v.value.productName || (recipe as RecipeView).name,
       externalId: v.value.externalId, kind: v.value.kind,
@@ -751,7 +761,7 @@ export class SalesService {
 
   async summary(
     ctx: TenantContext,
-    params: { from?: string; to?: string; groupBy?: string } = {},
+    params: { from?: string; to?: string; groupBy?: string; locationId?: string } = {},
   ): Promise<ServiceResult<SalesSummary>> {
     if (!this.canRead(ctx)) return this.forbidden();
     const range = this.validateRange(params.from, params.to);
@@ -763,9 +773,10 @@ export class SalesService {
 
     const prevTo = addDays(from, -1);
     const prevFrom = addDays(prevTo, -(days - 1));
+    const locFilter = params.locationId ? { locationId: params.locationId } : {};
     const [records, previous] = await Promise.all([
-      this.d.sales.listSales({ from, to }),
-      this.d.sales.listSales({ from: prevFrom, to: prevTo }),
+      this.d.sales.listSales({ from, to, ...locFilter }),
+      this.d.sales.listSales({ from: prevFrom, to: prevTo, ...locFilter }),
     ]);
     const totals = totalsOf(records);
     const previousTotals = totalsOf(previous);
@@ -808,7 +819,7 @@ export class SalesService {
 
   async products(
     ctx: TenantContext,
-    params: { from?: string; to?: string; groupBy?: string } = {},
+    params: { from?: string; to?: string; groupBy?: string; locationId?: string } = {},
   ): Promise<ServiceResult<SalesProducts>> {
     if (!this.canRead(ctx)) return this.forbidden();
     const range = this.validateRange(params.from, params.to);
@@ -819,7 +830,7 @@ export class SalesService {
     const groupBy = group.value;
 
     const [records, recipes] = await Promise.all([
-      this.d.sales.listSales({ from, to }),
+      this.d.sales.listSales({ from, to, ...(params.locationId ? { locationId: params.locationId } : {}) }),
       this.recipeMap(),
     ]);
     const totals = totalsOf(records);
@@ -942,6 +953,9 @@ export class SalesService {
         + `(plantilla: ${SALES_IMPORT_COLUMNS.join(', ')})`);
     }
 
+    const loc = await resolveLocationId(this.d.locations, ctx.tenantId, input.locationId);
+    if (!loc.ok) return loc;
+    const importLocationId = loc.value;
     const recipes = await this.recipeMap();
     const recipeByName = new Map<string, RecipeView>();
     for (const r of recipes.values()) recipeByName.set(normalizeProductName(r.name), r);
@@ -1075,7 +1089,7 @@ export class SalesService {
       planned.push({
         row: preview,
         record: {
-          id: this.newId(), tenantId: ctx.tenantId, date,
+          id: this.newId(), tenantId: ctx.tenantId, locationId: importLocationId, date,
           recipeId: recipe?.id ?? null, productName, externalId,
           source: format, kind, quantity, unitPriceGross, vatRatePct, discountPct,
           // Snapshot al importar: coste vigente hoy, aunque la venta sea antigua.
@@ -1188,7 +1202,7 @@ export class SalesService {
 
   async report(
     ctx: TenantContext, type: string,
-    params: { from?: string; to?: string; groupBy?: string } = {},
+    params: { from?: string; to?: string; groupBy?: string; locationId?: string } = {},
   ): Promise<ServiceResult<Report>> {
     if (!this.canRead(ctx)) return this.forbidden();
     const aliases: Record<string, SalesReportType> = {
@@ -1210,7 +1224,7 @@ export class SalesService {
     const base = { id: `sales-${reportType}`, subtitle, generatedAt, notes: NOTES };
 
     if (reportType === 'sales') {
-      const records = await this.d.sales.listSales({ from, to });
+      const records = await this.d.sales.listSales({ from, to, ...(params.locationId ? { locationId: params.locationId } : {}) });
       const totals = totalsOf(records);
       return ok({
         ...base, title: 'Ventas',

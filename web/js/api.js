@@ -20,7 +20,31 @@ export function csrfToken() {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
+// Local activo global (multilocal): '' = todos los locales. Si hay un local
+// elegido, los listados operativos se filtran por él y los registros nuevos
+// (ventas, compras, finanzas, fianzas, movimientos) se asignan a él. Sin
+// elegir, los nuevos van al local principal. Editar no mueve registros.
+const LOCATION_KEY = 'brandium_location_id';
+export const selectedLocationId = () => {
+  try { return localStorage.getItem(LOCATION_KEY) || ''; } catch { return ''; }
+};
+export const setSelectedLocationId = (id) => {
+  try { if (id) localStorage.setItem(LOCATION_KEY, id); else localStorage.removeItem(LOCATION_KEY); } catch { /* sin almacenamiento */ }
+};
+const LOCATION_GET = [/^\/api\/sales(\/|\?|$)/, /^\/api\/purchases(\?|$)/, /^\/api\/finance\/(entries|summary)/,
+  /^\/api\/deposits(\?|$)/, /^\/api\/inventory\/movements/, /^\/api\/ingredients\/[^/]+\/movements/];
+const LOCATION_POST = [/^\/api\/sales$/, /^\/api\/sales\/import/, /^\/api\/purchases$/, /^\/api\/finance\/entries$/,
+  /^\/api\/deposits$/, /^\/api\/ingredients\/[^/]+\/movements$/];
+
 async function request(method, path, body) {
+  const loc = selectedLocationId();
+  if (loc && method === 'GET' && LOCATION_GET.some((re) => re.test(path)) && !path.includes('locationId=')) {
+    path += `${path.includes('?') ? '&' : '?'}locationId=${encodeURIComponent(loc)}`;
+  }
+  if (loc && method === 'POST' && body && typeof body === 'object' && body.locationId === undefined
+    && LOCATION_POST.some((re) => re.test(path))) {
+    body = { ...body, locationId: loc };
+  }
   let res;
   const csrf = method === 'GET' ? null : csrfToken();
   try {
@@ -178,6 +202,14 @@ export const api = {
   updateFinanceEntry: (id, body) => request('PUT', `/api/finance/entries/${id}`, body),
   deleteFinanceEntry: (id) => request('DELETE', `/api/finance/entries/${id}`),
   deposits: () => request('GET', '/api/deposits'),
+  // Locales (multilocal)
+  locations: () => request('GET', '/api/locations'),
+  createLocation: (body) => request('POST', '/api/locations', body),
+  updateLocation: (id, body) => request('PATCH', `/api/locations/${encodeURIComponent(id)}`, body),
+  locationsComparison: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/locations/comparison${q.size ? `?${q}` : ''}`);
+  },
   createDeposit: (body) => request('POST', '/api/deposits', body),
   updateDeposit: (id, body) => request('PUT', `/api/deposits/${id}`, body),
   closeDeposit: (id, body) => request('POST', `/api/deposits/${id}/close`, body),

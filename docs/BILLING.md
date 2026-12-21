@@ -21,13 +21,13 @@ entitlements). Ningún otro sitio hardcodea precios.
 |---|---|---|---|---|
 | Esencial | 49 €/mes | 1 | 2 | Kitchen/Food Cost, ingredientes/proveedores/compras, inventario básico con alertas, Finanzas, soporte por correo |
 | Profesional ⭐ | 79 €/mes | 1 | 5 con roles | Todo Esencial + 5 informes CSV/PDF, informes programados, Brandium AI (reglas), notificaciones, fianzas e importación CSV de ventas |
-| Grupo | 99 €/mes | 3 | Ilimitados | Todo Profesional + comparativa entre locales, OCR, soporte prioritario — **lista de espera** (multilocal aún no existe) |
+| Grupo | 99 €/mes | 3 | Ilimitados | Todo Profesional + multilocal (hasta 3 locales) y comparativa entre locales, OCR, soporte prioritario — **lista de espera** (multilocal implementado, Grupo aún no vendible) |
 
 - Las funcionalidades que aún no existen figuran como entitlements con
   `available: false`: la UI las marca «Próximamente» y no las anuncia como
   disponibles hoy.
-- Grupo no es comprable hasta activar `BILLING_GRUPO_PURCHASABLE=1` (cuando
-  exista multilocal).
+- Grupo no es comprable hasta activar `BILLING_GRUPO_PURCHASABLE=1`
+  (decisión de Mario; multilocal ya existe, ver `MULTILOCAL.md`).
 - Anual configurable: precio mostrado por entorno
   (`BILLING_ANNUAL_PRICE_CENTS_<PLAN>`, por defecto 12 × mensual, sin descuento) y Price ID
   anual por entorno. Sin Price ID anual, el botón anual aparece deshabilitado.
@@ -136,8 +136,9 @@ Política centralizada en `src/billing/entitlement.ts`:
   webhook diga lo contrario.
 - Límites aplicados en servidor (con enforce): invitar/crear/aceptar miembros
   (`assertCanAddMember`, 402 `plan_limit_users`) y crear otra empresa/local
-  (`assertCanCreateLocation`, 402 `plan_limit_locations`). Hoy cada empresa
-  es un local; cuando exista multilocal, el límite se aplicará a locales.
+  (`assertCanCreateLocation`, 402 `plan_limit_locations`) y crear/reactivar
+  un local (`assertCanAddLocation`, mismo código). En multilocal cuentan
+  los locales **activos**; los desactivados no ocupan plaza.
   Al invitar o crear una cuenta, las invitaciones pendientes vigentes
   reservan plaza del límite de usuarios (2/5/ilimitado); al aceptar una
   invitación no se cuentan las pendientes, porque esa plaza ya estaba

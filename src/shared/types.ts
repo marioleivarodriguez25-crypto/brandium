@@ -79,6 +79,8 @@ export type MovementType = 'purchase_in' | 'manual_out' | 'waste' | 'adjustment'
 
 export interface InventoryMovement {
   id: string;
+  /** Local del movimiento (multilocal); null solo en registros sin asignar. */
+  locationId?: string | null;
   ingredientId: string;
   type: MovementType;
   /** Variación CON SIGNO en unidad base (+ entrada, − salida). */
@@ -163,6 +165,8 @@ export interface PurchaseLineInput {
 }
 
 export interface PurchaseInput {
+  /** Local de la compra (multilocal); si falta, el principal. */
+  locationId?: string | null;
   supplierId: string;
   /** YYYY-MM-DD */
   date: string;
@@ -452,6 +456,8 @@ export type FieldErrors = Record<string, string>;
 // ───── Finanzas ─────
 
 export interface FinanceEntryInput {
+  /** Local del apunte (multilocal); si falta, el principal. */
+  locationId?: string | null;
   kind: 'income' | 'expense';
   /** YYYY-MM-DD */
   date: string;

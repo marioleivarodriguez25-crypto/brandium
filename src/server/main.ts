@@ -21,6 +21,7 @@ import { SalesService } from '../services/salesService.ts';
 import { SmartImportService } from '../services/smartImportService.ts';
 import { ScheduledReportsService } from '../services/scheduledReportsService.ts';
 import { DepositsService } from '../services/depositsService.ts';
+import { LocationsService } from '../services/locationsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
@@ -41,8 +42,8 @@ const data = await openDataLayer(process.env, { sqlitePath: resolve(root, 'data'
 if (data.notice) console.log(data.notice);
 const repo = data.repo;
 const service = new KitchenService({ repo });
-const purchasing = new PurchasingService({ repo });
-const finance = new FinanceService({ repo });
+const purchasing = new PurchasingService({ repo, locations: data.locations });
+const finance = new FinanceService({ repo, locations: data.locations });
 const reports = new ReportsService({ kitchen: service, purchasing, finance });
 const advisor = new AdvisorService({ repo, kitchen: service, purchasing, finance });
 // Correo transaccional (S3): proveedor por entorno; una configuración inválida
@@ -92,9 +93,13 @@ const auth = new AuthService({
     assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
-const deposits = new DepositsService({ store: data.deposits });
+const deposits = new DepositsService({ store: data.deposits, locations: data.locations });
+const locations = new LocationsService({
+  store: data.locations, sales: data.sales, repo, deposits: data.deposits,
+  assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
+});
 const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing, deposits });
-const salesService = new SalesService({ sales: data.sales, repo, kitchen: service });
+const salesService = new SalesService({ sales: data.sales, locations: data.locations, repo, kitchen: service });
 // Informes programados: correo solo si hay proveedor real (mailerFromEnv);
 // sin él, los informes quedan en el historial para descargar.
 const scheduledReports = new ScheduledReportsService({
@@ -113,6 +118,7 @@ const admin = {
   sales: salesService,
   scheduledReports,
   deposits,
+  locations,
   // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
   smartImport: new SmartImportService({
     repo, store: data.smartImport, salesStore: data.sales,
@@ -120,7 +126,7 @@ const admin = {
     kitchen: service, purchasing, settings,
   }),
   privacy: new PrivacyService({
-    store: data.store, privacy: data.privacy, repo, settings, billing: data.billing,
+    store: data.store, privacy: data.privacy, repo, settings, billing: data.billing, locations: data.locations,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
   }),
 };

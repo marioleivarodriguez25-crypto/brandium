@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import type {
   FinanceEntry, Ingredient, InventoryMovement, MovementType, PriceHistoryEntry, Purchase, PurchaseLineInput, PurchaseStatus,
   Recipe, RecipeLine, Supplier,
@@ -26,6 +27,7 @@ import type {
 import type { SmartImportKind } from '../../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../../reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../../deposits/store.ts';
+import type { LocationRecord, LocationsStore } from '../../locations/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -63,14 +65,14 @@ const HIST_COLS = `id::text AS id, ingredient_id::text AS ingredient_id, purchas
   ${TS('recorded_at')} AS recorded_at, source, purchase_id::text AS purchase_id`;
 const SUP_COLS = `id::text AS id, name, tax_id, contact_name, phone, email, address, notes, active::int AS active,
   ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
-const MOV_COLS = `id::text AS id, ingredient_id::text AS ingredient_id, type, quantity_base::text AS quantity_base,
+const MOV_COLS = `id::text AS id, location_id::text AS location_id, ingredient_id::text AS ingredient_id, type, quantity_base::text AS quantity_base,
   quantity::text AS quantity, unit, stock_before_base::text AS stock_before_base, stock_after_base::text AS stock_after_base,
   reason, purchase_id::text AS purchase_id, idempotency_key, negative_authorized::int AS negative_authorized, negative_reason,
   actor, ${TS('created_at')} AS created_at`;
-const PUR_COLS = `id::text AS id, supplier_id::text AS supplier_id, ${DT('date')} AS date, document_number, notes, status,
+const PUR_COLS = `id::text AS id, location_id::text AS location_id, supplier_id::text AS supplier_id, ${DT('date')} AS date, document_number, notes, status,
   ${TS('received_at')} AS received_at, ${TS('voided_at')} AS voided_at, void_reason, idempotency_key,
   ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
-const FIN_COLS = `id::text AS id, kind, ${DT('date')} AS date, category, description, net::text AS net, vat_pct::text AS vat_pct,
+const FIN_COLS = `id::text AS id, location_id::text AS location_id, kind, ${DT('date')} AS date, category, description, net::text AS net, vat_pct::text AS vat_pct,
   payment_method, notes, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
 const USER_COLS = `id::text AS id, email, name, role, password_hash, active::int AS active,
   ${TS('email_verified_at')} AS email_verified_at, ${TS('created_at')} AS created_at,
@@ -108,7 +110,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -449,7 +451,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
 
   private static toMovement(r: Row): InventoryMovement {
     return {
-      id: s(r.id), ingredientId: s(r.ingredient_id), type: s(r.type) as MovementType, quantityBase: s(r.quantity_base),
+      id: s(r.id), locationId: sn(r.location_id), ingredientId: s(r.ingredient_id), type: s(r.type) as MovementType, quantityBase: s(r.quantity_base),
       quantity: s(r.quantity), unit: s(r.unit) as UnitCode, stockBeforeBase: s(r.stock_before_base), stockAfterBase: s(r.stock_after_base),
       reason: sn(r.reason), purchaseId: sn(r.purchase_id), idempotencyKey: sn(r.idempotency_key), negativeAuthorized: b(r.negative_authorized),
       negativeReason: sn(r.negative_reason), actor: sn(r.actor), createdAt: s(r.created_at),
@@ -458,20 +460,21 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
 
   async addMovement(m: InventoryMovement): Promise<void> {
     await this.q(
-      `INSERT INTO inventory_movements (tenant_id, id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base, stock_after_base,
+      `INSERT INTO inventory_movements (tenant_id, id, location_id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base, stock_after_base,
          reason, purchase_id, idempotency_key, negative_authorized, negative_reason, actor, created_at)
-       VALUES (brandium_current_tenant(),$1::uuid,$2::uuid,$3,$4::numeric,$5::numeric,$6,$7::numeric,$8::numeric,$9,$10::uuid,$11,$12::boolean,$13,$14,$15::timestamptz)`,
+       VALUES (brandium_current_tenant(),$1::uuid,COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)),$2::uuid,$3,$4::numeric,$5::numeric,$6,$7::numeric,$8::numeric,$9,$10::uuid,$11,$12::boolean,$13,$14,$15::timestamptz)`,
       [m.id, m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase, m.reason, m.purchaseId,
-        m.idempotencyKey, m.negativeAuthorized, m.negativeReason, m.actor, m.createdAt],
+        m.idempotencyKey, m.negativeAuthorized, m.negativeReason, m.actor, m.createdAt, isUuid(m.locationId) ? m.locationId : null],
     );
   }
 
-  async listMovements(filter: { ingredientId?: string; purchaseId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
+  async listMovements(filter: { ingredientId?: string; purchaseId?: string; locationId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
     const where: string[] = ['tenant_id = brandium_current_tenant()'];
     const args: unknown[] = [];
     const arg = (v: unknown, cast: string): string => { args.push(v); return `$${args.length}::${cast}`; };
     if (filter.ingredientId) { if (!isUuid(filter.ingredientId)) return []; where.push(`ingredient_id = ${arg(filter.ingredientId, 'uuid')}`); }
     if (filter.purchaseId) { if (!isUuid(filter.purchaseId)) return []; where.push(`purchase_id = ${arg(filter.purchaseId, 'uuid')}`); }
+    if (filter.locationId) { if (!isUuid(filter.locationId)) return []; where.push(`location_id = ${arg(filter.locationId, 'uuid')}`); }
     let sql = `SELECT ${MOV_COLS} FROM inventory_movements`;
     if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
     sql += ' ORDER BY created_at DESC, seq DESC';
@@ -501,7 +504,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       by.set(s(l.purchase_id), list);
     }
     return rows.map((r) => ({
-      id: s(r.id), supplierId: s(r.supplier_id), date: s(r.date), documentNumber: sn(r.document_number), notes: s(r.notes),
+      id: s(r.id), locationId: sn(r.location_id), supplierId: s(r.supplier_id), date: s(r.date), documentNumber: sn(r.document_number), notes: s(r.notes),
       lines: by.get(s(r.id)) ?? [], status: s(r.status) as PurchaseStatus, receivedAt: sn(r.received_at), voidedAt: sn(r.voided_at),
       voidReason: sn(r.void_reason), idempotencyKey: sn(r.idempotency_key), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
     }));
@@ -544,10 +547,10 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   async createPurchase(p: Purchase): Promise<void> {
     await this.transaction(async () => {
       await this.q(
-        `INSERT INTO purchases (tenant_id, id, supplier_id, date, document_number, notes, status, received_at, voided_at, void_reason,
+        `INSERT INTO purchases (tenant_id, id, location_id, supplier_id, date, document_number, notes, status, received_at, voided_at, void_reason,
            idempotency_key, created_at, updated_at)
-         VALUES (brandium_current_tenant(),$1::uuid,$2::uuid,$3::date,$4,$5,$6,$7::timestamptz,$8::timestamptz,$9,$10,$11::timestamptz,$12::timestamptz)`,
-        [p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.idempotencyKey, p.createdAt, p.updatedAt],
+         VALUES (brandium_current_tenant(),$1::uuid,COALESCE($13::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)),$2::uuid,$3::date,$4,$5,$6,$7::timestamptz,$8::timestamptz,$9,$10,$11::timestamptz,$12::timestamptz)`,
+        [p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.idempotencyKey, p.createdAt, p.updatedAt, isUuid(p.locationId) ? p.locationId : null],
       );
       await this.writePurchaseLines(p);
     });
@@ -557,10 +560,10 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     if (!isUuid(p.id)) return false;
     return this.transaction(async () => {
       const done = await this.q(
-        `UPDATE purchases SET supplier_id=$1::uuid, date=$2::date, document_number=$3, notes=$4, status=$5,
+        `UPDATE purchases SET location_id=COALESCE($11::uuid, location_id), supplier_id=$1::uuid, date=$2::date, document_number=$3, notes=$4, status=$5,
            received_at=$6::timestamptz, voided_at=$7::timestamptz, void_reason=$8, updated_at=$9::timestamptz
          WHERE id=$10::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
-        [p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id],
+        [p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id, isUuid(p.locationId) ? p.locationId : null],
       );
       if (done.length === 0) return false;
       await this.writePurchaseLines(p);
@@ -577,7 +580,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
 
   private static toFinance(r: Row): FinanceEntry {
     return {
-      id: s(r.id), kind: s(r.kind) as FinanceEntry['kind'], date: s(r.date), category: s(r.category), description: s(r.description),
+      id: s(r.id), locationId: sn(r.location_id), kind: s(r.kind) as FinanceEntry['kind'], date: s(r.date), category: s(r.category), description: s(r.description),
       net: s(r.net), vatPct: s(r.vat_pct), paymentMethod: sn(r.payment_method) as FinanceEntry['paymentMethod'], notes: s(r.notes),
       createdAt: s(r.created_at), updatedAt: s(r.updated_at),
     };
@@ -592,17 +595,17 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createFinanceEntry(e: FinanceEntry): Promise<void> {
     await this.q(
-      `INSERT INTO finance_entries (tenant_id, id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
-       VALUES (brandium_current_tenant(),$1::uuid,$2,$3::date,$4,$5,$6::numeric,$7::numeric,$8,$9,$10::timestamptz,$11::timestamptz)`,
-      [e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt],
+      `INSERT INTO finance_entries (tenant_id, id, location_id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
+       VALUES (brandium_current_tenant(),$1::uuid,COALESCE($12::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)),$2,$3::date,$4,$5,$6::numeric,$7::numeric,$8,$9,$10::timestamptz,$11::timestamptz)`,
+      [e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt, isUuid(e.locationId) ? e.locationId : null],
     );
   }
   async updateFinanceEntry(e: FinanceEntry): Promise<boolean> {
     if (!isUuid(e.id)) return false;
     const r = await this.q(
-      `UPDATE finance_entries SET kind=$1, date=$2::date, category=$3, description=$4, net=$5::numeric, vat_pct=$6::numeric,
+      `UPDATE finance_entries SET location_id=COALESCE($11::uuid, location_id), kind=$1, date=$2::date, category=$3, description=$4, net=$5::numeric, vat_pct=$6::numeric,
          payment_method=$7, notes=$8, updated_at=$9::timestamptz WHERE id=$10::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
-      [e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id],
+      [e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id, isUuid(e.locationId) ? e.locationId : null],
     );
     return r.length > 0;
   }
@@ -1125,7 +1128,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011) ─────
   private depositFrom(x: Row): DepositRecord {
     return {
-      id: s(x.id), tenantId: s(x.tenant_id),
+      id: s(x.id), tenantId: s(x.tenant_id), locationId: sn(x.location_id),
       concept: s(x.concept) as DepositRecord['concept'],
       counterparty: s(x.counterparty),
       amount: s(x.amount),
@@ -1142,7 +1145,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     };
   }
   private depositCols(): string {
-    return `id::text AS id, tenant_id::text AS tenant_id, concept, counterparty,
+    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, concept, counterparty,
       amount::text AS amount, ${DT('delivered_at')} AS delivered_at, ${DT('due_at')} AS due_at,
       status, returned_amount::text AS returned_amount, retained_amount::text AS retained_amount,
       ${DT('returned_at')} AS returned_at, notes, events_json::text AS events_json,
@@ -1150,15 +1153,15 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createDeposit(r: DepositRecord): Promise<void> {
     await this.q(
-      `INSERT INTO deposits (id, tenant_id, concept, counterparty, amount, delivered_at, due_at,
+      `INSERT INTO deposits (id, tenant_id, location_id, concept, counterparty, amount, delivered_at, due_at,
          status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
          created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4::numeric,$5::date,$6::date,
+       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2,$3,$4::numeric,$5::date,$6::date,
          $7,$8::numeric,$9::numeric,$10::date,$11,$12::jsonb,$13::uuid,
          $14::timestamptz,$15::timestamptz)`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
        r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt]);
+       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
   }
   async listDeposits(): Promise<DepositRecord[]> {
     const r = await this.q(
@@ -1175,13 +1178,13 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const rows = await this.q(
-      `UPDATE deposits SET concept=$2, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
+      `UPDATE deposits SET location_id=COALESCE($14::uuid, location_id), concept=$2, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
          due_at=$6::date, status=$7, returned_amount=$8::numeric, retained_amount=$9::numeric,
          returned_at=$10::date, notes=$11, events_json=$12::jsonb, updated_at=$13::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
        r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.updatedAt]);
+       JSON.stringify(r.events), r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
     return rows.length > 0;
   }
   async deleteDeposit(id: string): Promise<boolean> {
@@ -1195,7 +1198,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   // ───── Brandium Sales: ventas, correspondencias e historial (RLS + FORCE en 0008) ─────
   private saleFrom(x: Row): SaleRecord {
     return {
-      id: s(x.id), tenantId: s(x.tenant_id), date: s(x.date),
+      id: s(x.id), tenantId: s(x.tenant_id), locationId: sn(x.location_id), date: s(x.date),
       recipeId: sn(x.recipe_id), productName: s(x.product_name), externalId: sn(x.external_id),
       source: s(x.source) as SaleRecord['source'], kind: s(x.kind) as SaleRecord['kind'],
       quantity: s(x.quantity), unitPriceGross: s(x.unit_price_gross),
@@ -1206,7 +1209,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     };
   }
   private saleCols(): string {
-    return `id::text AS id, tenant_id::text AS tenant_id, ${DT('date')} AS date, recipe_id::text AS recipe_id,
+    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, ${DT('date')} AS date, recipe_id::text AS recipe_id,
       product_name, external_id, source, kind, quantity::text AS quantity,
       unit_price_gross::text AS unit_price_gross, vat_rate_pct::text AS vat_rate_pct,
       discount_pct::text AS discount_pct, cost_per_serving_snapshot::text AS cost_per_serving_snapshot,
@@ -1215,15 +1218,15 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createSale(r: SaleRecord): Promise<void> {
     await this.q(
-      `INSERT INTO sales_records (id, tenant_id, date, recipe_id, product_name, external_id, source, kind,
+      `INSERT INTO sales_records (id, tenant_id, location_id, date, recipe_id, product_name, external_id, source, kind,
          quantity, unit_price_gross, vat_rate_pct, discount_pct, cost_per_serving_snapshot, notes,
          created_by, created_at, updated_at, deleted_at)
-       VALUES ($1::uuid, brandium_current_tenant(), $2::date, $3::uuid, $4, $5, $6, $7,
+       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($18::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2::date, $3::uuid, $4, $5, $6, $7,
          $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12::numeric, $13,
          $14::uuid, $15::timestamptz, $16::timestamptz, $17::timestamptz)`,
       [r.id, r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
        r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
-       r.createdBy, r.createdAt, r.updatedAt, r.deletedAt]);
+       r.createdBy, r.createdAt, r.updatedAt, r.deletedAt, isUuid(r.locationId) ? r.locationId : null]);
   }
   async getSale(id: string, includeDeleted = false): Promise<SaleRecord | null> {
     if (!isUuid(id)) return null;
@@ -1247,6 +1250,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     if (filter.pendingOnly) where.push('recipe_id IS NULL');
     if (filter.kind) where.push(`kind = ${arg(filter.kind, 'text')}`);
     if (filter.source) where.push(`source = ${arg(filter.source, 'text')}`);
+    if (filter.locationId) { if (!isUuid(filter.locationId)) return []; where.push(`location_id = ${arg(filter.locationId, 'uuid')}`); }
     const r = await this.q(
       `SELECT ${this.saleCols()} FROM sales_records WHERE ${where.join(' AND ')}
         ORDER BY date DESC, created_at DESC, seq DESC`, args);
@@ -1255,14 +1259,14 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   async updateSale(r: SaleRecord): Promise<boolean> {
     if (!isUuid(r.id)) return false;
     const rows = await this.q(
-      `UPDATE sales_records SET date=$2::date, recipe_id=$3::uuid, product_name=$4, external_id=$5,
+      `UPDATE sales_records SET location_id=COALESCE($16::uuid, location_id), date=$2::date, recipe_id=$3::uuid, product_name=$4, external_id=$5,
          source=$6, kind=$7, quantity=$8::numeric, unit_price_gross=$9::numeric, vat_rate_pct=$10::numeric,
          discount_pct=$11::numeric, cost_per_serving_snapshot=$12::numeric, notes=$13,
          updated_at=$14::timestamptz, deleted_at=$15::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
        r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
-       r.updatedAt, r.deletedAt]);
+       r.updatedAt, r.deletedAt, isUuid(r.locationId) ? r.locationId : null]);
     return rows.length > 0;
   }
   private mappingFrom(x: Row): SaleProductMapping {
@@ -1610,7 +1614,57 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
          VALUES ($1::uuid,$2,$3,$4,$5::jsonb,$6::timestamptz,$7::timestamptz)`,
         [tenant.id, tenant.name, tenant.legalName, tenant.status, JSON.stringify(tenant.config), tenant.createdAt, tenant.updatedAt],
       );
+      // Multilocal: toda empresa nace con su local principal.
+      await this.q(
+        `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+         VALUES ($1::uuid, brandium_current_tenant(), $2, NULL, TRUE, TRUE, $3::timestamptz, $4::timestamptz)
+         ON CONFLICT (id) DO NOTHING`,
+        [randomUUID(), tenant.name || 'Local principal', tenant.createdAt, tenant.updatedAt],
+      );
     });
+  }
+
+  // ───── Locales (multilocal, RLS + FORCE en 0012) ─────
+  private locationFrom(x: Row): LocationRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), name: s(x.name), address: sn(x.address),
+      isPrimary: x.is_primary === true || Number(x.is_primary) === 1,
+      active: x.active === true || Number(x.active) === 1,
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  private locationCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, name, address,
+      is_primary::int AS is_primary, active::int AS active,
+      ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+  }
+  async createLocation(r: LocationRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4::boolean, $5::boolean, $6::timestamptz, $7::timestamptz)`,
+      [r.id, r.name, r.address, r.isPrimary, r.active, r.createdAt, r.updatedAt]);
+  }
+  async listLocations(): Promise<LocationRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.locationCols()} FROM locations
+        WHERE tenant_id = brandium_current_tenant()
+        ORDER BY is_primary DESC, active DESC, lower(name), seq`);
+    return r.map((x) => this.locationFrom(x));
+  }
+  async getLocation(id: string): Promise<LocationRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.locationCols()} FROM locations
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.locationFrom(r[0]) : null;
+  }
+  async updateLocation(r: LocationRecord): Promise<boolean> {
+    if (!isUuid(r.id)) return false;
+    const rows = await this.q(
+      `UPDATE locations SET name=$2, address=$3, is_primary=$4::boolean, active=$5::boolean, updated_at=$6::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [r.id, r.name, r.address, r.isPrimary, r.active, r.updatedAt]);
+    return rows.length > 0;
   }
   async countTenants(): Promise<number> {
     // Sin contexto de empresa: solo el número, para decidir si una copia local es segura.

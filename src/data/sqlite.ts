@@ -28,6 +28,7 @@ import type {
 import type { SmartImportKind } from '../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../deposits/store.ts';
+import type { LocationRecord, LocationsStore } from '../locations/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -36,7 +37,7 @@ import type { DepositRecord, DepositsStore } from '../deposits/store.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -709,6 +710,24 @@ CREATE TABLE IF NOT EXISTS deposits (
 CREATE INDEX IF NOT EXISTS idx_deposits_tenant_status_due ON deposits(tenant_id, status, due_at);
 CREATE INDEX IF NOT EXISTS idx_deposits_tenant_created ON deposits(tenant_id, created_at);
 `;
+/** Migración v14 (multilocal): locales por empresa y location_id en los
+ *  registros operativos. Sin RLS en SQLite: aislamiento por tenant_id y
+ *  FK compuesta emulada en consultas. En PostgreSQL manda 0012 con RLS. */
+const MIGRATION_V14_TABLES = `
+CREATE TABLE IF NOT EXISTS locations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  address TEXT,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (tenant_id, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_locations_one_primary ON locations(tenant_id) WHERE is_primary = 1;
+CREATE INDEX IF NOT EXISTS idx_locations_tenant_active ON locations(tenant_id, active, is_primary);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -754,7 +773,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -960,6 +979,51 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         throw err;
       }
     }
+    if (version < 14) {
+      if (version >= 1) this.backupBeforeMigration(path, 14);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV14();
+        this.db.exec('PRAGMA user_version = 14');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  /** v14 multilocal: local principal por empresa e histórico asignado a él. */
+  private migrateV14(): void {
+    this.db.exec(MIGRATION_V14_TABLES);
+    const now = new Date().toISOString();
+    const tenants = this.db.prepare('SELECT id, name FROM tenants').all() as Row[];
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,NULL,1,1,?,?)`);
+    for (const t of tenants) {
+      const has = this.db.prepare('SELECT id FROM locations WHERE tenant_id = ? AND is_primary = 1').get(t.id as string);
+      if (!has) insert.run(randomUUID(), t.id as string, (t.name as string) || 'Local principal', now, now);
+    }
+    for (const table of ['sales_records', 'purchases', 'inventory_movements', 'finance_entries', 'deposits']) {
+      this.addColumn(table, 'location_id', 'TEXT REFERENCES locations(id) ON DELETE RESTRICT');
+      this.db.exec(
+        `UPDATE ${table} SET location_id = (SELECT l.id FROM locations l
+           WHERE l.tenant_id = ${table}.tenant_id AND l.is_primary = 1)
+          WHERE location_id IS NULL`);
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant_location ON ${table}(tenant_id, location_id)`);
+    }
+  }
+
+  /** Local principal de la empresa activa (null si aún no existe). */
+  private primaryLocationId(): string | null {
+    try {
+      const r = this.db.prepare('SELECT id FROM locations WHERE tenant_id = ? AND is_primary = 1').get(this.tid()) as Row | undefined;
+      return r ? r.id as string : null;
+    } catch { return null; }
+  }
+  private locOrPrimary(id: string | null | undefined): string | null {
+    return id ?? this.primaryLocationId();
   }
 
   /**
@@ -1530,6 +1594,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   private depositFrom(r: Row): DepositRecord {
     return {
       id: r.id as string, tenantId: r.tenant_id as string,
+      locationId: (r.location_id as string | null) ?? null,
       concept: r.concept as DepositRecord['concept'],
       counterparty: r.counterparty as string,
       amount: r.amount as string,
@@ -1547,11 +1612,11 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async createDeposit(r: DepositRecord): Promise<void> {
     this.db.prepare(
-      `INSERT INTO deposits (id, tenant_id, concept, counterparty, amount, delivered_at, due_at,
+      `INSERT INTO deposits (id, tenant_id, location_id, concept, counterparty, amount, delivered_at, due_at,
          status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
          created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    ).run(r.id, this.tid(), r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), this.locOrPrimary(r.locationId), r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
       r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt);
   }
@@ -1566,10 +1631,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const res = this.db.prepare(
-      `UPDATE deposits SET concept=?, counterparty=?, amount=?, delivered_at=?, due_at=?, status=?,
+      `UPDATE deposits SET location_id=COALESCE(?, location_id), concept=?, counterparty=?, amount=?, delivered_at=?, due_at=?, status=?,
          returned_amount=?, retained_amount=?, returned_at=?, notes=?, events_json=?, updated_at=?
        WHERE id=? AND tenant_id=?`,
-    ).run(r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
+    ).run(r.locationId ?? null, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
       r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
       JSON.stringify(r.events), r.updatedAt, r.id, this.tid());
     return Number(res.changes) > 0;
@@ -1582,7 +1647,8 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   // ───── Brandium Sales: ventas, correspondencias e historial por empresa ─────
   private saleFrom(r: Row): SaleRecord {
     return {
-      id: r.id as string, tenantId: r.tenant_id as string, date: r.date as string,
+      id: r.id as string, tenantId: r.tenant_id as string,
+      locationId: (r.location_id as string | null) ?? null, date: r.date as string,
       recipeId: (r.recipe_id as string | null) ?? null,
       productName: r.product_name as string,
       externalId: (r.external_id as string | null) ?? null,
@@ -1597,11 +1663,11 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async createSale(r: SaleRecord): Promise<void> {
     this.db.prepare(
-      `INSERT INTO sales_records (id, tenant_id, date, recipe_id, product_name, external_id, source, kind,
+      `INSERT INTO sales_records (id, tenant_id, location_id, date, recipe_id, product_name, external_id, source, kind,
          quantity, unit_price_gross, vat_rate_pct, discount_pct, cost_per_serving_snapshot, notes,
          created_by, created_at, updated_at, deleted_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    ).run(r.id, this.tid(), r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), this.locOrPrimary(r.locationId), r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind,
       r.quantity, r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
       r.createdBy, r.createdAt, r.updatedAt, r.deletedAt);
   }
@@ -1621,16 +1687,17 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     if (filter.pendingOnly) where.push('recipe_id IS NULL');
     if (filter.kind) { where.push('kind = ?'); args.push(filter.kind); }
     if (filter.source) { where.push('source = ?'); args.push(filter.source); }
+    if (filter.locationId) { where.push('location_id = ?'); args.push(filter.locationId); }
     return (this.db.prepare(
       `SELECT * FROM sales_records WHERE ${where.join(' AND ')} ORDER BY date DESC, created_at DESC, rowid DESC`,
     ).all(...args) as Row[]).map((r) => this.saleFrom(r));
   }
   async updateSale(r: SaleRecord): Promise<boolean> {
     const res = this.db.prepare(
-      `UPDATE sales_records SET date=?, recipe_id=?, product_name=?, external_id=?, source=?, kind=?,
+      `UPDATE sales_records SET location_id=COALESCE(?, location_id), date=?, recipe_id=?, product_name=?, external_id=?, source=?, kind=?,
          quantity=?, unit_price_gross=?, vat_rate_pct=?, discount_pct=?, cost_per_serving_snapshot=?,
          notes=?, updated_at=?, deleted_at=? WHERE id=? AND tenant_id=?`,
-    ).run(r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
+    ).run(r.locationId ?? null, r.date, r.recipeId, r.productName, r.externalId, r.source, r.kind, r.quantity,
       r.unitPriceGross, r.vatRatePct, r.discountPct, r.costPerServingSnapshot, r.notes,
       r.updatedAt, r.deletedAt, r.id, this.tid());
     return Number(res.changes) > 0;
@@ -1914,6 +1981,41 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createTenant(tenant: Tenant): Promise<void> {
     this.db.prepare('INSERT INTO tenants (id, name, legal_name, status, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
       .run(tenant.id, tenant.name, tenant.legalName, tenant.status, JSON.stringify(tenant.config), tenant.createdAt, tenant.updatedAt);
+    // Multilocal: toda empresa nace con su local principal.
+    this.db.prepare(
+      `INSERT OR IGNORE INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,NULL,1,1,?,?)`)
+      .run(randomUUID(), tenant.id, tenant.name || 'Local principal', tenant.createdAt, tenant.updatedAt);
+  }
+
+  // ───── Locales (multilocal) ─────
+  private locationFrom(r: Row): LocationRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, name: r.name as string,
+      address: (r.address as string | null) ?? null,
+      isPrimary: r.is_primary === 1, active: r.active === 1,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createLocation(r: LocationRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?)`)
+      .run(r.id, this.tid(), r.name, r.address, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.createdAt, r.updatedAt);
+  }
+  async listLocations(): Promise<LocationRecord[]> {
+    return (this.db.prepare('SELECT * FROM locations WHERE tenant_id = ? ORDER BY is_primary DESC, active DESC, name COLLATE NOCASE')
+      .all(this.tid()) as Row[]).map((r) => this.locationFrom(r));
+  }
+  async getLocation(id: string): Promise<LocationRecord | null> {
+    const r = this.db.prepare('SELECT * FROM locations WHERE id = ? AND tenant_id = ?').get(id, this.tid()) as Row | undefined;
+    return r ? this.locationFrom(r) : null;
+  }
+  async updateLocation(r: LocationRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE locations SET name=?, address=?, is_primary=?, active=?, updated_at=? WHERE id=? AND tenant_id=?`)
+      .run(r.name, r.address, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.updatedAt, r.id, this.tid());
+    return Number(res.changes) > 0;
   }
   async countTenants(): Promise<number> {
     return (this.db.prepare('SELECT count(*) AS n FROM tenants').get() as { n: number }).n;
@@ -2352,6 +2454,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   private static toFinanceEntry(r: Row): FinanceEntry {
     return {
       id: r.id as string,
+      locationId: (r.location_id as string | null) ?? null,
       kind: r.kind as FinanceEntry['kind'],
       date: r.date as string,
       category: r.category as string,
@@ -2378,16 +2481,16 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createFinanceEntry(e: FinanceEntry): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO finance_entries (tenant_id, id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO finance_entries (tenant_id, id, location_id, kind, date, category, description, net, vat_pct, payment_method, notes, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .run(this.tid(), e.id, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt);
+      .run(this.tid(), e.id, this.locOrPrimary(e.locationId), e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.createdAt, e.updatedAt);
   }
 
   async updateFinanceEntry(e: FinanceEntry): Promise<boolean> {
     const res = this.db
-      .prepare(`UPDATE finance_entries SET kind=?, date=?, category=?, description=?, net=?, vat_pct=?, payment_method=?, notes=?, updated_at=? WHERE id=? AND tenant_id=?`)
-      .run(e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id, this.tid());
+      .prepare(`UPDATE finance_entries SET location_id=COALESCE(?, location_id), kind=?, date=?, category=?, description=?, net=?, vat_pct=?, payment_method=?, notes=?, updated_at=? WHERE id=? AND tenant_id=?`)
+      .run(e.locationId ?? null, e.kind, e.date, e.category, e.description, e.net, e.vatPct, e.paymentMethod, e.notes, e.updatedAt, e.id, this.tid());
     return Number(res.changes) > 0;
   }
 
@@ -2501,6 +2604,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   private static toMovement(r: Row): InventoryMovement {
     return {
       id: r.id as string,
+      locationId: (r.location_id as string | null) ?? null,
       ingredientId: r.ingredient_id as string,
       type: r.type as MovementType,
       quantityBase: r.quantity_base as string,
@@ -2521,21 +2625,22 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async addMovement(m: InventoryMovement): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO inventory_movements (tenant_id, id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base,
+        `INSERT INTO inventory_movements (tenant_id, id, location_id, ingredient_id, type, quantity_base, quantity, unit, stock_before_base,
            stock_after_base, reason, purchase_id, idempotency_key, negative_authorized, negative_reason, actor, created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
-        this.tid(), m.id, m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase,
+        this.tid(), m.id, this.locOrPrimary(m.locationId), m.ingredientId, m.type, m.quantityBase, m.quantity, m.unit, m.stockBeforeBase, m.stockAfterBase,
         m.reason, m.purchaseId, m.idempotencyKey, m.negativeAuthorized ? 1 : 0, m.negativeReason, m.actor, m.createdAt,
       );
   }
 
-  async listMovements(filter: { ingredientId?: string; purchaseId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
+  async listMovements(filter: { ingredientId?: string; purchaseId?: string; locationId?: string; limit?: number } = {}): Promise<InventoryMovement[]> {
     const where: string[] = ['tenant_id = ?'];
     const args: (string | number)[] = [this.tid()];
     if (filter.ingredientId) { where.push('ingredient_id = ?'); args.push(filter.ingredientId); }
     if (filter.purchaseId) { where.push('purchase_id = ?'); args.push(filter.purchaseId); }
+    if (filter.locationId) { where.push('location_id = ?'); args.push(filter.locationId); }
     let sql = 'SELECT * FROM inventory_movements';
     if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
     sql += ' ORDER BY created_at DESC, rowid DESC';
@@ -2567,6 +2672,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   private toPurchase(r: Row): Purchase {
     return {
       id: r.id as string,
+      locationId: (r.location_id as string | null) ?? null,
       supplierId: r.supplier_id as string,
       date: r.date as string,
       documentNumber: (r.document_number as string | null) ?? null,
@@ -2620,11 +2726,11 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     await this.transaction(async () => {
       this.db
         .prepare(
-          `INSERT INTO purchases (tenant_id, id, supplier_id, date, document_number, notes, status, received_at, voided_at,
-             void_reason, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO purchases (tenant_id, id, location_id, supplier_id, date, document_number, notes, status, received_at, voided_at,
+             void_reason, idempotency_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
-          this.tid(), p.id, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason,
+          this.tid(), p.id, this.locOrPrimary(p.locationId), p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason,
           p.idempotencyKey, p.createdAt, p.updatedAt,
         );
       this.writePurchaseLines(p);
@@ -2635,10 +2741,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     return this.transaction(async () => {
       const res = this.db
         .prepare(
-          `UPDATE purchases SET supplier_id=?, date=?, document_number=?, notes=?, status=?, received_at=?, voided_at=?,
+          `UPDATE purchases SET location_id=COALESCE(?, location_id), supplier_id=?, date=?, document_number=?, notes=?, status=?, received_at=?, voided_at=?,
              void_reason=?, updated_at=? WHERE id=? AND tenant_id=?`,
         )
-        .run(p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id, this.tid());
+        .run(p.locationId ?? null, p.supplierId, p.date, p.documentNumber, p.notes, p.status, p.receivedAt, p.voidedAt, p.voidReason, p.updatedAt, p.id, this.tid());
       if (Number(res.changes) === 0) return false;
       this.writePurchaseLines(p);
       return true;

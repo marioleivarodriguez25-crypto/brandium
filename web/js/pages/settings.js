@@ -9,10 +9,12 @@ import * as backup from './settingsBackup.js';
 import * as companies from './settingsCompanies.js';
 import * as billing from './settingsBilling.js';
 import * as privacy from './settingsPrivacy.js';
+import * as locations from './settingsLocations.js';
 
 const TABS = [
   { id: 'business', label: 'Negocio y objetivos', mod: business },
   { id: 'companies', label: 'Empresa y miembros', mod: companies },
+  { id: 'locations', label: 'Locales', mod: locations },
   { id: 'users', label: 'Usuarios y permisos', mod: users, minRole: 'admin' },
   { id: 'account', label: 'Mi cuenta', mod: account },
   { id: 'activity', label: 'Actividad', mod: activity, minRole: 'admin' },

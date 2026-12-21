@@ -508,13 +508,27 @@ export class BillingService {
   }
 
   /**
-   * Límite de locales al crear otra empresa (solo con BILLING_ENFORCE).
-   * Hoy cada empresa es un local. Se miran TODAS las empresas del propietario:
+   * Límite al crear otra empresa (solo con BILLING_ENFORCE).
+   * Se miran TODAS las empresas del propietario:
    * basta que el plan de una de ellas cubra el total de locales para permitir
    * crear otro (antes solo se miraba la primera y un Grupo podía quedar
    * bloqueado por un Esencial anterior en la lista). Si ninguna lo cubre, el
    * error cita el plan con más locales incluidos.
    */
+  /**
+   * Límite de locales ACTIVOS dentro de una empresa (multilocal). Solo con
+   * BILLING_ENFORCE: Esencial/Profesional incluyen 1, Grupo hasta 3. Los
+   * locales desactivados no cuentan (conservan histórico sin ocupar plaza).
+   * Sin enforce no se bloquea, como el resto de límites (demo/beta).
+   */
+  async assertCanAddLocation(tenantId: string, activeCount: number): Promise<ServiceResult<{ ok: true }>> {
+    if (!this.config.enforceLimits) return ok({ ok: true as const });
+    const entitlement = await this.entitlementFor(tenantId);
+    const check = checkLocationLimit(entitlement, activeCount);
+    if (check.allowed) return ok({ ok: true as const });
+    return fail(402, `${check.message ?? 'Límite de locales del plan alcanzado'} Desactiva un local o amplía el plan en Configuración → Facturación.`, { code: 'plan_limit_locations' });
+  }
+
   async assertCanCreateLocation(userId: string): Promise<ServiceResult<{ ok: true }>> {
     if (!this.config.enforceLimits || !this.listOwnedTenantIds) return ok({ ok: true as const });
     const ownedIds = await this.listOwnedTenantIds(userId);
