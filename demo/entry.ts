@@ -35,7 +35,11 @@ class Buf extends Uint8Array {
   }
   override toString(): string { return new TextDecoder().decode(this); }
 }
-(globalThis as unknown as { Buffer: unknown }).Buffer = Buf;
+// Solo en el navegador: si ya hay un Buffer real (humo de CI en Node), no se
+// pisa, porque el fetch de Node lo necesita completo (alloc, byteLength…).
+if (typeof (globalThis as { Buffer?: unknown }).Buffer === 'undefined') {
+  (globalThis as unknown as { Buffer: unknown }).Buffer = Buf;
+}
 
 export const DEMO_PASSWORD = 'Demo-brandium-26';
 export const DEMO_ACCOUNTS = [
