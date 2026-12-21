@@ -157,6 +157,12 @@ export const api = {
     const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     return request('GET', `/api/reports/${id}${q.size ? `?${q}` : ''}`);
   },
+  // Informes programados: programaciones, historial y descarga
+  scheduledReports: () => request('GET', '/api/reports/schedules'),
+  createSchedule: (body) => request('POST', '/api/reports/schedules', body),
+  updateSchedule: (id, body) => request('PUT', `/api/reports/schedules/${encodeURIComponent(id)}`, body),
+  deleteSchedule: (id) => request('DELETE', `/api/reports/schedules/${encodeURIComponent(id)}`),
+  runScheduleNow: (id) => request('POST', `/api/reports/schedules/${encodeURIComponent(id)}/run`, {}),
   // Finanzas
   financeSummary: (month, months) => {
     const q = new URLSearchParams();

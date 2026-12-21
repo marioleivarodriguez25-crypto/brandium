@@ -19,6 +19,7 @@ import { PrivacyService } from '../services/privacyService.ts';
 import { BetaService } from '../services/betaService.ts';
 import { SalesService } from '../services/salesService.ts';
 import { SmartImportService } from '../services/smartImportService.ts';
+import { ScheduledReportsService } from '../services/scheduledReportsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
@@ -92,6 +93,11 @@ const auth = new AuthService({
   });
 const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing });
 const salesService = new SalesService({ sales: data.sales, repo, kitchen: service });
+// Informes programados: correo solo si hay proveedor real (mailerFromEnv);
+// sin él, los informes quedan en el historial para descargar.
+const scheduledReports = new ScheduledReportsService({
+  store: data.scheduledReports, reports, mailer: mail.mailer,
+});
 const admin = {
   auth,
   settings,
@@ -103,6 +109,7 @@ const admin = {
   ...(process.env.METRICS_TOKEN ? { metricsToken: process.env.METRICS_TOKEN } : {}),
   beta: new BetaService({ beta: data.beta, store: data.store, repo, experience, billing }),
   sales: salesService,
+  scheduledReports,
   // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
   smartImport: new SmartImportService({
     repo, store: data.smartImport, salesStore: data.sales,
@@ -115,6 +122,16 @@ const admin = {
   }),
 };
 const server = createApp(service, resolve(root, 'web'), purchasing, finance, reports, advisor, admin);
+
+// Temporizador de informes programados: cada minuto genera los vencidos de
+// cada empresa en su contexto (RLS). Sin worker externo; si el servidor está
+// parado, al volver se genera solo el vencimiento más reciente de cada una.
+const reportsTimer = setInterval(() => {
+  scheduledReports.runDueAllTenants().catch((err) => {
+    console.error('[informes programados]', err instanceof Error ? err.message : err);
+  });
+}, 60_000);
+reportsTimer.unref();
 
 server.listen(port, host, () => {
   logEvent('info', 'server_started', { appEnv, host, port, db: data.describe });

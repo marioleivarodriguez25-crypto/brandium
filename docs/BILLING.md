@@ -20,8 +20,8 @@ entitlements). Ningún otro sitio hardcodea precios.
 | Plan | Precio (sin IVA) | Locales | Usuarios | Incluye |
 |---|---|---|---|---|
 | Esencial | 49 €/mes | 1 | 2 | Kitchen/Food Cost, ingredientes/proveedores/compras, inventario básico con alertas, Finanzas, soporte por correo |
-| Profesional ⭐ | 79 €/mes | 1 | 5 con roles | Todo Esencial + 5 informes CSV/PDF + Brandium AI (reglas). Notificaciones, fianzas e importación CSV de ventas: incluidos pero **próximamente** |
-| Grupo | 99 €/mes | 3 | Ilimitados | Todo Profesional + comparativa entre locales, OCR, informes programados, soporte prioritario — **lista de espera** (multilocal aún no existe) |
+| Profesional ⭐ | 79 €/mes | 1 | 5 con roles | Todo Esencial + 5 informes CSV/PDF, informes programados, Brandium AI (reglas), notificaciones e importación CSV de ventas. Fianzas: incluidas pero **próximamente** |
+| Grupo | 99 €/mes | 3 | Ilimitados | Todo Profesional + comparativa entre locales, OCR, soporte prioritario — **lista de espera** (multilocal aún no existe) |
 
 - Las funcionalidades que aún no existen figuran como entitlements con
   `available: false`: la UI las marca «Próximamente» y no las anuncia como

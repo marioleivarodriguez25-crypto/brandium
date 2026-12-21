@@ -22,6 +22,8 @@ import { PrivacyService } from '../src/services/privacyService.ts';
 import { BetaService } from '../src/services/betaService.ts';
 import { SalesService } from '../src/services/salesService.ts';
 import { SmartImportService } from '../src/services/smartImportService.ts';
+import { ScheduledReportsService } from '../src/services/scheduledReportsService.ts';
+import { UnconfiguredMailer } from '../src/services/mailer.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
 
@@ -82,7 +84,9 @@ const sales = new SalesService({ sales: repo, repo, kitchen });
 const smartImport = new SmartImportService({
   repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
 });
-const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport };
+// Demo: sin proveedor de correo real; los informes programados quedan para descargar.
+const scheduledReports = new ScheduledReportsService({ store: repo, reports, mailer: new UnconfiguredMailer({ log: () => {} }) });
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

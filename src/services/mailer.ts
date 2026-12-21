@@ -13,11 +13,19 @@
  * falla de forma explícita y registrada, sin filtrar el token en los logs.
  */
 
+export interface MailAttachment {
+  filename: string;
+  /** Contenido en base64. */
+  contentBase64: string;
+  contentType: string;
+}
+
 export interface MailMessage {
   to: string;
   subject: string;
   text: string;
   html?: string;
+  attachments?: MailAttachment[];
 }
 
 export interface MailProvider {
@@ -74,6 +82,9 @@ export class ResendMailer implements MailProvider {
           subject: message.subject,
           text: message.text,
           html: message.html ?? textToHtml(message.text),
+          ...(message.attachments?.length
+            ? { attachments: message.attachments.map((a) => ({ filename: a.filename, content: a.contentBase64 })) }
+            : {}),
         }),
       });
     } catch (err) {
@@ -118,6 +129,9 @@ export class PostmarkMailer implements MailProvider {
           TextBody: message.text,
           HtmlBody: message.html ?? textToHtml(message.text),
           MessageStream: 'outbound',
+          ...(message.attachments?.length
+            ? { Attachments: message.attachments.map((a) => ({ Name: a.filename, Content: a.contentBase64, ContentType: a.contentType })) }
+            : {}),
         }),
       });
     } catch (err) {

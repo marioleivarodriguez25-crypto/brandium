@@ -26,6 +26,7 @@ import type {
   ProductCatalogRecord, SmartImportStore,
 } from '../imports/store.ts';
 import type { SmartImportKind } from '../imports/definitions.ts';
+import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../reports/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -34,7 +35,7 @@ import type { SmartImportKind } from '../imports/definitions.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -638,6 +639,48 @@ CREATE TABLE IF NOT EXISTS invoice_drafts (
 CREATE INDEX IF NOT EXISTS idx_invoice_drafts_tenant_created ON invoice_drafts(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_invoice_drafts_tenant_status ON invoice_drafts(tenant_id, status, created_at DESC);
 `;
+
+/** Migración v12 (informes programados): programaciones e historial de
+ *  ejecuciones con snapshot del informe. Sin RLS en SQLite: aislamiento por
+ *  tenant_id. En PostgreSQL manda 0010 con RLS + FORCE. */
+const MIGRATION_V12_TABLES = `
+CREATE TABLE IF NOT EXISTS report_schedules (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  report_id TEXT NOT NULL CHECK (report_id IN ('costs','inventory','purchases','movements','result')),
+  format TEXT NOT NULL CHECK (format IN ('csv','pdf')),
+  frequency TEXT NOT NULL CHECK (frequency IN ('daily','weekly','monthly')),
+  day_of_week INTEGER CHECK (day_of_week IS NULL OR day_of_week BETWEEN 1 AND 7),
+  day_of_month INTEGER CHECK (day_of_month IS NULL OR day_of_month BETWEEN 1 AND 28),
+  time_of_day TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'Europe/Madrid',
+  recipients_json TEXT NOT NULL DEFAULT '[]',
+  active INTEGER NOT NULL DEFAULT 1,
+  last_run_at TEXT,
+  next_run_at TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_schedules_tenant_due ON report_schedules(tenant_id, active, next_run_at);
+CREATE TABLE IF NOT EXISTS report_runs (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  schedule_id TEXT REFERENCES report_schedules(id) ON DELETE SET NULL,
+  report_id TEXT NOT NULL CHECK (report_id IN ('costs','inventory','purchases','movements','result')),
+  format TEXT NOT NULL CHECK (format IN ('csv','pdf')),
+  status TEXT NOT NULL CHECK (status IN ('generated','sent','email_unavailable','failed')),
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('not_requested','sent','unavailable','failed')),
+  recipients_json TEXT NOT NULL DEFAULT '[]',
+  scheduled_for TEXT NOT NULL,
+  generated_at TEXT NOT NULL,
+  report_json TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_runs_tenant_created ON report_runs(tenant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_report_runs_schedule_due ON report_runs(tenant_id, schedule_id, scheduled_for) WHERE schedule_id IS NOT NULL;
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -683,7 +726,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -859,6 +902,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V11_TABLES);
         this.db.exec('PRAGMA user_version = 11');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 12) {
+      if (version >= 1) this.backupBeforeMigration(path, 12);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V12_TABLES);
+        this.db.exec('PRAGMA user_version = 12');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1338,6 +1393,97 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       'UPDATE beta_feedback SET severity=?, status=?, resolution=?, updated_at=?, resolved_at=? WHERE id=? AND tenant_id=?',
     ).run(f.severity, f.status, f.resolution, f.updatedAt, f.resolvedAt, f.id, this.tid());
     return Number(res.changes) > 0;
+  }
+
+  // ───── Informes programados: programaciones e historial por empresa ─────
+  private scheduleFrom(r: Row): ReportScheduleRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      reportId: r.report_id as ReportScheduleRecord['reportId'],
+      format: r.format as ReportScheduleRecord['format'],
+      frequency: r.frequency as ReportScheduleRecord['frequency'],
+      dayOfWeek: r.day_of_week === null ? null : Number(r.day_of_week),
+      dayOfMonth: r.day_of_month === null ? null : Number(r.day_of_month),
+      timeOfDay: r.time_of_day as string, timezone: r.timezone as string,
+      recipients: JSON.parse(r.recipients_json as string) as string[],
+      active: r.active === 1,
+      lastRunAt: (r.last_run_at as string | null) ?? null,
+      nextRunAt: (r.next_run_at as string | null) ?? null,
+      createdBy: (r.created_by as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createSchedule(r: ReportScheduleRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
+         time_of_day, timezone, recipients_json, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth,
+      r.timeOfDay, r.timezone, JSON.stringify(r.recipients), r.active ? 1 : 0,
+      r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt);
+  }
+  async listSchedules(): Promise<ReportScheduleRecord[]> {
+    return (this.db.prepare('SELECT * FROM report_schedules WHERE tenant_id = ? ORDER BY created_at, id')
+      .all(this.tid()) as Row[]).map((r) => this.scheduleFrom(r));
+  }
+  async getSchedule(id: string): Promise<ReportScheduleRecord | null> {
+    const r = this.db.prepare('SELECT * FROM report_schedules WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.scheduleFrom(r) : null;
+  }
+  async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE report_schedules SET report_id=?, format=?, frequency=?, day_of_week=?, day_of_month=?,
+         time_of_day=?, timezone=?, recipients_json=?, active=?, last_run_at=?, next_run_at=?, updated_at=?
+       WHERE id=? AND tenant_id=?`,
+    ).run(r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
+      JSON.stringify(r.recipients), r.active ? 1 : 0, r.lastRunAt, r.nextRunAt, r.updatedAt, r.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async deleteSchedule(id: string): Promise<boolean> {
+    const res = this.db.prepare('DELETE FROM report_schedules WHERE id = ? AND tenant_id = ?').run(id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  private runFrom(r: Row): ReportRunRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      scheduleId: (r.schedule_id as string | null) ?? null,
+      reportId: r.report_id as ReportRunRecord['reportId'],
+      format: r.format as ReportRunRecord['format'],
+      status: r.status as ReportRunRecord['status'],
+      deliveryStatus: r.delivery_status as ReportRunRecord['deliveryStatus'],
+      recipients: JSON.parse(r.recipients_json as string) as string[],
+      scheduledFor: r.scheduled_for as string, generatedAt: r.generated_at as string,
+      report: r.report_json ? JSON.parse(r.report_json as string) : null,
+      errorMessage: (r.error_message as string | null) ?? null,
+      createdAt: r.created_at as string,
+    };
+  }
+  async createRun(r: ReportRunRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
+         recipients_json, scheduled_for, generated_at, report_json, error_message, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
+      JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+      r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt);
+  }
+  async listRuns(limit = 50): Promise<ReportRunRecord[]> {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    return (this.db.prepare('SELECT * FROM report_runs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(this.tid(), n) as Row[]).map((r) => this.runFrom(r));
+  }
+  async getRun(id: string): Promise<ReportRunRecord | null> {
+    const r = this.db.prepare('SELECT * FROM report_runs WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.runFrom(r) : null;
+  }
+  async listDueTenantIds(nowIso: string): Promise<string[]> {
+    return (this.db.prepare(
+      `SELECT DISTINCT s.tenant_id AS id FROM report_schedules s
+         JOIN tenants t ON t.id = s.tenant_id AND t.status = 'active'
+        WHERE s.active = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?`,
+    ).all(nowIso) as Row[]).map((r) => r.id as string);
   }
 
   // ───── Brandium Sales: ventas, correspondencias e historial por empresa ─────

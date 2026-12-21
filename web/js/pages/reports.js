@@ -1,8 +1,8 @@
 // Informes: vista previa en pantalla, descarga CSV (Excel) y versión imprimible (Guardar como PDF).
 import { api, ApiError } from '../api.js';
 import { h, clear, money, pct, qty, dateOnly, dateTime, todayYmd } from '../dom.js';
-import { select } from '../forms.js';
-import { emptyState, errorState, loadingState } from '../ui.js';
+import { select, field, textInput, applyErrors } from '../forms.js';
+import { emptyState, errorState, loadingState, toast, confirmDialog } from '../ui.js';
 
 const FORMATTERS = {
   money: (v) => money(v),
@@ -70,6 +70,9 @@ export function mount(container, reportId) {
         h('div', { class: 'status-line' }, csvLink, h('button', { class: 'btn btn-primary', type: 'button', 'data-ro': '1', onClick: () => window.print() }, 'Imprimir / Guardar PDF'))),
       preview,
     );
+    const scheduledHost = h('div', { class: 'stack no-print' }, loadingState(2));
+    root.append(scheduledHost);
+    loadScheduled(scheduledHost);
 
     async function refresh() {
       csvLink.setAttribute('href', `/api/reports/${def.id}?${query(def, { format: 'csv' })}`);
@@ -112,4 +115,143 @@ export function mount(container, reportId) {
   }
 
   start();
+}
+
+// ───── Informes programados ─────
+const FREQ_LABEL = { daily: 'Cada día', weekly: 'Cada semana', monthly: 'Cada mes' };
+const DOW_LABEL = ['', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
+const RUN_LABEL = {
+  generated: 'Generado', sent: 'Generado y enviado por correo',
+  email_unavailable: 'Generado (sin envío: correo no configurado)', failed: 'Falló',
+};
+
+function scheduleText(sc, catalog) {
+  const title = catalog.find((c) => c.id === sc.reportId)?.title ?? sc.reportId;
+  const when = sc.frequency === 'weekly' ? `los ${DOW_LABEL[sc.dayOfWeek]}`
+    : sc.frequency === 'monthly' ? `el día ${sc.dayOfMonth}` : 'cada día';
+  return `${title} · ${sc.format.toUpperCase()} · ${FREQ_LABEL[sc.frequency]} ${when} a las ${sc.timeOfDay} (${sc.timezone})`;
+}
+
+async function loadScheduled(host) {
+  let data;
+  try {
+    data = await api.scheduledReports();
+  } catch (e) {
+    clear(host).append(errorState(e, () => loadScheduled(host)));
+    return;
+  }
+  drawScheduled(host, data, null);
+}
+
+function drawScheduled(host, data, editing) {
+  clear(host);
+  const { catalog, schedules, runs, canManage, emailConfigured } = data;
+  host.append(
+    h('div', { class: 'panel' },
+      h('div', { class: 'panel-title' }, 'Informes programados'),
+      h('p', { class: 'panel-sub' },
+        'Brandium genera el informe con tus datos reales al vencimiento y lo deja en el historial para descargar. '
+        + (emailConfigured
+          ? 'Si añades destinatarios, se les envía por correo con el fichero adjunto.'
+          : 'El correo aún no está configurado en este servidor: no se envía nada, el informe queda aquí para descargar.')),
+      schedules.length === 0
+        ? emptyState({ title: 'Sin programaciones', text: canManage ? 'Crea la primera con el formulario de abajo.' : 'El propietario o un administrador puede crearlas.' })
+        : h('div', { class: 'table-wrap' }, h('table', { class: 'report-table' },
+          h('thead', null, h('tr', null, ['Programación', 'Destinatarios', 'Estado', 'Última', 'Próxima', ''].map((t) => h('th', null, t)))),
+          h('tbody', null, schedules.map((sc) => h('tr', null,
+            h('td', null, scheduleText(sc, catalog)),
+            h('td', null, sc.recipients.length ? sc.recipients.join(', ') : '—'),
+            h('td', null, sc.active ? 'Activa' : 'Pausada'),
+            h('td', null, sc.lastRunAt ? dateTime(sc.lastRunAt) : '—'),
+            h('td', null, sc.active && sc.nextRunAt ? dateTime(sc.nextRunAt) : '—'),
+            h('td', null, canManage ? h('div', { class: 'status-line' },
+              h('button', { class: 'btn', type: 'button', onClick: () => drawScheduled(host, data, sc) }, 'Editar'),
+              h('button', { class: 'btn', type: 'button', onClick: async () => {
+                try { await api.updateSchedule(sc.id, { active: !sc.active }); toast(sc.active ? 'Programación pausada' : 'Programación activada'); loadScheduled(host); }
+                catch (e) { toast(e.message, 'error'); }
+              } }, sc.active ? 'Pausar' : 'Activar'),
+              h('button', { class: 'btn', type: 'button', onClick: async () => {
+                try { await api.runScheduleNow(sc.id); toast('Informe generado'); loadScheduled(host); }
+                catch (e) { toast(e.message, 'error'); }
+              } }, 'Generar ahora'),
+              h('button', { class: 'btn', type: 'button', onClick: async () => {
+                if (!await confirmDialog({ title: 'Eliminar programación', message: 'Se elimina la programación. El historial ya generado se conserva.', confirmLabel: 'Eliminar', danger: true })) return;
+                try { await api.deleteSchedule(sc.id); toast('Programación eliminada'); loadScheduled(host); }
+                catch (e) { toast(e.message, 'error'); }
+              } }, 'Eliminar'),
+            ) : null),
+          ))))),
+      canManage ? scheduleForm(host, data, editing) : null,
+    ),
+    h('div', { class: 'panel' },
+      h('div', { class: 'panel-title' }, 'Historial de informes generados'),
+      runs.length === 0
+        ? emptyState({ title: 'Todavía no se ha generado ninguno', text: 'Al primer vencimiento aparecerá aquí, listo para descargar.' })
+        : h('div', { class: 'table-wrap' }, h('table', { class: 'report-table' },
+          h('thead', null, h('tr', null, ['Informe', 'Generado', 'Estado', ''].map((t) => h('th', null, t)))),
+          h('tbody', null, runs.map((r) => h('tr', null,
+            h('td', null, `${catalog.find((c) => c.id === r.reportId)?.title ?? r.reportId} · ${r.format.toUpperCase()}`),
+            h('td', null, dateTime(r.generatedAt)),
+            h('td', null, RUN_LABEL[r.status] ?? r.status, r.errorMessage ? h('div', { class: 'muted' }, r.errorMessage) : null),
+            h('td', null, r.status === 'failed' ? null
+              : h('a', { class: 'btn', download: '', href: `/api/reports/runs/${r.id}/download` }, 'Descargar')),
+          ))))),
+    ),
+  );
+}
+
+function scheduleForm(host, data, editing) {
+  const sc = editing ?? {};
+  const fields = {
+    reportId: field({ label: 'Informe', control: select(data.catalog.map((c) => ({ value: c.id, label: c.title })), sc.reportId ?? data.catalog[0].id) }),
+    format: field({ label: 'Formato', control: select([{ value: 'csv', label: 'CSV (Excel)' }, { value: 'pdf', label: 'PDF' }], sc.format ?? 'csv') }),
+    frequency: field({ label: 'Frecuencia', control: select([
+      { value: 'daily', label: 'Diaria' }, { value: 'weekly', label: 'Semanal' }, { value: 'monthly', label: 'Mensual' },
+    ], sc.frequency ?? 'weekly') }),
+    dayOfWeek: field({ label: 'Día de la semana', control: select(DOW_LABEL.slice(1).map((label, i) => ({ value: String(i + 1), label })), String(sc.dayOfWeek ?? 1)) }),
+    dayOfMonth: field({ label: 'Día del mes (1-28)', control: textInput(String(sc.dayOfMonth ?? 1), { inputmode: 'numeric' }) }),
+    timeOfDay: field({ label: 'Hora', control: h('input', { class: 'input', type: 'time', value: sc.timeOfDay ?? '08:00' }) }),
+    recipients: field({
+      label: 'Destinatarios (opcional)', span2: true,
+      hint: data.emailConfigured ? 'Correos separados por comas. Recibirán el informe adjunto.' : 'Sin correo configurado no se enviará nada; quedará para descargar.',
+      control: textInput((sc.recipients ?? []).join(', '), { placeholder: 'gestoria@ejemplo.es' }),
+    }),
+  };
+  const sync = () => {
+    fields.dayOfWeek.el.hidden = fields.frequency.control.value !== 'weekly';
+    fields.dayOfMonth.el.hidden = fields.frequency.control.value !== 'monthly';
+  };
+  fields.frequency.control.addEventListener('change', sync);
+  sync();
+  const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, editing ? 'Guardar cambios' : 'Crear programación');
+  const form = h('form', { class: 'form-grid' },
+    Object.values(fields).map((f) => f.el),
+    h('div', { class: 'status-line' }, submit,
+      editing ? h('button', { class: 'btn', type: 'button', onClick: () => drawScheduled(host, data, null) }, 'Cancelar') : null),
+  );
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    submit.disabled = true;
+    const body = {
+      reportId: fields.reportId.control.value,
+      format: fields.format.control.value,
+      frequency: fields.frequency.control.value,
+      dayOfWeek: Number(fields.dayOfWeek.control.value),
+      dayOfMonth: Number(fields.dayOfMonth.control.value),
+      timeOfDay: fields.timeOfDay.control.value,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Madrid',
+      recipients: fields.recipients.control.value,
+      active: editing ? editing.active : true,
+    };
+    try {
+      if (editing) await api.updateSchedule(editing.id, body);
+      else await api.createSchedule(body);
+      toast(editing ? 'Programación guardada' : 'Programación creada');
+      loadScheduled(host);
+    } catch (e) {
+      submit.disabled = false;
+      if (!(e instanceof ApiError) || !applyErrors(fields, e.fields ?? {})) toast(e.message, 'error');
+    }
+  });
+  return h('div', { class: 'stack' }, h('div', { class: 'panel-title' }, editing ? 'Editar programación' : 'Nueva programación'), form);
 }
