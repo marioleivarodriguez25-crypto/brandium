@@ -13,6 +13,10 @@ process.env.NODE_ENV = 'development';
 process.env.LOG_REQUESTS = '0';
 globalThis.window = globalThis;
 if (typeof globalThis.fetch !== 'function') throw new Error('demo-smoke: falta fetch global');
+// Calentar fetch ANTES de importar el bundle: en Node 22 su inicialización
+// interna es perezosa y el bundle sustituye el Buffer global por su shim de
+// navegador, así que inicializarla después rompe (Buffer.alloc no existe).
+await fetch('data:text/plain,ok');
 
 const mod = await import(pathToFileURL(resolve(dir, 'server.js')).href);
 await globalThis.__demoReady;
