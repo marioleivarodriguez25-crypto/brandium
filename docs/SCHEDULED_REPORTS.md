@@ -8,8 +8,13 @@ PDF, con historial descargable. Implementado el 21 dic 2026.
 
 - **Programación**: informe, formato (CSV/PDF), frecuencia diaria, semanal
   (día de la semana) o mensual (día 1–28), hora y zona horaria (por defecto
-  Europe/Madrid), destinatarios opcionales (máx. 10) y activa/pausada, con
-  última y próxima ejecución visibles en Informes → Informes programados.
+  Europe/Madrid), destinatarios opcionales (máx. 10), **local** (uno
+  concreto o todos los locales) y activa/pausada, con última y próxima
+  ejecución visibles en Informes → Informes programados. La generación usa
+  el local guardado y el historial muestra id y nombre del local al generar
+  (foto: sobrevive a renombres y a la desactivación; si el local se
+  desactiva, se sigue generando su informe histórico). Un local de otra
+  empresa no se puede programar (400; FK compuesta en PostgreSQL).
 - **Generación**: al vencimiento se genera el informe con los datos reales de
   la empresa en ese momento y queda guardado como snapshot en el historial
   (fecha, estado y descarga). Compras e ingresos/gastos cubren el periodo
@@ -37,11 +42,14 @@ PDF, con historial descargable. Implementado el 21 dic 2026.
 ## Persistencia
 
 - PostgreSQL: migración `0010_scheduled_reports.sql`
-  (`report_schedules`, `report_runs`, tenant_id + RLS + FORCE). La función
-  estrecha `brandium_due_report_tenants` (SECURITY DEFINER) solo devuelve ids
-  de empresas activas con vencimientos para el temporizador; ningún dato de
-  empresa sale por ahí.
-- SQLite: v12, aislamiento por `tenant_id` en consultas.
+  (`report_schedules`, `report_runs`, tenant_id + RLS + FORCE) y
+  `0014_informes_por_local.sql` (`location_id` en ambas tablas con FK
+  compuesta `(tenant_id, location_id)`, `location_name` en el historial;
+  NULL = todos los locales, las programaciones existentes no cambian). La
+  función estrecha `brandium_due_report_tenants` (SECURITY DEFINER) solo
+  devuelve ids de empresas activas con vencimientos para el temporizador;
+  ningún dato de empresa sale por ahí.
+- SQLite: v12 + v16 (local), aislamiento por `tenant_id` en consultas.
 - Demo en memoria: equivalente, datos solo en la pestaña; sin correo real.
 
 ## Límites honestos

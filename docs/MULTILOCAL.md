@@ -110,6 +110,33 @@ no lo convierte en contratable por sí solo.
   historial con columna de local. Panel, notificaciones y Brandium AI
   alertan por ingrediente y local.
 
+## Informes por local
+
+Los 5 informes (costes/rentabilidad, inventario valorado, compras,
+ingresos/gastos y resultado mensual) aceptan `?locationId=` en pantalla,
+CSV y PDF (`format=csv|pdf`): un local concreto o todos los locales sin
+filtro. En la UI el selector de Informes está sincronizado con el global.
+El nombre de fichero lleva el local y el periodo cuando hay filtro
+(`brandium-purchases-playa-2026-12-01_2026-12-31.csv`).
+
+- **Inventario valorado**: existencias, mínimo, estado y valor de ese local
+  (existencias por local); sin filtro, totales con desglose por local.
+- **Compras, ingresos/gastos y resultado**: solo lo registrado en ese
+  local (un registro sin local cuenta en el principal). Con varios locales
+  llevan columna «Local». Los costes comunes **no se reparten**: cuentan
+  solo en el local donde se registraron.
+- **Costes de platos**: recetas, ingredientes y proveedores son compartidos,
+  así que no existe un coste por local que repartir: las cifras son las
+  mismas para cualquier local y el informe lo dice en subtítulo y notas.
+- Un local desconocido o de otra empresa devuelve 400, nunca un informe
+  vacío silencioso. Un local desactivado sí se puede consultar (histórico).
+- **Informes programados**: cada programación guarda su local (o todos,
+  `location_id` NULL); la generación usa ese filtro y el historial guarda
+  id y nombre del local al generar. Si el local se desactiva después, se
+  sigue generando su informe histórico. Persistencia: PostgreSQL migración
+  `0014_informes_por_local.sql` (FK compuesta `(tenant_id, location_id)`,
+  RLS + FORCE ya existentes en 0010), SQLite v16 y demo en memoria.
+
 ## Comparativa entre locales
 
 `GET /api/locations/comparison?from=YYYY-MM-DD&to=YYYY-MM-DD` (por defecto,
@@ -150,7 +177,6 @@ repartos ni estimaciones inventadas:
   salida en un local y una entrada/ajuste en el otro (queda trazado).
 - La Importación Inteligente de ventas sigue yendo al principal (el stock
   inicial sí acepta local por fila).
-- Informes programados e informes CSV/PDF no filtran por local todavía
-  (el informe de inventario muestra totales con desglose por local).
-- La comparativa no reparte costes comunes: cada local muestra solo lo
-  registrado en él.
+- La comparativa y los informes por local no reparten costes comunes: cada
+  local muestra solo lo registrado en él, y el informe de costes de platos
+  es compartido entre locales (dicho en el propio informe).

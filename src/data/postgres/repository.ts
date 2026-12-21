@@ -1140,6 +1140,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       dayOfMonth: x.day_of_month === null || x.day_of_month === undefined ? null : n(x.day_of_month),
       timeOfDay: s(x.time_of_day), timezone: s(x.timezone),
       recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      locationId: sn(x.location_id),
       active: b(x.active), lastRunAt: sn(x.last_run_at), nextRunAt: sn(x.next_run_at),
       createdBy: sn(x.created_by), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
     };
@@ -1147,18 +1148,18 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private scheduleCols(): string {
     return `id::text AS id, tenant_id::text AS tenant_id, report_id, format, frequency,
       day_of_week::int AS day_of_week, day_of_month::int AS day_of_month, time_of_day, timezone,
-      recipients::text AS recipients, active::int AS active,
+      recipients::text AS recipients, location_id::text AS location_id, active::int AS active,
       ${TS('last_run_at')} AS last_run_at, ${TS('next_run_at')} AS next_run_at,
       created_by::text AS created_by, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
   }
   async createSchedule(r: ReportScheduleRecord): Promise<void> {
     await this.q(
       `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
-         time_of_day, timezone, recipients, active, last_run_at, next_run_at, created_by, created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5::int,$6::int,$7,$8,$9::jsonb,$10::boolean,
-         $11::timestamptz,$12::timestamptz,$13::uuid,$14::timestamptz,$15::timestamptz)`,
+         time_of_day, timezone, recipients, location_id, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4,$5::int,$6::int,$7,$8,$9::jsonb,$10::uuid,$11::boolean,
+         $12::timestamptz,$13::timestamptz,$14::uuid,$15::timestamptz,$16::timestamptz)`,
       [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt]);
+       JSON.stringify(r.recipients), r.locationId, r.active, r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt]);
   }
   async listSchedules(): Promise<ReportScheduleRecord[]> {
     const r = await this.q(
@@ -1176,11 +1177,11 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
     const rows = await this.q(
       `UPDATE report_schedules SET report_id=$2, format=$3, frequency=$4, day_of_week=$5::int,
-         day_of_month=$6::int, time_of_day=$7, timezone=$8, recipients=$9::jsonb, active=$10::boolean,
-         last_run_at=$11::timestamptz, next_run_at=$12::timestamptz, updated_at=$13::timestamptz
+         day_of_month=$6::int, time_of_day=$7, timezone=$8, recipients=$9::jsonb, location_id=$10::uuid,
+         active=$11::boolean, last_run_at=$12::timestamptz, next_run_at=$13::timestamptz, updated_at=$14::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-       JSON.stringify(r.recipients), r.active, r.lastRunAt, r.nextRunAt, r.updatedAt]);
+       JSON.stringify(r.recipients), r.locationId, r.active, r.lastRunAt, r.nextRunAt, r.updatedAt]);
     return rows.length > 0;
   }
   async deleteSchedule(id: string): Promise<boolean> {
@@ -1198,6 +1199,7 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
       status: s(x.status) as ReportRunRecord['status'],
       deliveryStatus: s(x.delivery_status) as ReportRunRecord['deliveryStatus'],
       recipients: x.recipients ? JSON.parse(s(x.recipients)) as string[] : [],
+      locationId: sn(x.location_id), locationName: sn(x.location_name),
       scheduledFor: s(x.scheduled_for), generatedAt: s(x.generated_at),
       report: x.report_json ? JSON.parse(s(x.report_json)) : null,
       errorMessage: sn(x.error_message), createdAt: s(x.created_at),
@@ -1206,17 +1208,18 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private runCols(): string {
     return `id::text AS id, tenant_id::text AS tenant_id, schedule_id::text AS schedule_id,
       report_id, format, status, delivery_status, recipients::text AS recipients,
+      location_id::text AS location_id, location_name,
       ${TS('scheduled_for')} AS scheduled_for, ${TS('generated_at')} AS generated_at,
       report_json::text AS report_json, error_message, ${TS('created_at')} AS created_at`;
   }
   async createRun(r: ReportRunRecord): Promise<void> {
     await this.q(
       `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
-         recipients, scheduled_for, generated_at, report_json, error_message, created_at)
+         recipients, location_id, location_name, scheduled_for, generated_at, report_json, error_message, created_at)
        VALUES ($1::uuid, brandium_current_tenant(), $2::uuid,$3,$4,$5,$6,$7::jsonb,
-         $8::timestamptz,$9::timestamptz,$10::jsonb,$11,$12::timestamptz)`,
+         $8::uuid,$9,$10::timestamptz,$11::timestamptz,$12::jsonb,$13,$14::timestamptz)`,
       [r.id, r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
-       JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+       JSON.stringify(r.recipients), r.locationId, r.locationName, r.scheduledFor, r.generatedAt,
        r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt]);
   }
   async listRuns(limit = 50): Promise<ReportRunRecord[]> {

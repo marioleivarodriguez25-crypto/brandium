@@ -110,13 +110,13 @@ Se aplica sola al abrir la base de datos y es idempotente. Antes de tocar una ba
 
 ## Fase 5: informes
 
-- **Cinco informes de solo lectura** (`src/services/reportsService.ts`): costes y rentabilidad de platos, inventario valorado, compras (por periodo), ingresos y gastos (por periodo) y resultado mensual. Cada uno es una tabla con columnas tipadas, así que pantalla, impresión y CSV usan exactamente los mismos datos.
+- **Cinco informes de solo lectura** (`src/services/reportsService.ts`): costes y rentabilidad de platos, inventario valorado, compras (por periodo), ingresos y gastos (por periodo) y resultado mensual. Cada uno es una tabla con columnas tipadas, así que pantalla, impresión, CSV y PDF usan exactamente los mismos datos. **Por local**: aceptan un local concreto o todos (selector sincronizado con el global); inventario con existencias de ese local, compras/movimientos/resultado solo con lo registrado en él sin repartir costes comunes, y costes de platos compartidos entre locales (dicho en el informe). Ver `docs/MULTILOCAL.md`.
 - **CSV para Excel en español**: separador `;`, decimales con coma, BOM UTF-8, CRLF y unidades en la cabecera (`(€)`, `(%)`). Los textos que empiezan por `= + - @` se neutralizan para evitar inyección de fórmulas; los números negativos no.
-- **PDF**: no hay librerías instalables, así que se usa la impresión del navegador (botón "Imprimir / Guardar PDF") con una hoja de estilos de impresión (sin menú, fondo blanco, cabecera con fecha de generación).
-- **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months` y `format=csv`.
+- **PDF**: documento PDF real sin dependencias (`format=pdf`, mismos datos que pantalla y CSV) y además impresión del navegador con hoja de estilos de impresión. El nombre de fichero lleva local y periodo cuando hay filtro.
+- **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months`, `locationId` (sin él, todos los locales; desconocido o de otra empresa, 400) y `format=csv|pdf`.
 - **Fianzas** (ver `docs/DEPOSITS.md`): depósitos de alquiler/proveedor/suministro como dinero inmovilizado recuperable (no es gasto ni ingreso: no toca el resultado mensual ni el Food Cost), panel en Finanzas con total inmovilizado, próximas a vencer y vencidas, cierre con ajuste explícito trazable y avisos de vencimiento. Incluido en Profesional y Grupo.
-- **Informes programados** (ver `docs/SCHEDULED_REPORTS.md`): programación diaria/semanal/mensual por empresa en CSV o PDF real, historial con snapshot descargable y envío por correo solo si hay proveedor configurado (sin él, queda para descargar; no se simula el envío). Incluido en Profesional y Grupo.
-- **Límites**: no hay exportación a .xlsx real de estos informes; el PDF de la vista previa sigue siendo la impresión del navegador.
+- **Informes programados** (ver `docs/SCHEDULED_REPORTS.md`): programación diaria/semanal/mensual por empresa en CSV o PDF real, con local guardado (uno concreto o todos), historial con snapshot descargable que muestra el local y envío por correo solo si hay proveedor configurado (sin él, queda para descargar; no se simula el envío). Incluido en Profesional y Grupo.
+- **Límites**: no hay exportación a .xlsx real de estos informes.
 
 ## Fase 6: Brandium AI
 

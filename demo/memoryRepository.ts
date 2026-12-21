@@ -715,6 +715,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
 
   // ───── Informes programados: estado por empresa, sin mezcla entre tenants ─────
   async createSchedule(r: ReportScheduleRecord) {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_schedules location');
+    }
     this.s.reportSchedules.push({ ...clone(r), tenantId: currentTenantId() });
   }
   async listSchedules() {
@@ -725,6 +728,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return x ? clone(x) : null;
   }
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_schedules location');
+    }
     const i = this.s.reportSchedules.findIndex((x) => x.id === r.id);
     if (i < 0) return false;
     this.s.reportSchedules[i] = { ...clone(r), tenantId: currentTenantId() };
@@ -737,6 +743,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return this.s.reportSchedules.length < n;
   }
   async createRun(r: ReportRunRecord) {
+    if (r.locationId && !this.s.locations.some((l) => l.id === r.locationId)) {
+      throw new Error('FOREIGN KEY constraint failed: report_runs location');
+    }
     if (r.scheduleId && this.s.reportRuns.some(
       (x) => x.scheduleId === r.scheduleId && x.scheduledFor === r.scheduledFor)) {
       throw new Error('UNIQUE constraint failed: report_runs_schedule_due');
@@ -931,6 +940,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 15; }
+  schemaVersion(): number { return 16; }
   close(): void { /* nada que cerrar */ }
 }

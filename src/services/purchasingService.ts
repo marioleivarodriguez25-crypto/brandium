@@ -60,7 +60,7 @@ import {
 import { KitchenService } from './kitchenService.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
 import type { LocationRecord, LocationsStore } from '../locations/store.ts';
-import { ensurePrimaryLocation, resolveLocationId } from '../locations/resolve.ts';
+import { ensurePrimaryLocation, matchesLocationFilter, resolveLocationId } from '../locations/resolve.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import { isRecord } from '../shared/validation.ts';
 
@@ -524,12 +524,17 @@ export class PurchasingService {
     const min = filter.minTotal !== undefined && filter.minTotal !== '' ? Decimal.tryParse(filter.minTotal) : null;
     const max = filter.maxTotal !== undefined && filter.maxTotal !== '' ? Decimal.tryParse(filter.maxTotal) : null;
     if ((filter.minTotal && !min) || (filter.maxTotal && !max)) return fail(400, 'Los importes del filtro no son válidos');
-    const [all, suppliers, ingredients] = await Promise.all([this.repo.listPurchases(), this.repo.listSuppliers(), this.repo.listIngredients()]);
+    const [all, suppliers, ingredients, locs] = await Promise.all([
+      this.repo.listPurchases(), this.repo.listSuppliers(), this.repo.listIngredients(),
+      filter.locationId && this.locations ? this.locations.listLocations() : Promise.resolve([] as LocationRecord[]),
+    ]);
     const sNames = new Map(suppliers.map((s) => [s.id, s.name]));
     const iNames = new Map(ingredients.map((i) => [i.id, i.name]));
     const q = filter.q?.trim().toLowerCase();
     const views = all
-      .filter((p) => !filter.locationId || p.locationId === filter.locationId)
+      .filter((p) => !filter.locationId || (locs.length
+        ? matchesLocationFilter(p.locationId, filter.locationId, locs)
+        : p.locationId === filter.locationId))
       .filter((p) => !filter.supplierId || p.supplierId === filter.supplierId)
       .filter((p) => !filter.status || p.status === filter.status)
       .filter((p) => !filter.from || p.date >= filter.from)

@@ -38,7 +38,7 @@ import { Decimal } from '../shared/engine/decimal.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -1026,6 +1026,30 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         throw err;
       }
     }
+    if (version < 16) {
+      if (version >= 1) this.backupBeforeMigration(path, 16);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV16();
+        this.db.exec('PRAGMA user_version = 16');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  /** v16 informes por local: location_id en programaciones e historial
+   *  (NULL = todos los locales; lo existente no cambia) y nombre del local
+   *  al generar. Sin RLS en SQLite: aislamiento por tenant_id y el servicio
+   *  valida que el local sea de la empresa. En PostgreSQL manda 0014. */
+  private migrateV16(): void {
+    this.addColumn('report_schedules', 'location_id', 'TEXT REFERENCES locations(id) ON DELETE RESTRICT');
+    this.addColumn('report_runs', 'location_id', 'TEXT REFERENCES locations(id) ON DELETE RESTRICT');
+    this.addColumn('report_runs', 'location_name', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_report_schedules_tenant_location ON report_schedules(tenant_id, location_id)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_report_runs_tenant_location ON report_runs(tenant_id, location_id)');
   }
 
   /** v15 stock por local: existencias y mínimo históricos al principal, sin pérdida. */
@@ -1565,6 +1589,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       dayOfMonth: r.day_of_month === null ? null : Number(r.day_of_month),
       timeOfDay: r.time_of_day as string, timezone: r.timezone as string,
       recipients: JSON.parse(r.recipients_json as string) as string[],
+      locationId: (r.location_id as string | null) ?? null,
       active: r.active === 1,
       lastRunAt: (r.last_run_at as string | null) ?? null,
       nextRunAt: (r.next_run_at as string | null) ?? null,
@@ -1575,10 +1600,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createSchedule(r: ReportScheduleRecord): Promise<void> {
     this.db.prepare(
       `INSERT INTO report_schedules (id, tenant_id, report_id, format, frequency, day_of_week, day_of_month,
-         time_of_day, timezone, recipients_json, active, last_run_at, next_run_at, created_by, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         time_of_day, timezone, recipients_json, location_id, active, last_run_at, next_run_at, created_by, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(r.id, this.tid(), r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth,
-      r.timeOfDay, r.timezone, JSON.stringify(r.recipients), r.active ? 1 : 0,
+      r.timeOfDay, r.timezone, JSON.stringify(r.recipients), r.locationId, r.active ? 1 : 0,
       r.lastRunAt, r.nextRunAt, r.createdBy, r.createdAt, r.updatedAt);
   }
   async listSchedules(): Promise<ReportScheduleRecord[]> {
@@ -1593,10 +1618,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async updateSchedule(r: ReportScheduleRecord): Promise<boolean> {
     const res = this.db.prepare(
       `UPDATE report_schedules SET report_id=?, format=?, frequency=?, day_of_week=?, day_of_month=?,
-         time_of_day=?, timezone=?, recipients_json=?, active=?, last_run_at=?, next_run_at=?, updated_at=?
+         time_of_day=?, timezone=?, recipients_json=?, location_id=?, active=?, last_run_at=?, next_run_at=?, updated_at=?
        WHERE id=? AND tenant_id=?`,
     ).run(r.reportId, r.format, r.frequency, r.dayOfWeek, r.dayOfMonth, r.timeOfDay, r.timezone,
-      JSON.stringify(r.recipients), r.active ? 1 : 0, r.lastRunAt, r.nextRunAt, r.updatedAt, r.id, this.tid());
+      JSON.stringify(r.recipients), r.locationId, r.active ? 1 : 0, r.lastRunAt, r.nextRunAt, r.updatedAt, r.id, this.tid());
     return Number(res.changes) > 0;
   }
   async deleteSchedule(id: string): Promise<boolean> {
@@ -1612,6 +1637,8 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       status: r.status as ReportRunRecord['status'],
       deliveryStatus: r.delivery_status as ReportRunRecord['deliveryStatus'],
       recipients: JSON.parse(r.recipients_json as string) as string[],
+      locationId: (r.location_id as string | null) ?? null,
+      locationName: (r.location_name as string | null) ?? null,
       scheduledFor: r.scheduled_for as string, generatedAt: r.generated_at as string,
       report: r.report_json ? JSON.parse(r.report_json as string) : null,
       errorMessage: (r.error_message as string | null) ?? null,
@@ -1621,10 +1648,10 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createRun(r: ReportRunRecord): Promise<void> {
     this.db.prepare(
       `INSERT INTO report_runs (id, tenant_id, schedule_id, report_id, format, status, delivery_status,
-         recipients_json, scheduled_for, generated_at, report_json, error_message, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         recipients_json, location_id, location_name, scheduled_for, generated_at, report_json, error_message, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(r.id, this.tid(), r.scheduleId, r.reportId, r.format, r.status, r.deliveryStatus,
-      JSON.stringify(r.recipients), r.scheduledFor, r.generatedAt,
+      JSON.stringify(r.recipients), r.locationId, r.locationName, r.scheduledFor, r.generatedAt,
       r.report ? JSON.stringify(r.report) : null, r.errorMessage, r.createdAt);
   }
   async listRuns(limit = 50): Promise<ReportRunRecord[]> {
