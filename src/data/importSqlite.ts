@@ -67,6 +67,10 @@ export async function importSqliteToPostgres(sqlitePath: string, pool: PgPool): 
         }
 
         const report: ImportTableReport[] = [];
+        // Local principal origen → destino: si la empresa ya tiene principal
+        // en PostgreSQL (p. ej. el de la migración 0012) con otro id, las
+        // filas que apuntaban al principal de SQLite se remapean a ese.
+        const locationRemap = new Map<string, string>();
         for (const table of TABLES) {
           const srcCols = (db.prepare(`PRAGMA table_info(${ident(table)})`).all() as Array<{ name: string }>).map((c) => c.name);
           if (srcCols.length === 0) { report.push({ table, read: 0, inserted: 0, skipped: 0 }); continue; }
@@ -84,8 +88,23 @@ export async function importSqliteToPostgres(sqlitePath: string, pool: PgPool): 
               await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
               currentTenant = tenantId;
             }
+            if (table === 'locations' && (row.is_primary === 1 || row.is_primary === true)
+              && typeof row.id === 'string' && tenantId) {
+              const existing = await client.query(
+                'SELECT id::text AS id FROM locations WHERE tenant_id = $1::uuid AND is_primary LIMIT 1',
+                [tenantId],
+              );
+              const destId = existing.rows[0]?.id;
+              if (typeof destId === 'string' && destId !== row.id) {
+                locationRemap.set(row.id, destId);
+                continue; // el principal de destino manda; no se duplica
+              }
+            }
             const values = cols.map((c) => {
-              const v = row[c.name];
+              let v = row[c.name];
+              if (c.name === 'location_id' && typeof v === 'string' && locationRemap.has(v)) {
+                v = locationRemap.get(v);
+              }
               if (v === undefined) return null;
               if (c.type === 'boolean') return v === 1 || v === true || v === '1' || v === 'true';
               if (c.type === 'jsonb' && typeof v === 'string') {
