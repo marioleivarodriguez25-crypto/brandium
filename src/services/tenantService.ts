@@ -16,7 +16,10 @@ export interface TenantServiceDeps {
   store: AccountsStore;
   now?: () => Date;
   /** Límite de usuarios del plan (S4); sin él o con BILLING_ENFORCE apagado, siempre permite. */
-  assertCanAddMember?: (tenantId: string) => Promise<ServiceResult<{ ok: true }>>;
+  assertCanAddMember?: (
+    tenantId: string,
+    opts?: { countPendingInvitations?: boolean },
+  ) => Promise<ServiceResult<{ ok: true }>>;
   /** Límite de locales del plan (S4) al crear otra empresa. */
   assertCanCreateLocation?: (userId: string) => Promise<ServiceResult<{ ok: true }>>;
 }
@@ -251,7 +254,9 @@ export class TenantService {
     const now = this.now().toISOString();
     const existing = await this.store.getMembership(inv.tenantId, user.id);
     if (!existing && this.assertCanAddMember) {
-      const limit = await this.assertCanAddMember(inv.tenantId);
+      // Esta invitación ya reservó su plaza al crearse: no se cuentan las
+      // pendientes o la propia aceptación se bloquearía a sí misma.
+      const limit = await this.assertCanAddMember(inv.tenantId, { countPendingInvitations: false });
       if (!limit.ok) return limit;
     }
     if (!existing) {

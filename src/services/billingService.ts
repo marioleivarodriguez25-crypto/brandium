@@ -19,7 +19,7 @@ import type {
   BillingStore, PaymentRecord, SubscriptionRecord, TrialRecord,
 } from '../billing/store.ts';
 import {
-  checkLocationLimit, checkUserLimit, computeEntitlement, type Entitlement,
+  checkLocationLimit, checkUserLimit, computeEntitlement, effectivePlan, type Entitlement,
 } from '../billing/entitlement.ts';
 
 /**
@@ -41,6 +41,8 @@ export interface BillingServiceDeps {
   config: BillingConfig;
   /** Miembros actuales de una empresa (para límites y uso). */
   countMembers: (tenantId: string) => Promise<number>;
+  /** Invitaciones pendientes vigentes: reservan plaza del límite de usuarios. */
+  countPendingInvitations?: (tenantId: string) => Promise<number>;
   /** Empresas donde el usuario es propietario (para el límite de locales). */
   listOwnedTenantIds?: (userId: string) => Promise<string[]>;
   now?: () => Date;
@@ -95,6 +97,7 @@ export class BillingService {
   private readonly stripe: StripePort;
   private readonly config: BillingConfig;
   private readonly countMembers: BillingServiceDeps['countMembers'];
+  private readonly countPendingInvitations: BillingServiceDeps['countPendingInvitations'];
   private readonly listOwnedTenantIds: BillingServiceDeps['listOwnedTenantIds'];
   private readonly now: () => Date;
   private readonly log: (msg: string) => void;
@@ -104,6 +107,7 @@ export class BillingService {
     this.stripe = deps.stripe;
     this.config = deps.config;
     this.countMembers = deps.countMembers;
+    this.countPendingInvitations = deps.countPendingInvitations;
     this.listOwnedTenantIds = deps.listOwnedTenantIds;
     this.now = deps.now ?? (() => new Date());
     this.log = deps.log ?? ((msg) => console.log(msg));
@@ -472,28 +476,57 @@ export class BillingService {
   /**
    * ¿Se puede añadir un miembro más? Con BILLING_ENFORCE apagado siempre sí
    * (no se rompen instalaciones existentes); encendido, manda el plan efectivo.
+   * Al invitar o crear una cuenta, las invitaciones pendientes vigentes
+   * reservan plaza: sin eso, un plan de 2 usuarios podría invitar a diez
+   * personas y las aceptaciones chocarían después. Al aceptar una invitación
+   * se pasa `countPendingInvitations: false`, porque esa invitación ya
+   * reservó su plaza y contarla otra vez bloquearía la propia aceptación.
    */
-  async assertCanAddMember(tenantId: string): Promise<ServiceResult<{ ok: true }>> {
+  async assertCanAddMember(
+    tenantId: string,
+    opts: { countPendingInvitations?: boolean } = {},
+  ): Promise<ServiceResult<{ ok: true }>> {
     if (!this.config.enforceLimits) return ok({ ok: true as const });
-    const [entitlement, members] = await Promise.all([
-      this.entitlementFor(tenantId), this.countMembers(tenantId),
+    const countPending = opts.countPendingInvitations ?? true;
+    const [entitlement, members, pending] = await Promise.all([
+      this.entitlementFor(tenantId),
+      this.countMembers(tenantId),
+      countPending && this.countPendingInvitations
+        ? this.countPendingInvitations(tenantId)
+        : Promise.resolve(0),
     ]);
-    const check = checkUserLimit(entitlement, members);
-    if (!check.allowed) return fail(402, check.message ?? 'Límite de usuarios del plan alcanzado', { code: 'plan_limit_users' });
+    const check = checkUserLimit(entitlement, members + pending);
+    if (!check.allowed) {
+      const message = pending > 0
+        ? `${check.message ?? 'Límite de usuarios del plan alcanzado'} `
+          + `Hay ${pending} invitación${pending === 1 ? '' : 'es'} pendiente${pending === 1 ? '' : 's'} ocupando plaza; `
+          + 'revócala o amplía el plan para invitar a más personas.'
+        : check.message ?? 'Límite de usuarios del plan alcanzado';
+      return fail(402, message, { code: 'plan_limit_users' });
+    }
     return ok({ ok: true as const });
   }
 
-  /** Límite de locales al crear otra empresa (solo con BILLING_ENFORCE). */
+  /**
+   * Límite de locales al crear otra empresa (solo con BILLING_ENFORCE).
+   * Hoy cada empresa es un local. Se miran TODAS las empresas del propietario:
+   * basta que el plan de una de ellas cubra el total de locales para permitir
+   * crear otro (antes solo se miraba la primera y un Grupo podía quedar
+   * bloqueado por un Esencial anterior en la lista). Si ninguna lo cubre, el
+   * error cita el plan con más locales incluidos.
+   */
   async assertCanCreateLocation(userId: string): Promise<ServiceResult<{ ok: true }>> {
     if (!this.config.enforceLimits || !this.listOwnedTenantIds) return ok({ ok: true as const });
     const ownedIds = await this.listOwnedTenantIds(userId);
     if (ownedIds.length === 0) return ok({ ok: true as const });
-    const [entitlement, owned] = await Promise.all([
-      this.entitlementFor(ownedIds[0] as string), Promise.resolve(ownedIds.length),
-    ]);
-    const check = checkLocationLimit(entitlement, owned);
-    if (!check.allowed) return fail(402, check.message ?? 'Límite de locales del plan alcanzado', { code: 'plan_limit_locations' });
-    return ok({ ok: true as const });
+    const entitlements = await Promise.all(ownedIds.map((id) => this.entitlementFor(id)));
+    let best: ReturnType<typeof checkLocationLimit> | null = null;
+    for (const entitlement of entitlements) {
+      const check = checkLocationLimit(entitlement, ownedIds.length);
+      if (check.allowed) return ok({ ok: true as const });
+      if (!best || effectivePlan(entitlement).limits.maxLocations > (best.limit ?? 0)) best = check;
+    }
+    return fail(402, best?.message ?? 'Límite de locales del plan alcanzado', { code: 'plan_limit_locations' });
   }
 
   // ───── Sincronización desde Stripe (webhooks y respuestas de API) ─────
