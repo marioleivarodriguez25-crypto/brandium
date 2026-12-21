@@ -72,6 +72,12 @@ const billing = new BillingService({
   stripe: stripeClientFromConfig(billingConfig),
   config: billingConfig,
   countMembers: async (tenantId) => (await data.store.listMembers(tenantId)).length,
+  countPendingInvitations: async (tenantId) => {
+    const now = Date.now();
+    return (await data.store.listInvitations(tenantId))
+      .filter((i) => i.status === 'pending' && new Date(i.expiresAt).getTime() > now)
+      .length;
+  },
   listOwnedTenantIds: async (userId) =>
     (await data.store.listMembershipsForUser(userId))
       .filter((m) => m.role === 'owner')
@@ -81,7 +87,7 @@ const settings = new SettingsService(data.store);
 const audit = new AuditService(data.store);
 const auth = new AuthService({
     store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl,
-    assertCanAddMember: (tenantId) => billing.assertCanAddMember(tenantId),
+    assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
 const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing });

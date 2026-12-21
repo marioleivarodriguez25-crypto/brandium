@@ -25,7 +25,10 @@ export interface AuthDeps {
   /** Registro de errores de envío (nunca recibe tokens ni enlaces). */
   logError?: (msg: string) => void;
   /** Límites del plan (S4): se inyectan desde facturación; sin ellos no se limita nada. */
-  assertCanAddMember?: (tenantId: string) => Promise<ServiceResult<{ ok: true }>>;
+  assertCanAddMember?: (
+    tenantId: string,
+    opts?: { countPendingInvitations?: boolean },
+  ) => Promise<ServiceResult<{ ok: true }>>;
   assertCanCreateLocation?: (userId: string) => Promise<ServiceResult<{ ok: true }>>;
 }
 

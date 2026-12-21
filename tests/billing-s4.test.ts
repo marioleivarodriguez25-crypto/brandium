@@ -174,6 +174,7 @@ const ownerUser = {
 
 function makeBilling(opts: {
   repo?: SqliteRepository; fake?: FakeStripe; config?: BillingConfig; members?: number;
+  pendingInvitations?: number; ownedTenantIds?: string[];
 } = {}) {
   const repo = opts.repo ?? new SqliteRepository(':memory:');
   const fake = opts.fake ?? new FakeStripe();
@@ -181,7 +182,8 @@ function makeBilling(opts: {
   const billing = new BillingService({
     store: repo, stripe: fake, config,
     countMembers: async () => opts.members ?? 1,
-    listOwnedTenantIds: async () => [DEFAULT_TENANT_ID],
+    countPendingInvitations: async () => opts.pendingInvitations ?? 0,
+    listOwnedTenantIds: async () => opts.ownedTenantIds ?? [DEFAULT_TENANT_ID],
     now: () => new Date('2026-12-15T12:00:00.000Z'),
     log: () => {},
   });
@@ -738,6 +740,64 @@ describe('S4 aislamiento y límites', () => {
     const location = await on.billing.assertCanCreateLocation('u-owner');
     assert.equal(location.ok, false);
     if (!location.ok) assert.equal(location.code, 'plan_limit_locations');
+  });
+
+  test('con BILLING_ENFORCE, las invitaciones pendientes reservan plaza de usuario', async () => {
+    const config = testConfig({ BILLING_ENFORCE: '1', TRIAL_DAYS: '0' });
+    // Esencial base: 2 usuarios. 1 miembro + 1 invitación pendiente = completo.
+    const full = makeBilling({ members: 1, pendingInvitations: 1, config });
+    const blocked = await full.billing.assertCanAddMember(DEFAULT_TENANT_ID);
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) {
+      assert.equal(blocked.status, 402);
+      assert.equal(blocked.code, 'plan_limit_users');
+      assert.match(blocked.error, /invitación pendiente/);
+    }
+    // Al aceptar esa invitación no se cuentan las pendientes: cabe.
+    assert.equal(
+      (await full.billing.assertCanAddMember(DEFAULT_TENANT_ID, { countPendingInvitations: false })).ok,
+      true,
+    );
+    // Sin pendientes y con hueco, invitar sigue permitido.
+    const room = makeBilling({ members: 1, pendingInvitations: 0, config });
+    assert.equal((await room.billing.assertCanAddMember(DEFAULT_TENANT_ID)).ok, true);
+    // Con la bandera apagada, las pendientes nunca bloquean.
+    const off = makeBilling({ members: 5, pendingInvitations: 5 });
+    assert.equal((await off.billing.assertCanAddMember(DEFAULT_TENANT_ID)).ok, true);
+  });
+
+  test('con BILLING_ENFORCE, el límite de locales mira todas las empresas del propietario', async () => {
+    const config = testConfig({
+      BILLING_ENFORCE: '1', TRIAL_DAYS: '0', BILLING_GRUPO_PURCHASABLE: '1',
+    });
+    const otherTenant = '11111111-1111-4111-8111-111111111111';
+    const { billing, repo } = makeBilling({
+      config, ownedTenantIds: [DEFAULT_TENANT_ID, otherTenant],
+    });
+    // La primera empresa no tiene plan (base Esencial, 1 local) y ya hay 2
+    // empresas: sin mirar la segunda, crear otra quedaría bloqueado.
+    const blocked = await billing.assertCanCreateLocation('u-owner');
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.equal(blocked.code, 'plan_limit_locations');
+    // La segunda empresa contrata Grupo (3 locales): con 2 locales cabe el tercero.
+    await asTenant(otherTenant, () => repo.createTenant({
+      id: otherTenant, name: 'Bar Grupo', legalName: null, status: 'active', config: {},
+      createdAt: '2026-12-15T00:00:00.000Z', updatedAt: '2026-12-15T00:00:00.000Z',
+    }));
+    await asTenant(otherTenant, () => repo.upsertBillingCustomer({
+      tenantId: otherTenant, stripeCustomerId: 'cus_grupo', email: null, name: null,
+      createdAt: '2026-12-15T00:00:00.000Z', updatedAt: '2026-12-15T00:00:00.000Z',
+    }));
+    await billing.handleWebhookEvent({
+      id: 'evt_grupo', type: 'customer.subscription.created',
+      createdAt: '2026-12-15T12:00:00.000Z', livemode: false,
+      object: subscriptionObject({
+        customer: 'cus_grupo',
+        metadata: { tenant_id: otherTenant, plan_id: 'grupo', interval: 'month' },
+        items: { data: [{ id: 'si_g', price: { id: 'price_grupo_m' }, current_period_start: 1797292800, current_period_end: 1799971200 }] },
+      }),
+    });
+    assert.equal((await billing.assertCanCreateLocation('u-owner')).ok, true);
   });
 });
 

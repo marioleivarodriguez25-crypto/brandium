@@ -138,6 +138,11 @@ Política centralizada en `src/billing/entitlement.ts`:
   (`assertCanAddMember`, 402 `plan_limit_users`) y crear otra empresa/local
   (`assertCanCreateLocation`, 402 `plan_limit_locations`). Hoy cada empresa
   es un local; cuando exista multilocal, el límite se aplicará a locales.
+  Al invitar o crear una cuenta, las invitaciones pendientes vigentes
+  reservan plaza del límite de usuarios (2/5/ilimitado); al aceptar una
+  invitación no se cuentan las pendientes, porque esa plaza ya estaba
+  reservada. El límite de locales (1/1/3) se comprueba contra el plan de
+  todas las empresas del propietario: basta que una lo cubra.
 
 ## Permisos y seguridad
 
