@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { AccountsStore } from '../data/accountsStore.ts';
-import { PASSWORD_MAX, PASSWORD_MIN, ROLES, type AuthTokenPurpose, type PublicUser, type Role, type UserRecord } from '../shared/accounts.ts';
+import { PASSWORD_MAX, PASSWORD_MIN, ROLES, type AuthTokenPurpose, type PublicUser, type RecoveryCodeRecord, type Role, type TwoFactorRecord, type UserRecord } from '../shared/accounts.ts';
 import type { FieldErrors } from '../shared/types.ts';
 import { dummyHash, hashPassword, needsRehash, verifyPassword } from './passwords.ts';
 import { UnconfiguredMailer, type MailProvider } from './mailer.ts';
@@ -9,6 +9,10 @@ import { runWithTenant, tenantContext } from '../tenancy/context.ts';
 import { DEFAULT_TENANT_ID } from '../shared/tenancy.ts';
 import { TENANT_ROLES, type MembershipView, type Tenant, type TenantContext, type TenantRole } from '../shared/tenancy.ts';
 import { TenantService } from './tenantService.ts';
+import {
+  base32Encode, decryptTotpSecret, encryptTotpSecret, generateRecoveryCodes,
+  generateTotpSecret, normalizeRecoveryCode, otpauthUri, verifyTotp,
+} from './totp.ts';
 
 export const toTenantRole = (role: Role): TenantRole => (role === 'owner' ? 'owner' : role === 'manager' ? 'manager' : 'employee');
 
@@ -30,6 +34,13 @@ export interface AuthDeps {
     opts?: { countPendingInvitations?: boolean },
   ) => Promise<ServiceResult<{ ok: true }>>;
   assertCanCreateLocation?: (userId: string) => Promise<ServiceResult<{ ok: true }>>;
+  /**
+   * Clave AES-256 que cifra los secretos TOTP en reposo (32 bytes, del entorno:
+   * BRANDIUM_2FA_ENCRYPTION_KEY). Sin ella el 2FA no se puede activar ni
+   * verificar por TOTP (los códigos de recuperación sí funcionan); nunca se
+   * guarda en la base de datos. Ver docs/AUTH.md.
+   */
+  twoFactorEncryptionKey?: Uint8Array | null;
 }
 
 export interface AuthContext {
@@ -63,6 +74,7 @@ const VERIFY_TOKEN_MS = 24 * 60 * 60 * 1000; // enlace de verificación: 24 h
 const RESET_TOKEN_MS = 60 * 60 * 1000; // enlace de recuperación: 1 h
 const HOUR_MS = 60 * 60 * 1000;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const TWO_FACTOR_PENDING_MS = 15 * 60 * 1000; // la activación pendiente caduca a los 15 min
 
 const GENERIC_MAIL_RESPONSE = 'Si el correo está registrado, te llegará un mensaje con las instrucciones. Revisa también la carpeta de spam.';
 
@@ -87,6 +99,17 @@ export function validatePassword(password: unknown, email: string, errors: Field
   return password;
 }
 
+/** Estado del 2FA para Mi cuenta: metadatos, nunca el secreto ni los códigos. */
+export interface TwoFactorStatus {
+  enabled: boolean;
+  /** Hay una activación empezada sin confirmar (y sin caducar). */
+  pending: boolean;
+  /** El servidor tiene clave de cifrado: sin ella no se puede activar. */
+  configured: boolean;
+  confirmedAt: string | null;
+  recoveryCodesRemaining: number;
+}
+
 type LoginResult = ServiceResult<{ token: string; user: PublicUser; maxAgeSec: number; tenant: Tenant | null; memberships: MembershipView[] }>;
 
 export class AuthService {
@@ -99,6 +122,7 @@ export class AuthService {
   private readonly logError: (msg: string) => void;
   readonly tenants: TenantService;
   private readonly assertCanAddMember: AuthDeps['assertCanAddMember'];
+  private readonly twoFactorKey: Uint8Array | null;
 
   constructor(deps: AuthDeps) {
     this.store = deps.store;
@@ -115,6 +139,7 @@ export class AuthService {
     this.mailer = deps.mailer ?? new UnconfiguredMailer();
     this.appBaseUrl = (deps.appBaseUrl ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
     this.logError = deps.logError ?? ((msg) => console.error(msg));
+    this.twoFactorKey = deps.twoFactorEncryptionKey ?? null;
   }
 
   async setupRequired(): Promise<boolean> {
@@ -400,6 +425,28 @@ export class AuthService {
       return fail(403, 'Verifica tu correo antes de entrar. Te enviamos un enlace al registrarte; puedes pedir otro.',
         { code: 'email_unverified' });
     }
+    // Segundo factor (2FA TOTP): solo tras la contraseña correcta se revela
+    // que la cuenta lo tiene activado, igual que el correo sin verificar.
+    // Sin código no se abre sesión ni cuenta como fallo (es el flujo normal);
+    // con código incorrecto sí cuenta para el mismo límite de login.
+    const twoFactor = await this.store.getTwoFactor(user.id);
+    if (twoFactor?.status === 'enabled') {
+      const code = typeof raw.twoFactorCode === 'string' ? raw.twoFactorCode.trim() : '';
+      if (!code) {
+        return fail(403, 'Introduce el código de verificación de tu aplicación de autenticación o un código de recuperación.',
+          { code: 'two_factor_required' });
+      }
+      const verdict = await this.verifySecondFactor(user.id, twoFactor, code);
+      if (verdict === 'unavailable') {
+        return fail(503, 'La verificación con la aplicación de autenticación no está disponible ahora mismo. '
+          + 'Entra con un código de recuperación o inténtalo más tarde.', { code: 'two_factor_unavailable' });
+      }
+      if (verdict !== 'ok') {
+        await this.recordEvent('login-fail', email, ip);
+        await this.recordEvent('login-fail-ip', ip);
+        return fail(401, 'El código de verificación no es correcto', { code: 'two_factor_invalid' });
+      }
+    }
     await this.store.clearAuthEvents(this.eventKey('login-fail', email, ip));
     // Rotación: la sesión que trajera la petición deja de valer al entrar.
     if (presentedToken) await this.store.deleteSession(sha(presentedToken));
@@ -659,5 +706,230 @@ export class AuthService {
     const session = await this.openSession(user.id, ctx.tenant.id);
     await this.store.deleteUserSessions(user.id, sha(session.token)); // cierra la anterior y las demás
     return ok({ ok: true as const, ...session });
+  }
+
+  // ───── Verificación en dos pasos (2FA TOTP) ─────
+  // Activación voluntaria por usuario. El secreto se muestra UNA vez (clave
+  // manual + URI otpauth), se guarda solo cifrado y no afecta al login hasta
+  // confirmarlo con un código válido. Activar y desactivar cierran las demás
+  // sesiones (las abiertas antes del cambio podrían ser de un secuestro; la
+  // actual acaba de demostrar contraseña y código). Cambiar/restablecer la
+  // contraseña NO desactiva el 2FA: el correo comprometido no debe saltárselo.
+
+  async twoFactorStatus(ctx: AuthContext): Promise<TwoFactorStatus> {
+    const record = await this.store.getTwoFactor(ctx.user.id);
+    const enabled = record?.status === 'enabled';
+    return {
+      enabled,
+      pending: record?.status === 'pending'
+        && !!record.pendingExpiresAt && new Date(record.pendingExpiresAt) > this.now(),
+      configured: this.twoFactorKey !== null,
+      confirmedAt: enabled ? record.confirmedAt : null,
+      recoveryCodesRemaining: enabled ? await this.store.countUnusedRecoveryCodes(ctx.user.id) : 0,
+    };
+  }
+
+  /** Límite de fallos en operaciones 2FA con sesión (confirmar/desactivar/regenerar). */
+  private async twoFactorOpLimited(userId: string, ip: string): Promise<boolean> {
+    return (await this.countEvents('two-factor-fail', LOCK_WINDOW_MS, userId, ip)) >= MAX_FAILURES;
+  }
+
+  private newRecoveryCodes(userId: string): { plain: string[]; records: RecoveryCodeRecord[] } {
+    const plain = generateRecoveryCodes();
+    const now = this.now().toISOString();
+    return {
+      plain,
+      records: plain.map((code) => ({
+        id: randomUUID(), userId, codeHash: sha(normalizeRecoveryCode(code)!),
+        createdAt: now, usedAt: null,
+      })),
+    };
+  }
+
+  /**
+   * Verifica el segundo factor de un 2FA ya activado: código TOTP de 6
+   * dígitos (con anti-replay) o código de recuperación de un solo uso.
+   * 'unavailable' = no se puede verificar el TOTP (sin clave de cifrado o
+   * secreto indescifrable: clave rotada/perdida); el código de recuperación
+   * sigue siendo la vía de entrada y no depende de esa clave.
+   */
+  private async verifySecondFactor(
+    userId: string, record: TwoFactorRecord, code: string,
+  ): Promise<'ok' | 'invalid' | 'unavailable'> {
+    const compact = code.replace(/\s/g, '');
+    if (/^\d{6}$/.test(compact)) {
+      if (!this.twoFactorKey) {
+        this.logError('[2fa] Código TOTP presentado pero falta BRANDIUM_2FA_ENCRYPTION_KEY');
+        return 'unavailable';
+      }
+      const secret = decryptTotpSecret(this.twoFactorKey, userId, record.secretCiphertext);
+      if (!secret) {
+        this.logError('[2fa] El secreto TOTP guardado no descifra (¿clave de cifrado distinta?)');
+        return 'unavailable';
+      }
+      const counter = verifyTotp(secret, compact, this.now().getTime());
+      if (counter === null) return 'invalid';
+      // Anti-replay atómico: el mismo código no vale dos veces, ni en dos
+      // peticiones a la vez ni para otra operación (desactivar, regenerar).
+      const marked = await this.store.markTotpCounterUsed(userId, counter, this.now().toISOString());
+      return marked ? 'ok' : 'invalid';
+    }
+    const recovery = normalizeRecoveryCode(code);
+    if (!recovery) return 'invalid';
+    const consumed = await this.store.consumeRecoveryCode(userId, sha(recovery), this.now().toISOString());
+    return consumed ? 'ok' : 'invalid';
+  }
+
+  /**
+   * Empieza la activación: exige la contraseña actual (una sesión secuestrada
+   * no debe poder enrolar el autenticador del atacante) y devuelve el secreto
+   * una sola vez. Queda pendiente 15 minutos; empezar de nuevo sustituye el
+   * secreto pendiente anterior. Con el 2FA ya activo hay que desactivarlo
+   * antes (no se re-enrola por encima).
+   */
+  async beginTwoFactorSetup(
+    ctx: AuthContext, input: unknown, ip = '',
+  ): Promise<ServiceResult<{ secret: string; manualKey: string; otpauthUri: string; expiresAt: string }>> {
+    const user = await this.store.getUser(ctx.user.id);
+    if (!user) return fail(404, 'Usuario no encontrado');
+    if (!this.twoFactorKey) {
+      return fail(503, 'La verificación en dos pasos no está configurada en este servidor. '
+        + 'Quien lo administra debe definir BRANDIUM_2FA_ENCRYPTION_KEY.', { code: 'two_factor_unconfigured' });
+    }
+    const existing = await this.store.getTwoFactor(user.id);
+    if (existing?.status === 'enabled') {
+      return fail(409, 'La verificación en dos pasos ya está activada. Desactívala antes de volver a configurarla.',
+        { code: 'two_factor_already_enabled' });
+    }
+    if (await this.twoFactorOpLimited(user.id, ip)) {
+      return fail(429, 'Demasiados intentos fallidos. Espera unos minutos antes de volver a probar.');
+    }
+    const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
+    const password = typeof raw.currentPassword === 'string' ? raw.currentPassword : '';
+    if (!password || password.length > PASSWORD_MAX || !(await this.verify(password, user.passwordHash))) {
+      await this.recordEvent('two-factor-fail', user.id, ip);
+      return fail(400, 'Revisa los datos', { errors: { currentPassword: 'La contraseña actual no es correcta' } });
+    }
+    const secret = generateTotpSecret();
+    const secretBase32 = base32Encode(secret);
+    const now = this.now();
+    const expiresAt = new Date(now.getTime() + TWO_FACTOR_PENDING_MS).toISOString();
+    await this.store.savePendingTwoFactor({
+      userId: user.id,
+      secretCiphertext: encryptTotpSecret(this.twoFactorKey, user.id, secret),
+      status: 'pending', lastUsedCounter: null, pendingExpiresAt: expiresAt,
+      createdAt: now.toISOString(), confirmedAt: null, updatedAt: now.toISOString(),
+    });
+    return ok({
+      secret: secretBase32,
+      manualKey: secretBase32.replace(/(.{4})/g, '$1 ').trim(),
+      otpauthUri: otpauthUri(user.email, secretBase32),
+      expiresAt,
+    });
+  }
+
+  /**
+   * Confirma la activación con un código TOTP válido del secreto pendiente.
+   * Al activar se generan los códigos de recuperación (se muestran una vez;
+   * en la base solo su hash) y se cierran las demás sesiones.
+   */
+  async confirmTwoFactorSetup(
+    ctx: AuthContext, input: unknown, ip = '',
+  ): Promise<ServiceResult<{ enabled: true; recoveryCodes: string[] }>> {
+    const user = await this.store.getUser(ctx.user.id);
+    if (!user) return fail(404, 'Usuario no encontrado');
+    if (!this.twoFactorKey) {
+      return fail(503, 'La verificación en dos pasos no está configurada en este servidor.',
+        { code: 'two_factor_unconfigured' });
+    }
+    if (await this.twoFactorOpLimited(user.id, ip)) {
+      return fail(429, 'Demasiados intentos fallidos. Espera unos minutos antes de volver a probar.');
+    }
+    const record = await this.store.getTwoFactor(user.id);
+    const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
+    const code = typeof raw.code === 'string' ? raw.code.replace(/\s/g, '') : '';
+    const pendingValid = record?.status === 'pending' && record.pendingExpiresAt
+      && new Date(record.pendingExpiresAt) > this.now();
+    const secret = pendingValid ? decryptTotpSecret(this.twoFactorKey, user.id, record.secretCiphertext) : null;
+    const counter = secret ? verifyTotp(secret, code, this.now().getTime()) : null;
+    if (!pendingValid || counter === null) {
+      await this.recordEvent('two-factor-fail', user.id, ip);
+      // Mismo error si no hay pendiente, caducó o el código no vale.
+      return fail(400, 'Revisa los datos', {
+        errors: { code: 'El código no es válido o la activación ha caducado. Empieza de nuevo.' },
+      });
+    }
+    const now = this.now().toISOString();
+    const recovery = this.newRecoveryCodes(user.id);
+    await this.store.activateTwoFactor({
+      ...record, status: 'enabled', lastUsedCounter: counter,
+      pendingExpiresAt: null, confirmedAt: now, updatedAt: now,
+    }, recovery.records);
+    await this.store.clearAuthEvents(this.eventKey('two-factor-fail', user.id, ip));
+    // Las sesiones abiertas antes de activar el 2FA se cierran; esta se queda.
+    await this.store.deleteUserSessions(user.id, ctx.sessionId);
+    return ok({ enabled: true as const, recoveryCodes: recovery.plain });
+  }
+
+  /** Desactiva el 2FA: exige contraseña actual + código válido (TOTP o de recuperación). */
+  async disableTwoFactor(
+    ctx: AuthContext, input: unknown, ip = '',
+  ): Promise<ServiceResult<{ ok: true }>> {
+    const checked = await this.checkTwoFactorOperation(ctx, input, ip);
+    if (!checked.ok) return checked;
+    await this.store.disableTwoFactor(ctx.user.id);
+    await this.store.clearAuthEvents(this.eventKey('two-factor-fail', ctx.user.id, ip));
+    // Bajar la seguridad también cierra las demás sesiones; esta se queda.
+    await this.store.deleteUserSessions(ctx.user.id, ctx.sessionId);
+    return ok({ ok: true as const });
+  }
+
+  /** Regenera los códigos de recuperación invalidando todos los anteriores. */
+  async regenerateRecoveryCodes(
+    ctx: AuthContext, input: unknown, ip = '',
+  ): Promise<ServiceResult<{ recoveryCodes: string[] }>> {
+    const checked = await this.checkTwoFactorOperation(ctx, input, ip);
+    if (!checked.ok) return checked;
+    const recovery = this.newRecoveryCodes(ctx.user.id);
+    await this.store.replaceRecoveryCodes(ctx.user.id, recovery.records);
+    await this.store.clearAuthEvents(this.eventKey('two-factor-fail', ctx.user.id, ip));
+    return ok({ recoveryCodes: recovery.plain });
+  }
+
+  /** Contraseña + código válidos para desactivar/regenerar, con límite de fallos. */
+  private async checkTwoFactorOperation(
+    ctx: AuthContext, input: unknown, ip: string,
+  ): Promise<ServiceResult<{ ok: true }>> {
+    const user = await this.store.getUser(ctx.user.id);
+    if (!user) return fail(404, 'Usuario no encontrado');
+    const record = await this.store.getTwoFactor(user.id);
+    if (record?.status !== 'enabled') {
+      return fail(409, 'La verificación en dos pasos no está activada.', { code: 'two_factor_not_enabled' });
+    }
+    if (await this.twoFactorOpLimited(user.id, ip)) {
+      return fail(429, 'Demasiados intentos fallidos. Espera unos minutos antes de volver a probar.');
+    }
+    const raw = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
+    const password = typeof raw.currentPassword === 'string' ? raw.currentPassword : '';
+    const code = typeof raw.code === 'string' ? raw.code.trim() : '';
+    const errors: FieldErrors = {};
+    if (!password || password.length > PASSWORD_MAX || !(await this.verify(password, user.passwordHash))) {
+      errors.currentPassword = 'La contraseña actual no es correcta';
+    }
+    if (!code) errors.code = 'Introduce el código de verificación o un código de recuperación';
+    if (Object.keys(errors).length) {
+      await this.recordEvent('two-factor-fail', user.id, ip);
+      return fail(400, 'Revisa los datos', { errors });
+    }
+    const verdict = await this.verifySecondFactor(user.id, record, code);
+    if (verdict === 'unavailable') {
+      return fail(503, 'La verificación con la aplicación de autenticación no está disponible ahora mismo. '
+        + 'Usa un código de recuperación o inténtalo más tarde.', { code: 'two_factor_unavailable' });
+    }
+    if (verdict !== 'ok') {
+      await this.recordEvent('two-factor-fail', user.id, ip);
+      return fail(400, 'Revisa los datos', { errors: { code: 'El código de verificación no es correcto' } });
+    }
+    return ok({ ok: true as const });
   }
 }

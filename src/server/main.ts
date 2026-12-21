@@ -23,6 +23,7 @@ import { ScheduledReportsService } from '../services/scheduledReportsService.ts'
 import { DepositsService } from '../services/depositsService.ts';
 import { LocationsService } from '../services/locationsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
+import { twoFactorKeyFromEnv } from '../services/totp.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
 import { assertEnvironmentConfig } from './environment.ts';
 import { logEvent } from './observability.ts';
@@ -86,10 +87,24 @@ const billing = new BillingService({
       .filter((m) => m.role === 'owner')
       .map((m) => m.tenant.id),
 });
+// 2FA TOTP: la clave que cifra los secretos en reposo vive solo en el entorno
+// (BRANDIUM_2FA_ENCRYPTION_KEY, 32 bytes base64/hex). Sin ella el 2FA no se
+// puede activar; una clave presente pero inválida impide arrancar.
+let twoFactorKey;
+try {
+  twoFactorKey = twoFactorKeyFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+console.log(twoFactorKey
+  ? 'Verificación en dos pasos (2FA): disponible para activar en Mi cuenta.'
+  : 'Verificación en dos pasos (2FA): sin configurar (falta BRANDIUM_2FA_ENCRYPTION_KEY; no se puede activar). Ver docs/AUTH.md.');
 const settings = new SettingsService(data.store);
 const audit = new AuditService(data.store);
 const auth = new AuthService({
     store: data.store, mailer: mail.mailer, appBaseUrl: mail.appBaseUrl,
+    twoFactorEncryptionKey: twoFactorKey,
     assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });

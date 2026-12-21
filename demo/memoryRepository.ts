@@ -1,7 +1,7 @@
 import type {
   FinanceEntry, Ingredient, IngredientLocationStock, InventoryMovement, PriceHistoryEntry, Purchase, Recipe, Supplier,
 } from '../src/shared/types.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord } from '../src/shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, SessionRecord, TwoFactorRecord, UserRecord } from '../src/shared/accounts.ts';
 import type { Repository } from '../src/data/repository.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../src/shared/tenancy.ts';
 import { currentTenantId } from '../src/tenancy/context.ts';
@@ -73,6 +73,8 @@ interface Global {
   sessions: SessionRecord[];
   authTokens: AuthTokenRecord[];
   authEvents: Array<{ key: string; at: string }>;
+  twoFactor: TwoFactorRecord[];
+  recoveryCodes: RecoveryCodeRecord[];
   tenants: Tenant[];
   memberships: Membership[];
   invitations: Invitation[];
@@ -90,7 +92,7 @@ const empty = (): State => ({
 });
 
 const emptyGlobal = (): Global => ({
-  users: [], sessions: [], authTokens: [], authEvents: [],
+  users: [], sessions: [], authTokens: [], authEvents: [], twoFactor: [], recoveryCodes: [],
   tenants: [{
     id: DEFAULT_TENANT_ID, name: DEFAULT_TENANT_NAME, legalName: null, status: 'active', config: {},
     createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
@@ -467,6 +469,41 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
   async pruneAuthEvents(beforeIso: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.at > beforeIso); }
   async clearAuthEvents(keyHash: string) { this.g.authEvents = this.g.authEvents.filter((e) => e.key !== keyHash); }
+  // 2FA TOTP (demo): el secreto llega cifrado con clave efímera de la pestaña
+  // y los códigos de recuperación hasheados, igual que en el servidor real.
+  async getTwoFactor(userId: string) { const r = this.g.twoFactor.find((x) => x.userId === userId); return r ? clone(r) : null; }
+  async savePendingTwoFactor(record: TwoFactorRecord) {
+    if (!this.g.users.some((u) => u.id === record.userId)) throw new Error('FOREIGN KEY constraint failed');
+    const i = this.g.twoFactor.findIndex((x) => x.userId === record.userId);
+    if (i >= 0) this.g.twoFactor[i] = clone(record); else this.g.twoFactor.push(clone(record));
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]) {
+    await this.savePendingTwoFactor(record);
+    this.g.recoveryCodes = [...this.g.recoveryCodes.filter((c) => c.userId !== record.userId), ...clone(recoveryCodes)];
+  }
+  async disableTwoFactor(userId: string) {
+    this.g.twoFactor = this.g.twoFactor.filter((x) => x.userId !== userId);
+    this.g.recoveryCodes = this.g.recoveryCodes.filter((c) => c.userId !== userId);
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]) {
+    this.g.recoveryCodes = [...this.g.recoveryCodes.filter((c) => c.userId !== userId), ...clone(recoveryCodes)];
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string) {
+    const c = this.g.recoveryCodes.find((x) => x.userId === userId && x.codeHash === codeHash && !x.usedAt);
+    if (!c) return false;
+    c.usedAt = usedAt;
+    return true;
+  }
+  async countUnusedRecoveryCodes(userId: string) {
+    return this.g.recoveryCodes.filter((c) => c.userId === userId && !c.usedAt).length;
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string) {
+    const r = this.g.twoFactor.find((x) => x.userId === userId && x.status === 'enabled');
+    if (!r || (r.lastUsedCounter !== null && r.lastUsedCounter >= counter)) return false;
+    r.lastUsedCounter = counter;
+    r.updatedAt = updatedAt;
+    return true;
+  }
   async createNotification(n: NotificationRecord) {
     if (this.s.notifications.some((x) => x.dedupeKey === n.dedupeKey)) return false;
     this.s.notifications.push({ ...clone(n), tenantId: currentTenantId() });
@@ -948,6 +985,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 17; }
+  schemaVersion(): number { return 18; }
   close(): void { /* nada que cerrar */ }
 }

@@ -91,7 +91,7 @@ export const EXPORT_DATA_SECTIONS = [
 export const EXPORT_EXCLUSIONS = [
   'Hashes de contraseña y contraseñas: nunca se exportan.',
   'Tokens de sesión, invitación, verificación y recuperación (ni sus hashes): son credenciales.',
-  'Claves de Stripe (secretas o publicables), secretos de webhook, secretos 2FA y cualquier credencial: viven en el entorno del servidor, no en los datos de la empresa.',
+  'Claves de Stripe (secretas o publicables), secretos de webhook y cualquier credencial: viven en el entorno del servidor, no en los datos de la empresa. Del 2FA solo se exporta si está activado y desde cuándo: ni el secreto TOTP (cifrado en reposo) ni los códigos de recuperación (ni sus hashes) salen nunca.',
   'Hash del correo de la prueba gratuita (antiabuso) y eventos antiabuso de autenticación (claves hasheadas de correo/IP).',
   'Snapshot completo de cada informe programado generado: se exportan sus metadatos (informe, formato, local, destinatarios, fechas, estado); el contenido es un derivado de los datos ya exportados y puede regenerarse.',
   'Imagen de las facturas importadas: no se persiste en Brandium; se exportan los metadatos y la extracción del borrador.',
@@ -105,7 +105,7 @@ export const EXPORT_EXCLUSIONS = [
  * registros de módulos futuros. `fileSha256` (huella del fichero importado)
  * no es una credencial y se conserva como metadato de trazabilidad.
  */
-const SECRET_KEY = /^(password|passwordhash|token|tokenhash|accesstoken|refreshtoken|sessiontoken|csrftoken|secret|clientsecret|webhooksecret|stripesecretkey|apikey|totpsecret|twofactorsecret|privatekey|credentials?|authorization|cookie|emailhash)$/i;
+const SECRET_KEY = /^(password|passwordhash|token|tokenhash|accesstoken|refreshtoken|sessiontoken|csrftoken|secret|secretciphertext|clientsecret|webhooksecret|stripesecretkey|apikey|totpsecret|twofactorsecret|recoverycode|recoverycodes|privatekey|credentials?|authorization|cookie|emailhash)$/i;
 const HASH_KEY = /hash$/i;
 const SECRET_VALUE = /\b(?:sk|rk|whsec)_(?:live|test)_[A-Za-z0-9_]+|\$argon2(?:id|i|d)\$[^\s"']+/g;
 
@@ -386,11 +386,16 @@ export class PrivacyService {
     // Datos de cuenta de cada miembro (sin passwordHash: se construye campo a campo).
     const users = await Promise.all(members.map(async (m) => {
       const u = await this.d.store.getUser(m.userId);
+      // Del 2FA solo el estado (activado y desde cuándo): el secreto cifrado y
+      // los códigos de recuperación hasheados no se leen para exportar.
+      const twoFactor = await this.d.store.getTwoFactor(m.userId);
       return {
         userId: m.userId, name: m.name, email: m.email, role: m.role, active: m.active,
         memberSince: m.createdAt,
         accountCreatedAt: u?.createdAt ?? null, accountUpdatedAt: u?.updatedAt ?? null,
         emailVerifiedAt: u?.emailVerifiedAt ?? null, lastLoginAt: u?.lastLoginAt ?? null,
+        twoFactorEnabled: twoFactor?.status === 'enabled',
+        twoFactorConfirmedAt: twoFactor?.status === 'enabled' ? twoFactor.confirmedAt : null,
       };
     }));
     const [privacyRequestEvents, cookieConsents] = await Promise.all([

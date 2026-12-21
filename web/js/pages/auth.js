@@ -133,19 +133,37 @@ export function showAuth(root, { setupRequired, notice }, onDone) {
         resendBtn.disabled = false;
       }
     });
+    // Segundo factor: el campo aparece solo si el servidor lo pide tras la
+    // contraseña correcta (403 two_factor_required). Acepta el código de 6
+    // dígitos de la app de autenticación o un código de recuperación.
+    const codeField = field({
+      label: 'Código de verificación',
+      hint: 'El código de 6 dígitos de tu aplicación de autenticación, o un código de recuperación.',
+      control: textInput('', { autocomplete: 'one-time-code', maxlength: '32' }),
+    });
+    codeField.el.hidden = true;
     const form = h('form', { class: 'stack', novalidate: true },
       state.notice || notice ? h('div', { class: 'notice' }, state.notice ?? notice) : null, msg,
-      ...Object.values(f).map((x) => x.el), btn, resendBtn,
+      ...Object.values(f).map((x) => x.el), codeField.el, btn, resendBtn,
       authLinks([
         ['Crear una cuenta', () => go('register')],
         ['Olvidé mi contraseña', () => go('forgot', { email: f.email.control.value })],
       ]));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const body = { email: f.email.control.value, password: f.password.control.value };
+      if (!codeField.el.hidden && codeField.control.value.trim()) body.twoFactorCode = codeField.control.value.trim();
       const err = await submit(btn, msg, f, async () => {
-        onDone(await api.login({ email: f.email.control.value, password: f.password.control.value }));
+        onDone(await api.login(body));
       });
       if (err?.code === 'email_unverified') resendBtn.hidden = false;
+      if (err?.code === 'two_factor_required' || err?.code === 'two_factor_invalid'
+        || err?.code === 'two_factor_unavailable') {
+        codeField.el.hidden = false;
+        if (err.code === 'two_factor_invalid') codeField.control.value = '';
+        codeField.control.focus();
+        btn.disabled = false;
+      }
     });
     mount('Inicia sesión', 'Accede con tu cuenta para ver y gestionar los datos del negocio.', form,
       state.email ? f.password.control : f.email.control);

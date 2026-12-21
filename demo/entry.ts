@@ -63,6 +63,9 @@ const advisor = new AdvisorService({ repo, kitchen, purchasing, finance });
 // registro con verificación se puede probar copiando el enlace del log.
 const auth = new AuthService({
   store: repo, hash: async (p) => `demo:${p}`, verify: async (p, h) => h === `demo:${p}`,
+  // 2FA en la demo: clave de cifrado efímera generada en la pestaña (cuentas
+  // ficticias, datos solo en memoria; al recargar desaparecen clave y 2FA).
+  twoFactorEncryptionKey: crypto.getRandomValues(new Uint8Array(32)),
   // Entorno explícito: el bundler puede sustituir process.env.NODE_ENV por
   // «production» y el correo de desarrollo se negaría a construirse.
   mailer: new DevLogMailer({ env: { NODE_ENV: 'development' } }), appBaseUrl: '',
