@@ -172,8 +172,12 @@ function readCookie(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
-const isProduction = (): boolean =>
-  typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
+// La demo ejecuta esta misma capa en el navegador, donde no existe `process`:
+// toda lectura de entorno pasa por aquí y devuelve undefined fuera de Node.
+const envValue = (name: string): string | undefined =>
+  typeof process !== 'undefined' ? process.env?.[name] : undefined;
+
+const isProduction = (): boolean => envValue('NODE_ENV') === 'production';
 
 /**
  * ¿La cookie debe llevar Secure? En producción SIEMPRE, aunque el socket local no sea
@@ -951,7 +955,7 @@ export function createApp(kitchen: KitchenService, webRoot: string, purchasing: 
   const routes = buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin });
   // Rate limiting global por IP (S7). En memoria del proceso: con varias instancias
   // el límite efectivo se multiplica; el límite duro debe ponerse también en el proxy.
-  const rateMax = Number(process.env.RATE_LIMIT_PER_MINUTE ?? 600);
+  const rateMax = Number(envValue('RATE_LIMIT_PER_MINUTE') ?? 600);
   const hits = new Map<string, { count: number; resetAt: number }>();
   return createServer(async (req, res) => {
     const started = Date.now();
@@ -985,7 +989,7 @@ export function createApp(kitchen: KitchenService, webRoot: string, purchasing: 
     } finally {
       const durationMs = Date.now() - started;
       metrics.record(req.method ?? 'GET', res.statusCode, durationMs);
-      if (process.env.LOG_REQUESTS !== '0') {
+      if (envValue('LOG_REQUESTS') !== '0') {
         logEvent(res.statusCode >= 500 ? 'error' : 'info', 'http_request', {
           requestId, method: req.method, path: new URL(req.url ?? '/', 'http://localhost').pathname,
           status: res.statusCode, durationMs,
