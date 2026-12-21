@@ -76,7 +76,7 @@ const billing = new BillingService({
 });
 const settings = new SettingsService(repo);
 const audit = new AuditService(repo);
-const deposits = new DepositsService({ store: repo, locations: repo });
+const deposits = new DepositsService({ store: repo, locations: repo, suppliers: repo });
 const locations = new LocationsService({
   store: repo, sales: repo, repo, deposits: repo,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),

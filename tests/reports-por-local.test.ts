@@ -384,8 +384,8 @@ test('migración SQLite v15→v16: programaciones existentes quedan en «todos»
     raw.close();
 
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 16);
-    assert.equal(SCHEMA_VERSION, 16);
+    assert.equal(upgraded.schemaVersion(), 17);
+    assert.equal(SCHEMA_VERSION, 17);
     await inTenant(async () => {
       const schedules = await upgraded.listSchedules();
       assert.equal(schedules.length, 1);

@@ -202,7 +202,10 @@ export const api = {
   createFinanceEntry: (body) => request('POST', '/api/finance/entries', body),
   updateFinanceEntry: (id, body) => request('PUT', `/api/finance/entries/${id}`, body),
   deleteFinanceEntry: (id) => request('DELETE', `/api/finance/entries/${id}`),
-  deposits: () => request('GET', '/api/deposits'),
+  deposits: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    return request('GET', `/api/deposits${q.size ? `?${q}` : ''}`);
+  },
   // Locales (multilocal)
   locations: () => request('GET', '/api/locations'),
   createLocation: (body) => request('POST', '/api/locations', body),

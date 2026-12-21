@@ -413,8 +413,12 @@ export class PrivacyService {
       reportRuns: (await this.d.scheduledReports!.listRuns(LIMIT))
         .map(({ report: _report, ...run }) => run),
     }), { reportSchedules: [], reportRuns: [] });
+    // Fianzas con su vínculo a proveedor (supplierId; el proveedor va en su
+    // sección). Se normaliza a null para que JSON y CSV lo lleven siempre,
+    // también en fianzas antiguas de solo texto libre.
     const deposits = await optional('deposits', !!this.d.deposits,
-      () => this.d.deposits!.listDeposits(), []);
+      async () => (await this.d.deposits!.listDeposits())
+        .map((d) => ({ ...d, supplierId: d.supplierId ?? null })), []);
     const imports = await optional('smartImport', !!this.d.smartImport, async () => {
       const importJobs = await this.d.smartImport!.listImportJobs(LIMIT);
       const [importJobItems, productCatalog, invoiceDrafts, mappings] = await Promise.all([

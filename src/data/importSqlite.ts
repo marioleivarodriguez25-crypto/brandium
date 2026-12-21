@@ -24,7 +24,7 @@ const TABLES = [
   'locations',
   'suppliers', 'ingredients', 'ingredient_location_stock', 'recipes', 'recipe_lines',
   'purchases', 'purchase_lines', 'ingredient_price_history',
-  'inventory_movements', 'finance_entries', 'settings', 'audit_log',
+  'inventory_movements', 'finance_entries', 'deposits', 'settings', 'audit_log',
   'sales_records', 'sales_product_mappings', 'sales_history',
 ] as const;
 

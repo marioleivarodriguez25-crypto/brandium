@@ -10,6 +10,7 @@ import { isRecord } from '../shared/validation.ts';
 import { isValidDate } from '../shared/validationPurchasing.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
 import type { LocationsStore } from '../locations/store.ts';
+import type { Supplier } from '../shared/types.ts';
 import { resolveLocationId } from '../locations/resolve.ts';
 
 /**
@@ -23,6 +24,10 @@ import { resolveLocationId } from '../locations/resolve.ts';
  * - Al cerrar, la parte no devuelta queda como ajuste explícito y trazable
  *   (retainedAmount + evento de cierre con nota), sin inventar asientos:
  *   si el negocio quiere reflejarla como gasto, lo apunta él en Movimientos.
+ * - Contraparte: vínculo opcional a un proveedor del catálogo de la empresa
+ *   (supplierId) y/o texto libre (alquiler, suministros, fianzas antiguas).
+ *   Un proveedor de otra empresa se rechaza; desactivarlo conserva el
+ *   vínculo y borrarlo con fianzas vinculadas está bloqueado (RESTRICT).
  * - Permisos: business:write (owner/admin/manager) escribe; employee lee.
  * - Entitlement `deposits`: incluido y disponible en Profesional y Grupo,
  *   no en Esencial (sin bloqueo duro, como el resto de módulos).
@@ -35,6 +40,11 @@ const COUNTERPARTY_MAX = 160;
 const NOTES_MAX = 500;
 
 export interface DepositView extends DepositRecord {
+  supplierId: string | null;
+  /** Nombre actual del proveedor vinculado; null sin vínculo o sin catálogo. */
+  supplierName: string | null;
+  /** Si el proveedor vinculado sigue activo; null sin vínculo. */
+  supplierActive: boolean | null;
   /** Dinero aún inmovilizado: amount si activa, '0' si cerrada. */
   immobilizedAmount: string;
   overdue: boolean;
@@ -63,6 +73,7 @@ export interface DepositsOverview {
 interface DepositInput {
   locationId?: unknown;
   concept: DepositConcept;
+  supplierId: string | null;
   counterparty: string;
   amount: string;
   deliveredAt: string;
@@ -88,6 +99,15 @@ function validateInput(input: unknown): { ok: true; value: DepositInput } | { ok
     ? input.concept as DepositConcept : null;
   if (!concept) errors.concept = 'Elige el concepto de la fianza';
 
+  let supplierId: string | null = null;
+  if (input.supplierId !== undefined && input.supplierId !== null && input.supplierId !== '') {
+    if (typeof input.supplierId === 'string' && input.supplierId.trim().length <= 100) {
+      supplierId = input.supplierId.trim();
+    } else {
+      errors.supplierId = 'El proveedor no es válido';
+    }
+  }
+
   const counterparty = typeof input.counterparty === 'string' ? input.counterparty.trim() : '';
   if (counterparty.length > COUNTERPARTY_MAX) errors.counterparty = `La contraparte no puede pasar de ${COUNTERPARTY_MAX} caracteres`;
 
@@ -111,19 +131,26 @@ function validateInput(input: unknown): { ok: true; value: DepositInput } | { ok
   if (notes.length > NOTES_MAX) errors.notes = `Las notas no pueden pasar de ${NOTES_MAX} caracteres`;
 
   if (Object.keys(errors).length > 0 || !concept || !amount) return { ok: false, errors };
-  return { ok: true, value: { locationId: input.locationId, concept, counterparty, amount: amount.toString(), deliveredAt, dueAt, notes } };
+  return { ok: true, value: { locationId: input.locationId, concept, supplierId, counterparty, amount: amount.toString(), deliveredAt, dueAt, notes } };
+}
+
+export interface DepositSuppliersStore {
+  getSupplier(id: string): Promise<Supplier | null>;
+  listSuppliers(): Promise<Supplier[]>;
 }
 
 export class DepositsService {
   private readonly store: DepositsStore;
   private readonly locations: LocationsStore | undefined;
+  private readonly suppliers: DepositSuppliersStore | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly timeZone: string;
 
-  constructor(deps: { store: DepositsStore; locations?: LocationsStore; now?: () => Date; newId?: () => string; timeZone?: string }) {
+  constructor(deps: { store: DepositsStore; locations?: LocationsStore; suppliers?: DepositSuppliersStore; now?: () => Date; newId?: () => string; timeZone?: string }) {
     this.store = deps.store;
     this.locations = deps.locations;
+    this.suppliers = deps.suppliers;
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
@@ -135,11 +162,20 @@ export class DepositsService {
       .format(this.now());
   }
 
-  private view(r: DepositRecord, today: string): DepositView {
+  private async supplierMap(): Promise<Map<string, Supplier>> {
+    if (!this.suppliers) return new Map();
+    return new Map((await this.suppliers.listSuppliers()).map((s) => [s.id, s]));
+  }
+
+  private view(r: DepositRecord, today: string, suppliers?: Map<string, Supplier>): DepositView {
     const active = r.status === 'active';
     const daysToDue = active && r.dueAt ? daysBetween(today, r.dueAt) : null;
+    const supplier = r.supplierId ? suppliers?.get(r.supplierId) : undefined;
     return {
       ...r,
+      supplierId: r.supplierId ?? null,
+      supplierName: supplier?.name ?? null,
+      supplierActive: supplier ? supplier.active : null,
       immobilizedAmount: active ? r.amount : '0',
       overdue: daysToDue !== null && daysToDue < 0,
       dueSoon: daysToDue !== null && daysToDue >= 0 && daysToDue <= DEPOSIT_DUE_SOON_DAYS,
@@ -147,11 +183,18 @@ export class DepositsService {
     };
   }
 
-  async overview(locationId?: string): Promise<DepositsOverview> {
+  /**
+   * Panel de fianzas. `supplierId` filtra por proveedor vinculado
+   * ('none' = sin vínculo); los totales son los del filtro aplicado.
+   */
+  async overview(locationId?: string, supplierId?: string): Promise<DepositsOverview> {
     const today = this.today();
+    const suppliers = await this.supplierMap();
     const all = (await this.store.listDeposits())
       .filter((r) => !locationId || r.locationId === locationId)
-      .map((r) => this.view(r, today));
+      .filter((r) => !supplierId
+        || (supplierId === 'none' ? !r.supplierId : r.supplierId === supplierId))
+      .map((r) => this.view(r, today, suppliers));
     const active = all.filter((d) => d.status === 'active');
     const closed = all.filter((d) => d.status !== 'active');
     const sum = (rows: DepositView[], f: (d: DepositView) => string) =>
@@ -191,6 +234,40 @@ export class DepositsService {
     };
   }
 
+  /**
+   * Valida el vínculo a proveedor: debe existir en la empresa activa (el
+   * catálogo ya viene acotado por tenant, así que uno de otra empresa no
+   * aparece y se rechaza). Vincular a un proveedor inactivo nuevo no se
+   * permite; conservar el vínculo si se desactivó después, sí.
+   */
+  private async resolveSupplier(
+    supplierId: string | null,
+    existingSupplierId: string | null = null,
+  ): Promise<ServiceResult<Supplier | null>> {
+    if (!supplierId) return ok(null);
+    if (!this.suppliers) {
+      return fail(400, 'Revisa los campos marcados', {
+        errors: { supplierId: 'El proveedor no existe en esta empresa' },
+      });
+    }
+    const supplier = await this.suppliers.getSupplier(supplierId);
+    if (!supplier) {
+      return fail(400, 'Revisa los campos marcados', {
+        errors: { supplierId: 'El proveedor no existe en esta empresa' },
+      });
+    }
+    if (!supplier.active && supplierId !== existingSupplierId) {
+      return fail(400, 'Revisa los campos marcados', {
+        errors: { supplierId: 'El proveedor está inactivo: reactívalo o elige otro' },
+      });
+    }
+    return ok(supplier);
+  }
+
+  private async viewWithSupplier(r: DepositRecord): Promise<DepositView> {
+    return this.view(r, this.today(), await this.supplierMap());
+  }
+
   async create(ctx: TenantContext, raw: unknown): Promise<ServiceResult<DepositView>> {
     const denied = this.requireWrite(ctx);
     if (denied) return denied;
@@ -198,6 +275,8 @@ export class DepositsService {
     if (!v.ok) return fail(400, 'Revisa los campos marcados', { errors: v.errors });
     const loc = await resolveLocationId(this.locations, ctx.tenantId, v.value.locationId);
     if (!loc.ok) return loc;
+    const supplier = await this.resolveSupplier(v.value.supplierId);
+    if (!supplier.ok) return supplier;
     const { locationId: _rawLoc, ...fields } = v.value;
     const stamp = this.now().toISOString();
     const record: DepositRecord = {
@@ -207,7 +286,7 @@ export class DepositsService {
     };
     record.events = [this.event('created', record, 'Fianza registrada')];
     await this.store.createDeposit(record);
-    return ok(this.view(record, this.today()));
+    return ok(await this.viewWithSupplier(record));
   }
 
   async update(ctx: TenantContext, id: string, raw: unknown): Promise<ServiceResult<DepositView>> {
@@ -224,13 +303,15 @@ export class DepositsService {
     }
     const loc = await resolveLocationId(this.locations, ctx.tenantId, v.value.locationId, existing.locationId ?? null);
     if (!loc.ok) return loc;
+    const supplier = await this.resolveSupplier(v.value.supplierId, existing.supplierId ?? null);
+    if (!supplier.ok) return supplier;
     const { locationId: _rawLoc, ...fields } = v.value;
     const record: DepositRecord = {
       ...existing, ...fields, locationId: loc.value, updatedAt: this.now().toISOString(),
     };
     record.events = [...existing.events, this.event('updated', record, 'Fianza editada')];
     if (!(await this.store.updateDeposit(record))) return fail(404, 'La fianza no existe');
-    return ok(this.view(record, this.today()));
+    return ok(await this.viewWithSupplier(record));
   }
 
   /**
@@ -284,7 +365,7 @@ export class DepositsService {
       : `Devueltos ${returned.toString()} € de ${amount.toString()} €; ajuste explícito: ${retained.toString()} € no devueltos (no es un apunte de gasto)`;
     record.events = [...existing.events, this.event('closed', record, note ? `${detail}. ${note}` : detail)];
     if (!(await this.store.updateDeposit(record))) return fail(404, 'La fianza no existe');
-    return ok(this.view(record, this.today()));
+    return ok(await this.viewWithSupplier(record));
   }
 
   /** Reabre una fianza cerrada (corrección): vuelve a activa y el ajuste se deshace dejando evento. */
@@ -301,7 +382,7 @@ export class DepositsService {
     record.events = [...existing.events, this.event('reopened', record,
       `Reabierta: se deshace el cierre anterior (devueltos ${existing.returnedAmount} €, ajuste ${existing.retainedAmount} €)`)];
     if (!(await this.store.updateDeposit(record))) return fail(404, 'La fianza no existe');
-    return ok(this.view(record, this.today()));
+    return ok(await this.viewWithSupplier(record));
   }
 
   async remove(ctx: TenantContext, id: string): Promise<ServiceResult<null>> {
@@ -317,10 +398,14 @@ export class DepositsService {
    */
   async dueAlerts(): Promise<Array<{ id: string; counterparty: string; amount: string; dueAt: string; overdue: boolean; daysToDue: number }>> {
     const today = this.today();
+    const suppliers = await this.supplierMap();
     return (await this.store.listDeposits())
       .filter((r) => r.status === 'active' && r.dueAt !== null)
       .map((r) => ({
-        id: r.id, counterparty: r.counterparty, amount: r.amount,
+        // En el aviso manda el proveedor vinculado; si no, el texto libre.
+        id: r.id,
+        counterparty: (r.supplierId ? suppliers.get(r.supplierId)?.name : undefined) ?? r.counterparty,
+        amount: r.amount,
         dueAt: r.dueAt as string, daysToDue: daysBetween(today, r.dueAt as string),
       }))
       .filter((a) => a.daysToDue <= DEPOSIT_DUE_SOON_DAYS)

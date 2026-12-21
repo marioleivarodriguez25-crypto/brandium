@@ -4,6 +4,32 @@ Registro por empresa de las fianzas que un local tiene entregadas: alquiler
 del local, proveedor, suministro u otro concepto, con contraparte, importe,
 fecha de entrega, vencimiento/devolución prevista opcional y notas.
 
+## Contraparte: proveedor vinculado o texto libre
+
+Una fianza puede vincularse opcionalmente a un proveedor del catálogo de la
+empresa (`supplier_id`), elegido en el alta/edición en Finanzas → Fianzas.
+El texto libre de contraparte se mantiene para alquiler, suministros y
+otros, para las fianzas anteriores a este vínculo y como detalle adicional
+si ya hay proveedor vinculado. En el panel manda el proveedor vinculado
+(con aviso si está inactivo); sin vínculo se muestra el texto libre. El
+panel se puede filtrar por proveedor (o «sin proveedor vinculado»); los
+totales mostrados son los del filtro.
+
+- Un proveedor de otra empresa se rechaza al guardar (el catálogo va
+  acotado por empresa y en PostgreSQL la FK es compuesta
+  `(tenant_id, supplier_id)`).
+- Vincular a un proveedor inactivo nuevo no se permite. Si un proveedor
+  vinculado se desactiva después, el vínculo se conserva y la fianza se
+  sigue viendo y editando con él.
+- Un proveedor con fianzas vinculadas (activas o cerradas) no se puede
+  borrar: se bloquea con aviso para no perder la fianza ni su historial
+  (`ON DELETE RESTRICT`, como compras e ingredientes). Para borrarlo hay
+  que desvincular antes las fianzas (quedan en texto libre) o dejarlo
+  inactivo.
+- La exportación RGPD de la empresa incluye `supplierId` en cada fianza
+  (null en las de solo texto libre, también en el CSV) y el proveedor en su
+  sección.
+
 ## Regla financiera
 
 Una fianza **no es gasto ni ingreso**: es dinero inmovilizado y recuperable.
@@ -49,12 +75,22 @@ duplicados (`dedupeKey` por fianza y fecha de vencimiento). Enlazan a
 
 ## Persistencia
 
-- PostgreSQL: migración `0011_deposits.sql` (`tenant_id` + RLS + FORCE).
-- SQLite: esquema v14 (aislamiento por `tenant_id` en consultas; v14 añade multilocal).
-- Demo: memoria por empresa, datos solo en la pestaña.
+- PostgreSQL: migración `0011_deposits.sql` (`tenant_id` + RLS + FORCE) y
+  `0015_fianzas_proveedor.sql` (`supplier_id` con FK compuesta
+  `(tenant_id, supplier_id)` → `suppliers(tenant_id, id)`,
+  `ON DELETE RESTRICT`; RLS/FORCE intactos).
+- SQLite: esquema v17 (v13 fianzas, v14 multilocal, v17 `supplier_id`;
+  aislamiento por `tenant_id` en consultas y validación de empresa en el
+  servicio).
+- Demo: memoria por empresa, datos solo en la pestaña (FK emulada: el
+  proveedor vinculado debe ser de la empresa y no se borra con fianzas).
+- La importación SQLite → PostgreSQL incluye `deposits` con su vínculo.
 
-API: `GET/POST /api/deposits`, `PUT/DELETE /api/deposits/:id`,
-`POST /api/deposits/:id/close`, `POST /api/deposits/:id/reopen`.
+API: `GET/POST /api/deposits` (GET admite `?locationId=` y `?supplierId=`,
+con `supplierId=none` para sin vínculo), `PUT/DELETE /api/deposits/:id`,
+`POST /api/deposits/:id/close`, `POST /api/deposits/:id/reopen`. La vista
+incluye `supplierId`, `supplierName` y `supplierActive`.
 
-Pruebas: `tests/deposits.test.ts` y `tests/deposits.postgres.test.ts`
-(PostgreSQL real en CI).
+Pruebas: `tests/deposits.test.ts`, `tests/fianzas-proveedor.test.ts`,
+`tests/export-rgpd.test.ts` (vínculo en JSON/CSV) y
+`tests/deposits.postgres.test.ts` (PostgreSQL real en CI).

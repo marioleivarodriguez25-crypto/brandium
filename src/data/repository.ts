@@ -63,7 +63,7 @@ export interface Repository {
   createSupplier(supplier: Supplier): Promise<void>;
   updateSupplier(supplier: Supplier): Promise<boolean>;
   deleteSupplier(id: string): Promise<boolean>;
-  supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }>;
+  supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number; deposits: number }>;
 
   // ───── Movimientos de inventario (libro inmutable: solo se añaden) ─────
   addMovement(movement: InventoryMovement): Promise<void>;

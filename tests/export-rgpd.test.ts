@@ -22,6 +22,7 @@ const TENANT_B = '22222222-2222-4222-8222-222222222222';
 let LOC_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const ING_A = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const REC_A = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const SUP_A = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
 function must<T>(r: ServiceResult<T>): T {
   assert.ok(r.ok, r.ok ? '' : `${r.status} ${r.error}`);
@@ -93,9 +94,13 @@ async function setup() {
       id: 'sh-1', tenantId: DEFAULT_TENANT_ID, saleId: 'sale-1', action: 'create',
       before: null, after: sale, userId: 'user-1', createdAt: NOW,
     });
+    await repo.createSupplier({
+      id: SUP_A, name: 'Pescados del Mar', taxId: null, contactName: null, phone: null,
+      email: null, address: null, notes: '', active: true, createdAt: NOW, updatedAt: NOW,
+    });
     await repo.createDeposit({
-      id: 'dep-1', tenantId: DEFAULT_TENANT_ID, locationId: LOC_A, concept: 'rent',
-      counterparty: 'Arrendador', amount: '1800.10', deliveredAt: '2026-01-15',
+      id: 'dep-1', tenantId: DEFAULT_TENANT_ID, locationId: LOC_A, concept: 'supplier',
+      supplierId: SUP_A, counterparty: '', amount: '1800.10', deliveredAt: '2026-01-15',
       dueAt: '2027-01-15', status: 'active', returnedAmount: '0', retainedAmount: '0',
       returnedAt: null, notes: '', events: [], createdBy: 'user-1',
       createdAt: NOW, updatedAt: NOW,
@@ -218,6 +223,8 @@ test('exportación completa: todos los módulos de la empresa con manifest', asy
   assert.equal(data.saleProductMappings.length, 1);
   assert.equal(data.saleHistory.length, 1);
   assert.equal(data.deposits[0].amount, '1800.10');
+  assert.equal(data.deposits[0].supplierId, SUP_A, 'la exportación incluye el vínculo a proveedor');
+  assert.ok(data.suppliers.some((x: any) => x.id === SUP_A), 'y el proveedor en su sección');
   assert.equal(data.reportSchedules[0].recipients[0], 'uno@bar.es');
   // Historial de informes: metadatos sí, snapshot no.
   assert.equal(data.reportRuns[0].locationName, 'Local Centro');
@@ -286,6 +293,8 @@ test('ZIP con un CSV por sección y LEEME con exclusiones', async () => {
   assert.ok(!sales.content.includes('sk_live'));
   const deposits = files.find((f) => f.name === 'deposits.csv')!;
   assert.match(deposits.content, /1800\.10/);
+  assert.match(deposits.content, /supplierId/, 'el CSV de fianzas lleva la columna del vínculo');
+  assert.ok(deposits.content.includes(SUP_A));
   const leeme = files.find((f) => f.name === 'LEEME.txt')!;
   assert.match(leeme.content, /Excluido:/);
   assert.match(leeme.content, /Hashes de contraseña/);
