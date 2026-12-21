@@ -1,7 +1,7 @@
-import { Decimal } from "./engine/decimal.js";
-import { categoriesFor, PAYMENT_METHODS } from "./engine/finance.js";
-import { decimal, isRecord, text, VAT_RATES } from "./validation.js";
-import { isValidDate, PURCHASE_LIMITS } from "./validationPurchasing.js";
+import { Decimal } from './engine/decimal.js';
+import { categoriesFor, PAYMENT_METHODS } from './engine/finance.js';
+import { decimal, isRecord, text, VAT_RATES } from './validation.js';
+import { isValidDate, PURCHASE_LIMITS } from './validationPurchasing.js';
 /** Validación de apuntes de ingresos y gastos (cliente y servidor). */
 export const FINANCE_LIMITS = { amountMax: 100_000_000, descriptionMax: 160 };
 export function validateFinanceEntryInput(input) {
