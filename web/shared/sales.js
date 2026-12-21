@@ -1,4 +1,4 @@
-import { Decimal } from "./engine/decimal.js";
+import { Decimal } from './engine/decimal.js';
 /**
  * Brandium Sales: tipos y cálculos compartidos (servidor + navegador vía web/shared).
  *
