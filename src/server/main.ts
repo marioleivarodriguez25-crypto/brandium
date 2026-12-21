@@ -127,6 +127,8 @@ const admin = {
   }),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing, locations: data.locations,
+    sales: data.sales, scheduledReports: data.scheduledReports, deposits: data.deposits,
+    smartImport: data.smartImport, beta: data.beta,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
   }),
 };

@@ -84,6 +84,7 @@ const locations = new LocationsService({
 const experience = new ExperienceService({ store: repo, settings, kitchen, purchasing, finance, audit, billing, deposits });
 const privacy = new PrivacyService({
   store: repo, privacy: repo, repo, settings, billing: repo, locations: repo,
+  sales: repo, scheduledReports: repo, deposits: repo, smartImport: repo, beta: repo,
   confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });

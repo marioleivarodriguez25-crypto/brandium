@@ -16,7 +16,7 @@ import type { SettingsService } from '../services/settingsService.ts';
 import type { BackupPort } from '../services/backupService.ts';
 import type { BillingService } from '../services/billingService.ts';
 import type { ExperienceService } from '../services/experienceService.ts';
-import { buildZip, exportFiles, toCsv, type PrivacyService } from '../services/privacyService.ts';
+import { buildZip, exportFiles, toCsv, EXPORT_CSV_SECTIONS, type PrivacyService } from '../services/privacyService.ts';
 import type { BetaService } from '../services/betaService.ts';
 import type { SalesService } from '../services/salesService.ts';
 import type { SmartImportService } from '../services/smartImportService.ts';
@@ -789,12 +789,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
           });
           return void c.res.end(zip);
         }
-        const sectionMap: Record<string, string> = {
-          users: 'users', ingredients: 'ingredients', recipes: 'recipes', suppliers: 'suppliers',
-          inventory: 'inventoryMovements', purchases: 'purchases', finance: 'financeEntries',
-        };
         const section = c.query.get('section') ?? '';
-        const key = sectionMap[section];
+        const key = EXPORT_CSV_SECTIONS[section];
         if (!key) throw new HttpError(400, 'Sección CSV no válida');
         const rows = Array.isArray(result.value[key]) ? result.value[key] as Array<Record<string, unknown>> : [];
         c.res.writeHead(200, {
