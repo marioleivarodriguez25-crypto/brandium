@@ -306,13 +306,18 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return true;
   }
   async deleteSupplier(id: string) {
-    if (this.s.purchases.some((p) => p.supplierId === id) || this.s.ingredients.some((i) => i.supplierId === id)) throw new Error('FOREIGN KEY constraint failed'); // RESTRICT, igual que SQLite
+    if (this.s.purchases.some((p) => p.supplierId === id) || this.s.ingredients.some((i) => i.supplierId === id)
+      || this.s.deposits.some((d) => d.supplierId === id)) throw new Error('FOREIGN KEY constraint failed'); // RESTRICT, igual que SQLite
     const n = this.s.suppliers.length;
     this.s.suppliers = this.s.suppliers.filter((x) => x.id !== id);
     return this.s.suppliers.length < n;
   }
   async supplierDependencies(id: string) {
-    return { ingredients: this.s.ingredients.filter((i) => i.supplierId === id).length, purchases: this.s.purchases.filter((p) => p.supplierId === id).length };
+    return {
+      ingredients: this.s.ingredients.filter((i) => i.supplierId === id).length,
+      purchases: this.s.purchases.filter((p) => p.supplierId === id).length,
+      deposits: this.s.deposits.filter((d) => d.supplierId === id).length,
+    };
   }
 
   // ───── Movimientos (libro inmutable) ─────
@@ -771,7 +776,9 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
 
   // ───── Fianzas: estado por empresa, sin mezcla entre tenants ─────
   async createDeposit(r: DepositRecord) {
-    this.s.deposits.push({ ...clone(r), tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
+    // FK emulada: el proveedor vinculado debe ser de esta empresa.
+    if (r.supplierId && !this.s.suppliers.some((x) => x.id === r.supplierId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.deposits.push({ ...clone(r), supplierId: r.supplierId ?? null, tenantId: currentTenantId(), locationId: this.locOrPrimary(r.locationId) });
   }
   async listDeposits() {
     return clone([...this.s.deposits].sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
@@ -783,7 +790,8 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const i = this.s.deposits.findIndex((x) => x.id === r.id);
     if (i < 0) return false;
-    this.s.deposits[i] = { ...clone(r), tenantId: currentTenantId(), locationId: r.locationId ?? this.s.deposits[i]!.locationId ?? this.primaryLocation().id };
+    if (r.supplierId && !this.s.suppliers.some((x) => x.id === r.supplierId)) throw new Error('FOREIGN KEY constraint failed');
+    this.s.deposits[i] = { ...clone(r), supplierId: r.supplierId ?? null, tenantId: currentTenantId(), locationId: r.locationId ?? this.s.deposits[i]!.locationId ?? this.primaryLocation().id };
     return true;
   }
   async deleteDeposit(id: string): Promise<boolean> {
@@ -940,6 +948,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 16; }
+  schemaVersion(): number { return 17; }
   close(): void { /* nada que cerrar */ }
 }

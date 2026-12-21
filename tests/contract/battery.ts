@@ -78,7 +78,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       assert.equal((await r.getSupplier(s.id))!.active, false);
       const ing = f.ingredient({ supplierId: s.id });
       await r.createIngredient(ing);
-      assert.deepEqual(await r.supplierDependencies(s.id), { ingredients: 1, purchases: 0 });
+      assert.deepEqual(await r.supplierDependencies(s.id), { ingredients: 1, purchases: 0, deposits: 0 });
       await rejects(r.deleteSupplier(s.id), /FOREIGN KEY/i);
       await r.deleteIngredient(ing.id);
       assert.equal(await r.deleteSupplier(s.id), true);
@@ -200,7 +200,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       await r.updatePurchase(voided);
       assert.equal(await r.findPurchaseByDocument(s.id, 'FAC-001'), null, 'las anuladas no cuentan');
       await r.createPurchase(f.purchase(s.id, i.id, { documentNumber: 'FAC-001' }));
-      assert.deepEqual(await r.supplierDependencies(s.id), { ingredients: 0, purchases: 2 });
+      assert.deepEqual(await r.supplierDependencies(s.id), { ingredients: 0, purchases: 2, deposits: 0 });
       await rejects(r.deleteSupplier(s.id), /FOREIGN KEY/i);
       assert.equal(await r.updatePurchase(f.purchase(s.id, i.id)), false);
       await rejects(r.createPurchase(f.purchase(f.uuid(), i.id)), /FOREIGN KEY/i);

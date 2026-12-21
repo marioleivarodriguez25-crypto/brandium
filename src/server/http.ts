@@ -716,7 +716,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     if (admin.deposits) {
       const deposits = admin.deposits;
       const dctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
-      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview(c.query.get('locationId') ?? undefined)));
+      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview(
+        c.query.get('locationId') ?? undefined, c.query.get('supplierId') ?? undefined)));
       add('POST', '/api/deposits', async (c) =>
         sendResult(c.res, await deposits.create(dctx(c), await readJson(c.req)), 201));
       add('PUT', '/api/deposits/:id', async (c) =>

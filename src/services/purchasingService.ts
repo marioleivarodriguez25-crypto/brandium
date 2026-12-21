@@ -454,6 +454,9 @@ export class PurchasingService {
     if (deps.purchases > 0) {
       return fail(409, 'El proveedor tiene compras registradas y no se puede eliminar para conservar el historial. Márcalo como inactivo');
     }
+    if (deps.deposits > 0) {
+      return fail(409, `El proveedor tiene ${deps.deposits} fianza(s) vinculada(s) y no se puede eliminar para conservar su historial. Márcalo como inactivo o desvincula las fianzas`);
+    }
     if (deps.ingredients > 0) {
       return fail(409, `El proveedor está asignado a ${deps.ingredients} ingrediente(s). Cambia su proveedor o márcalo como inactivo`);
     }

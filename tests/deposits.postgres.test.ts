@@ -9,8 +9,9 @@ import { runWithTenant } from '../src/tenancy/context.ts';
 import { POSTGRES_AVAILABLE, REQUIRE_POSTGRES, createTestDatabase, openPool, type TestDb } from './helpers/pgTestDb.ts';
 
 /**
- * Fianzas sobre PostgreSQL REAL: migración 0011, RLS + FORCE en deposits,
- * importes NUMERIC exactos, coherencia de cierre y aislamiento entre empresas.
+ * Fianzas sobre PostgreSQL REAL: migraciones 0011 y 0015 (proveedor),
+ * RLS + FORCE en deposits, importes NUMERIC exactos, coherencia de cierre,
+ * FK compuesta al proveedor (otra empresa imposible) y aislamiento.
  */
 
 if (REQUIRE_POSTGRES && !POSTGRES_AVAILABLE) throw new Error('REQUIRE_POSTGRES=1 pero falta BRANDIUM_TEST_DATABASE_URL');
@@ -33,6 +34,7 @@ describe('fianzas en PostgreSQL real', { skip }, () => {
     admin = await openPool(db.url, 4);
     const applied = await migrate(admin);
     assert.ok(applied.includes(11), 'la migración 0011 de fianzas se aplica');
+    assert.ok(applied.includes(15), 'la migración 0015 de fianzas-proveedor se aplica');
     await admin.query(`DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'brandium_app_deposits_test') THEN
         CREATE ROLE brandium_app_deposits_test LOGIN PASSWORD 'test-only' NOBYPASSRLS INHERIT;
@@ -93,6 +95,46 @@ describe('fianzas en PostgreSQL real', { skip }, () => {
     });
     const direct = await app.query('SELECT count(*)::int AS n FROM deposits');
     assert.equal(direct.rows[0]!.n, 0);
+  });
+
+  test('vínculo a proveedor: FK compuesta, otra empresa imposible y borrado RESTRICT', async () => {
+    const supplierA = randomUUID();
+    const supplierB = randomUUID();
+    const linkedId = randomUUID();
+    const supplier = (id: string, name: string) => ({
+      id, name, taxId: null, contactName: null, phone: null, email: null,
+      address: null, notes: '', active: true, createdAt: now, updatedAt: now,
+    });
+    await asTenant(DEFAULT_TENANT_ID, () => repo.createSupplier(supplier(supplierA, 'Pescados del Mar')));
+    await asTenant(tenantB, () => repo.createSupplier(supplier(supplierB, 'Proveedor de B')));
+    const linked = {
+      id: linkedId, tenantId: DEFAULT_TENANT_ID, concept: 'supplier' as const,
+      supplierId: supplierA, counterparty: '', amount: '600.25',
+      deliveredAt: '2026-06-01', dueAt: null, status: 'active' as const,
+      returnedAmount: '0', retainedAmount: '0', returnedAt: null, notes: '',
+      events: [], createdBy: null, createdAt: now, updatedAt: now,
+    };
+    await asTenant(DEFAULT_TENANT_ID, async () => {
+      await repo.createDeposit(linked);
+      assert.equal((await repo.getDeposit(linkedId))?.supplierId, supplierA);
+      assert.deepEqual(await repo.supplierDependencies(supplierA),
+        { ingredients: 0, purchases: 0, deposits: 1 });
+      // Proveedor de otra empresa: la FK compuesta lo rechaza en la BD.
+      await assert.rejects(
+        () => repo.createDeposit({ ...linked, id: randomUUID(), supplierId: supplierB }),
+        /foreign key|violates/i);
+      // Borrar el proveedor vinculado: RESTRICT, la fianza no se pierde.
+      await assert.rejects(() => repo.deleteSupplier(supplierA), /foreign key|violates/i);
+      assert.equal((await repo.getDeposit(linkedId))?.supplierId, supplierA);
+      // Desvincular a texto libre sí permite borrarlo.
+      const d = await repo.getDeposit(linkedId);
+      assert.ok(await repo.updateDeposit({ ...d!, supplierId: null, counterparty: 'Pescados del Mar' }));
+      assert.equal(await repo.deleteSupplier(supplierA), true);
+      assert.equal((await repo.getDeposit(linkedId))?.counterparty, 'Pescados del Mar');
+    });
+    await asTenant(tenantB, async () => {
+      assert.equal(await repo.getDeposit(linkedId), null, 'B no ve la fianza vinculada de A');
+    });
   });
 
   test('la BD rechaza un cierre incoherente (devuelto + retenido ≠ entregado)', async () => {

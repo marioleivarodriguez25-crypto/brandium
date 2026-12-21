@@ -554,12 +554,13 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     if (!isUuid(id)) return false;
     return (await this.q('DELETE FROM suppliers WHERE id = $1::uuid AND tenant_id = brandium_current_tenant() RETURNING id', [id])).length > 0;
   }
-  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number }> {
-    if (!isUuid(id)) return { ingredients: 0, purchases: 0 };
+  async supplierDependencies(id: string): Promise<{ ingredients: number; purchases: number; deposits: number }> {
+    if (!isUuid(id)) return { ingredients: 0, purchases: 0, deposits: 0 };
     const r = (await this.q(
       `SELECT (SELECT count(*) FROM ingredients WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS i,
-              (SELECT count(*) FROM purchases WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS p`, [id]))[0]!;
-    return { ingredients: n(r.i), purchases: n(r.p) };
+              (SELECT count(*) FROM purchases WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS p,
+              (SELECT count(*) FROM deposits WHERE tenant_id = brandium_current_tenant() AND supplier_id = $1::uuid)::int AS d`, [id]))[0]!;
+    return { ingredients: n(r.i), purchases: n(r.p), deposits: n(r.d) };
   }
 
   // ───── Movimientos (libro inmutable) ─────
@@ -1243,11 +1244,12 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     return r.map((x) => s(x.id));
   }
 
-  // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011) ─────
+  // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011; proveedor en 0015) ─────
   private depositFrom(x: Row): DepositRecord {
     return {
       id: s(x.id), tenantId: s(x.tenant_id), locationId: sn(x.location_id),
       concept: s(x.concept) as DepositRecord['concept'],
+      supplierId: sn(x.supplier_id),
       counterparty: s(x.counterparty),
       amount: s(x.amount),
       deliveredAt: s(x.delivered_at),
@@ -1263,7 +1265,8 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     };
   }
   private depositCols(): string {
-    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, concept, counterparty,
+    return `id::text AS id, tenant_id::text AS tenant_id, location_id::text AS location_id, concept,
+      supplier_id::text AS supplier_id, counterparty,
       amount::text AS amount, ${DT('delivered_at')} AS delivered_at, ${DT('due_at')} AS due_at,
       status, returned_amount::text AS returned_amount, retained_amount::text AS retained_amount,
       ${DT('returned_at')} AS returned_at, notes, events_json::text AS events_json,
@@ -1271,15 +1274,16 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createDeposit(r: DepositRecord): Promise<void> {
     await this.q(
-      `INSERT INTO deposits (id, tenant_id, location_id, concept, counterparty, amount, delivered_at, due_at,
+      `INSERT INTO deposits (id, tenant_id, location_id, concept, supplier_id, counterparty, amount, delivered_at, due_at,
          status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
          created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2,$3,$4::numeric,$5::date,$6::date,
+       VALUES ($1::uuid, brandium_current_tenant(), COALESCE($16::uuid, (SELECT id FROM locations WHERE tenant_id = brandium_current_tenant() AND is_primary)), $2,$17::uuid,$3,$4::numeric,$5::date,$6::date,
          $7,$8::numeric,$9::numeric,$10::date,$11,$12::jsonb,$13::uuid,
          $14::timestamptz,$15::timestamptz)`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
        r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
+       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt,
+       isUuid(r.locationId) ? r.locationId : null, isUuid(r.supplierId) ? r.supplierId : null]);
   }
   async listDeposits(): Promise<DepositRecord[]> {
     const r = await this.q(
@@ -1296,13 +1300,14 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async updateDeposit(r: DepositRecord): Promise<boolean> {
     const rows = await this.q(
-      `UPDATE deposits SET location_id=COALESCE($14::uuid, location_id), concept=$2, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
+      `UPDATE deposits SET location_id=COALESCE($14::uuid, location_id), concept=$2, supplier_id=$15::uuid, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
          due_at=$6::date, status=$7, returned_amount=$8::numeric, retained_amount=$9::numeric,
          returned_at=$10::date, notes=$11, events_json=$12::jsonb, updated_at=$13::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
       [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
        r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
-       JSON.stringify(r.events), r.updatedAt, isUuid(r.locationId) ? r.locationId : null]);
+       JSON.stringify(r.events), r.updatedAt,
+       isUuid(r.locationId) ? r.locationId : null, isUuid(r.supplierId) ? r.supplierId : null]);
     return rows.length > 0;
   }
   async deleteDeposit(id: string): Promise<boolean> {

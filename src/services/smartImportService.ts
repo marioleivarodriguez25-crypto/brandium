@@ -1476,8 +1476,8 @@ export class SmartImportService {
       if (item.action === 'create') {
         if (!current) return;
         const deps = await this.d.repo.supplierDependencies(item.entityId);
-        if (deps.ingredients > 0 || deps.purchases > 0) {
-          throw new Error(`El proveedor «${current.name}» ya se usa en ingredientes o compras`);
+        if (deps.ingredients > 0 || deps.purchases > 0 || deps.deposits > 0) {
+          throw new Error(`El proveedor «${current.name}» ya se usa en ingredientes, compras o fianzas`);
         }
         await this.d.repo.deleteSupplier(item.entityId);
       } else if (item.before) {

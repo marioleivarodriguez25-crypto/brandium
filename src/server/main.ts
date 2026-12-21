@@ -93,7 +93,7 @@ const auth = new AuthService({
     assertCanAddMember: (tenantId, opts) => billing.assertCanAddMember(tenantId, opts),
     assertCanCreateLocation: (userId) => billing.assertCanCreateLocation(userId),
   });
-const deposits = new DepositsService({ store: data.deposits, locations: data.locations });
+const deposits = new DepositsService({ store: data.deposits, locations: data.locations, suppliers: repo });
 const locations = new LocationsService({
   store: data.locations, sales: data.sales, repo, deposits: data.deposits,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
