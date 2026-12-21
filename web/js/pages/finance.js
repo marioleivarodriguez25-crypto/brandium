@@ -1,11 +1,13 @@
-// Finanzas: contenedor con pestañas (Resumen · Movimientos).
+// Finanzas: contenedor con pestañas (Resumen · Movimientos · Fianzas).
 import { h } from '../dom.js';
 import * as summaryTab from './financeSummary.js';
 import * as entriesTab from './financeEntries.js';
+import * as depositsTab from './financeDeposits.js';
 
 const TABS = [
   { id: 'summary', label: 'Resumen', href: '#/finance/summary', mod: summaryTab },
   { id: 'entries', label: 'Movimientos', href: '#/finance/entries', mod: entriesTab },
+  { id: 'deposits', label: 'Fianzas', href: '#/finance/deposits', mod: depositsTab },
 ];
 
 export function mount(container, tabId) {

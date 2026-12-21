@@ -25,7 +25,7 @@
   alertas, Finanzas, dashboard, onboarding, usuarios con roles,
   notificaciones (Profesional/Grupo), 5 informes CSV/PDF y Brandium AI por
   reglas (Profesional/Grupo), centro de cuenta y ayuda.
-- **No disponible, no vender ni prometer con fecha**: fianzas, importación
+- **No disponible, no vender ni prometer con fecha**: importación
   CSV de ventas, multilocal, OCR de albaranes e informes programados.
   Tampoco integraciones no demostradas (TPV, contabilidad, bancos).
 - No se publican canal de soporte, horario, duración de prueba ni
@@ -106,7 +106,7 @@ establecimientos reales. Sin cifras de ahorro.)*
 | Brandium AI | Análisis por reglas sobre tus datos: detecciones y sugerencias de revisión | Profesional y Grupo |
 | Centro de cuenta y ayuda | Cuenta, empresa, facturación, seguridad y guías por módulo | Todos |
 
-No incluidos hoy (no anunciar como disponibles): fianzas, importación CSV
+No incluidos hoy (no anunciar como disponibles): importación CSV
 de ventas, multilocal, OCR de albaranes, informes programados e
 integraciones con TPV/contabilidad/bancos.
 
@@ -141,7 +141,7 @@ presentar datos de ejemplo como si fueran de un cliente real.
 | 14–16 | Brandium AI | Una detección por reglas sobre los datos mostrados. «No es un chat: son reglas que revisan tus números y te señalan qué mirar.» |
 | 16–20 | Cierre | Resumen con sus palabras, plan que encaja y siguiente paso: beta/onboarding acompañado o lista de espera si es multilocal. Preguntar qué le falta para decidir. |
 
-Si pide algo no disponible (multilocal, OCR, CSV de ventas, fianzas,
+Si pide algo no disponible (multilocal, OCR, CSV de ventas,
 informes programados, integración TPV): «Hoy no lo hace. Lo apunto como
 petición, pero no te lo prometo ni te doy fecha.» Y se registra como
 feedback (`BETA.md` §5).
@@ -277,7 +277,7 @@ esas condiciones son las aprobadas para la beta (`BETA.md` §1.4).
   compras/stock desordenados o cierre de mes a ciegas.
 - Disposición a cargar datos reales en una sesión de onboarding.
 - Descartar o pasar a lista de espera: multilocal (Grupo), necesidad
-  imprescindible de OCR/CSV de ventas/fianzas/informes programados o de
+  imprescindible de OCR/CSV de ventas/informes programados o de
   una integración no demostrada.
 
 Preguntas de cualificación: ¿cuántos locales tienes?, ¿cómo calculas hoy

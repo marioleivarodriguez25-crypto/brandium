@@ -27,6 +27,7 @@ import type {
 } from '../imports/store.ts';
 import type { SmartImportKind } from '../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../reports/store.ts';
+import type { DepositRecord, DepositsStore } from '../deposits/store.ts';
 
 /**
  * Implementación SQLite (módulo integrado de Node, sin dependencias).
@@ -35,7 +36,7 @@ import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } fro
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -681,6 +682,33 @@ CREATE TABLE IF NOT EXISTS report_runs (
 CREATE INDEX IF NOT EXISTS idx_report_runs_tenant_created ON report_runs(tenant_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_report_runs_schedule_due ON report_runs(tenant_id, schedule_id, scheduled_for) WHERE schedule_id IS NOT NULL;
 `;
+
+/** Migración v13 (fianzas): depósitos/garantías por empresa. Una fianza no
+ *  es gasto ni ingreso (dinero inmovilizado recuperable): tabla propia, sin
+ *  tocar finance_entries. Importes como TEXTO decimal exacto. Sin RLS en
+ *  SQLite: aislamiento por tenant_id. En PostgreSQL manda 0011 con RLS. */
+const MIGRATION_V13_TABLES = `
+CREATE TABLE IF NOT EXISTS deposits (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  concept TEXT NOT NULL CHECK (concept IN ('rent','supplier','utility','other')),
+  counterparty TEXT NOT NULL DEFAULT '',
+  amount TEXT NOT NULL,
+  delivered_at TEXT NOT NULL,
+  due_at TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','returned','partially_returned','retained')),
+  returned_amount TEXT NOT NULL DEFAULT '0',
+  retained_amount TEXT NOT NULL DEFAULT '0',
+  returned_at TEXT,
+  notes TEXT NOT NULL DEFAULT '',
+  events_json TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deposits_tenant_status_due ON deposits(tenant_id, status, due_at);
+CREATE INDEX IF NOT EXISTS idx_deposits_tenant_created ON deposits(tenant_id, created_at);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -726,7 +754,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -914,6 +942,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.db.exec(MIGRATION_V12_TABLES);
         this.db.exec('PRAGMA user_version = 12');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 13) {
+      if (version >= 1) this.backupBeforeMigration(path, 13);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V13_TABLES);
+        this.db.exec('PRAGMA user_version = 13');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1484,6 +1524,59 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
          JOIN tenants t ON t.id = s.tenant_id AND t.status = 'active'
         WHERE s.active = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?`,
     ).all(nowIso) as Row[]).map((r) => r.id as string);
+  }
+
+  // ───── Fianzas: depósitos por empresa (dinero inmovilizado, no gasto) ─────
+  private depositFrom(r: Row): DepositRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string,
+      concept: r.concept as DepositRecord['concept'],
+      counterparty: r.counterparty as string,
+      amount: r.amount as string,
+      deliveredAt: r.delivered_at as string,
+      dueAt: (r.due_at as string | null) ?? null,
+      status: r.status as DepositRecord['status'],
+      returnedAmount: r.returned_amount as string,
+      retainedAmount: r.retained_amount as string,
+      returnedAt: (r.returned_at as string | null) ?? null,
+      notes: r.notes as string,
+      events: JSON.parse(r.events_json as string) as DepositRecord['events'],
+      createdBy: (r.created_by as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createDeposit(r: DepositRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO deposits (id, tenant_id, concept, counterparty, amount, delivered_at, due_at,
+         status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
+         created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
+      r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
+      JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt);
+  }
+  async listDeposits(): Promise<DepositRecord[]> {
+    return (this.db.prepare('SELECT * FROM deposits WHERE tenant_id = ? ORDER BY created_at, id')
+      .all(this.tid()) as Row[]).map((r) => this.depositFrom(r));
+  }
+  async getDeposit(id: string): Promise<DepositRecord | null> {
+    const r = this.db.prepare('SELECT * FROM deposits WHERE id = ? AND tenant_id = ?')
+      .get(id, this.tid()) as Row | undefined;
+    return r ? this.depositFrom(r) : null;
+  }
+  async updateDeposit(r: DepositRecord): Promise<boolean> {
+    const res = this.db.prepare(
+      `UPDATE deposits SET concept=?, counterparty=?, amount=?, delivered_at=?, due_at=?, status=?,
+         returned_amount=?, retained_amount=?, returned_at=?, notes=?, events_json=?, updated_at=?
+       WHERE id=? AND tenant_id=?`,
+    ).run(r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
+      r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
+      JSON.stringify(r.events), r.updatedAt, r.id, this.tid());
+    return Number(res.changes) > 0;
+  }
+  async deleteDeposit(id: string): Promise<boolean> {
+    const res = this.db.prepare('DELETE FROM deposits WHERE id = ? AND tenant_id = ?').run(id, this.tid());
+    return Number(res.changes) > 0;
   }
 
   // ───── Brandium Sales: ventas, correspondencias e historial por empresa ─────

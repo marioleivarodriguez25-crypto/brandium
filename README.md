@@ -114,6 +114,7 @@ Se aplica sola al abrir la base de datos y es idempotente. Antes de tocar una ba
 - **CSV para Excel en español**: separador `;`, decimales con coma, BOM UTF-8, CRLF y unidades en la cabecera (`(€)`, `(%)`). Los textos que empiezan por `= + - @` se neutralizan para evitar inyección de fórmulas; los números negativos no.
 - **PDF**: no hay librerías instalables, así que se usa la impresión del navegador (botón "Imprimir / Guardar PDF") con una hoja de estilos de impresión (sin menú, fondo blanco, cabecera con fecha de generación).
 - **API**: `GET /api/reports` y `GET /api/reports/{costs|inventory|purchases|movements|result}` con `from`, `to`, `month`, `months` y `format=csv`.
+- **Fianzas** (ver `docs/DEPOSITS.md`): depósitos de alquiler/proveedor/suministro como dinero inmovilizado recuperable (no es gasto ni ingreso: no toca el resultado mensual ni el Food Cost), panel en Finanzas con total inmovilizado, próximas a vencer y vencidas, cierre con ajuste explícito trazable y avisos de vencimiento. Incluido en Profesional y Grupo.
 - **Informes programados** (ver `docs/SCHEDULED_REPORTS.md`): programación diaria/semanal/mensual por empresa en CSV o PDF real, historial con snapshot descargable y envío por correo solo si hay proveedor configurado (sin él, queda para descargar; no se simula el envío). Incluido en Profesional y Grupo.
 - **Límites**: no hay exportación a .xlsx real de estos informes; el PDF de la vista previa sigue siendo la impresión del navegador.
 
@@ -146,9 +147,9 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 
 Planes aprobados el 15 dic 2026, sin IVA: **Esencial 49 €/mes** (1 local, 2 usuarios), **Profesional 79 €/mes**
 (el plan a empujar; 1 local, 5 usuarios, informes y Brandium AI) y **Grupo 99 €/mes** (hasta 3 locales,
-usuarios ilimitados; en lista de espera hasta que exista multilocal). Fianzas,
-multilocal y OCR están preparados como entitlements «próximamente», no se anuncian como
-disponibles (las notificaciones ya existen desde S5). Fuente única de precios/límites: `src/shared/billing.ts`.
+usuarios ilimitados; en lista de espera hasta que exista multilocal). Multilocal
+y OCR están preparados como entitlements «próximamente», no se anuncian como
+disponibles (las notificaciones existen desde S5 y las fianzas ya están disponibles). Fuente única de precios/límites: `src/shared/billing.ts`.
 
 Stripe Billing con el SDK oficial, **solo modo test** y solo por variables de entorno
 (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_*`): sin claves no se cobra nada y el panel

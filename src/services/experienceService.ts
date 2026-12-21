@@ -11,6 +11,7 @@ import type { PurchasingService } from './purchasingService.ts';
 import type { FinanceService } from './financeService.ts';
 import type { AuditService } from './auditService.ts';
 import type { BillingService } from './billingService.ts';
+import type { DepositsService } from './depositsService.ts';
 
 /**
  * Experiencia SaaS (S5): onboarding pausable/reanudable, dashboard con datos reales
@@ -51,6 +52,7 @@ export interface ExperienceDeps {
   finance?: FinanceService | undefined;
   audit?: AuditService | undefined;
   billing?: BillingService | undefined;
+  deposits?: DepositsService | undefined;
   now?: () => Date;
   newId?: () => string;
 }
@@ -235,6 +237,20 @@ export class ExperienceService {
             '#/finance/summary',
           ));
         }
+      }
+    }
+    if (this.d.deposits) {
+      for (const a of (await this.d.deposits.dueAlerts()).slice(0, 10)) {
+        const who = a.counterparty ? ` (${a.counterparty})` : '';
+        notes.push(this.note(
+          a.overdue ? `deposit-overdue:${a.id}:${a.dueAt}` : `deposit-due:${a.id}:${a.dueAt}`,
+          'finance', a.overdue ? 'bad' : 'warn',
+          a.overdue ? `Fianza vencida sin resolver${who}` : `Fianza próxima a vencer${who}`,
+          a.overdue
+            ? `La fianza de ${a.amount} € venció el ${a.dueAt} y sigue activa. Registra su devolución o su retención.`
+            : `La fianza de ${a.amount} € vence el ${a.dueAt} (en ${a.daysToDue} día${a.daysToDue === 1 ? '' : 's'}).`,
+          '#/finance/deposits',
+        ));
       }
     }
     const invitations = await this.d.store.listInvitations(ctx.tenantId);

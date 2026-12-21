@@ -25,6 +25,7 @@ import type {
 } from '../../imports/store.ts';
 import type { SmartImportKind } from '../../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../../reports/store.ts';
+import type { DepositRecord, DepositsStore } from '../../deposits/store.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -107,7 +108,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -1119,6 +1120,76 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     const r = await this.qg(
       'SELECT brandium_due_report_tenants($1::timestamptz)::text AS id', [nowIso]);
     return r.map((x) => s(x.id));
+  }
+
+  // ───── Fianzas: depósitos por empresa (RLS + FORCE en 0011) ─────
+  private depositFrom(x: Row): DepositRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id),
+      concept: s(x.concept) as DepositRecord['concept'],
+      counterparty: s(x.counterparty),
+      amount: s(x.amount),
+      deliveredAt: s(x.delivered_at),
+      dueAt: sn(x.due_at),
+      status: s(x.status) as DepositRecord['status'],
+      returnedAmount: s(x.returned_amount),
+      retainedAmount: s(x.retained_amount),
+      returnedAt: sn(x.returned_at),
+      notes: s(x.notes),
+      events: x.events_json ? JSON.parse(s(x.events_json)) as DepositRecord['events'] : [],
+      createdBy: sn(x.created_by),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  private depositCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, concept, counterparty,
+      amount::text AS amount, ${DT('delivered_at')} AS delivered_at, ${DT('due_at')} AS due_at,
+      status, returned_amount::text AS returned_amount, retained_amount::text AS retained_amount,
+      ${DT('returned_at')} AS returned_at, notes, events_json::text AS events_json,
+      created_by::text AS created_by, ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+  }
+  async createDeposit(r: DepositRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO deposits (id, tenant_id, concept, counterparty, amount, delivered_at, due_at,
+         status, returned_amount, retained_amount, returned_at, notes, events_json, created_by,
+         created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2,$3,$4::numeric,$5::date,$6::date,
+         $7,$8::numeric,$9::numeric,$10::date,$11,$12::jsonb,$13::uuid,
+         $14::timestamptz,$15::timestamptz)`,
+      [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt,
+       r.status, r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
+       JSON.stringify(r.events), r.createdBy, r.createdAt, r.updatedAt]);
+  }
+  async listDeposits(): Promise<DepositRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.depositCols()} FROM deposits
+        WHERE tenant_id = brandium_current_tenant() ORDER BY created_at, seq`);
+    return r.map((x) => this.depositFrom(x));
+  }
+  async getDeposit(id: string): Promise<DepositRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.depositCols()} FROM deposits
+        WHERE id = $1::uuid AND tenant_id = brandium_current_tenant()`, [id]);
+    return r[0] ? this.depositFrom(r[0]) : null;
+  }
+  async updateDeposit(r: DepositRecord): Promise<boolean> {
+    const rows = await this.q(
+      `UPDATE deposits SET concept=$2, counterparty=$3, amount=$4::numeric, delivered_at=$5::date,
+         due_at=$6::date, status=$7, returned_amount=$8::numeric, retained_amount=$9::numeric,
+         returned_at=$10::date, notes=$11, events_json=$12::jsonb, updated_at=$13::timestamptz
+        WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
+      [r.id, r.concept, r.counterparty, r.amount, r.deliveredAt, r.dueAt, r.status,
+       r.returnedAmount, r.retainedAmount, r.returnedAt, r.notes,
+       JSON.stringify(r.events), r.updatedAt]);
+    return rows.length > 0;
+  }
+  async deleteDeposit(id: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const rows = await this.q(
+      `DELETE FROM deposits WHERE id=$1::uuid AND tenant_id = brandium_current_tenant()
+        RETURNING id::text AS id`, [id]);
+    return rows.length > 0;
   }
 
   // ───── Brandium Sales: ventas, correspondencias e historial (RLS + FORCE en 0008) ─────

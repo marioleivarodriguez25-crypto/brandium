@@ -177,6 +177,12 @@ export const api = {
   createFinanceEntry: (body) => request('POST', '/api/finance/entries', body),
   updateFinanceEntry: (id, body) => request('PUT', `/api/finance/entries/${id}`, body),
   deleteFinanceEntry: (id) => request('DELETE', `/api/finance/entries/${id}`),
+  deposits: () => request('GET', '/api/deposits'),
+  createDeposit: (body) => request('POST', '/api/deposits', body),
+  updateDeposit: (id, body) => request('PUT', `/api/deposits/${id}`, body),
+  closeDeposit: (id, body) => request('POST', `/api/deposits/${id}/close`, body),
+  reopenDeposit: (id) => request('POST', `/api/deposits/${id}/reopen`),
+  deleteDeposit: (id) => request('DELETE', `/api/deposits/${id}`),
   // Proveedores
   suppliers: () => request('GET', '/api/suppliers'),
   supplier: (id) => request('GET', `/api/suppliers/${id}`),
