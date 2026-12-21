@@ -1,6 +1,6 @@
-import { Decimal } from './engine/decimal.js';
-import { areCompatible, UNITS, isUnitCode } from './engine/units.js';
-import { decimal, isRecord, LIMITS, text, unit, VAT_RATES } from './validation.js';
+import { Decimal } from "./engine/decimal.js";
+import { areCompatible, UNITS, isUnitCode } from "./engine/units.js";
+import { decimal, isRecord, LIMITS, text, unit, VAT_RATES } from "./validation.js";
 /** Validación de proveedores, compras y movimientos de inventario (cliente y servidor). */
 export const MOVEMENT_INPUT_TYPES = ['manual_out', 'waste', 'adjustment', 'correction'];
 export const PURCHASE_LIMITS = { documentMax: 60, reasonMax: 300, notesMax: 1000, taxIdMin: 5, taxIdMax: 20, phoneMax: 30 };

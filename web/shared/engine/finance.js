@@ -1,4 +1,4 @@
-import { Decimal } from './decimal.js';
+import { Decimal } from "./decimal.js";
 /**
  * Motor de finanzas. Funciones puras, sin UI ni base de datos.
  *

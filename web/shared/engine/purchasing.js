@@ -1,5 +1,5 @@
-import { Decimal } from './decimal.js';
-import { areCompatible, UNITS } from './units.js';
+import { Decimal } from "./decimal.js";
+import { areCompatible, UNITS } from "./units.js";
 /**
  * Motor de inventario y compras. Funciones puras, sin UI ni base de datos.
  *

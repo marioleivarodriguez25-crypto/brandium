@@ -98,6 +98,13 @@ export interface AccountsStore {
   countUnreadNotifications(): Promise<number>;
   markNotificationRead(id: string, readAt: string): Promise<boolean>;
   markAllNotificationsRead(readAt: string): Promise<number>;
+  /**
+   * Solo ids de empresas activas, para el worker de notificaciones del
+   * servidor: ningún dato de empresa sale por aquí. En PostgreSQL es la
+   * función estrecha SECURITY DEFINER de 0017 (como la de informes
+   * programados en 0010); el resto sigue bajo RLS por empresa.
+   */
+  listActiveTenantIds(): Promise<string[]>;
 
   getSettings(): Promise<Record<string, string>>;
   setSettings(values: Record<string, string>, updatedAt: string): Promise<void>;

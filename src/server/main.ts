@@ -20,6 +20,7 @@ import { BetaService } from '../services/betaService.ts';
 import { SalesService } from '../services/salesService.ts';
 import { SmartImportService } from '../services/smartImportService.ts';
 import { ScheduledReportsService } from '../services/scheduledReportsService.ts';
+import { NotificationsWorker, notificationsIntervalFromEnv } from '../services/notificationsWorker.ts';
 import { DepositsService } from '../services/depositsService.ts';
 import { LocationsService } from '../services/locationsService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
@@ -159,6 +160,33 @@ const reportsTimer = setInterval(() => {
 }, 60_000);
 reportsTimer.unref();
 
+// Worker de notificaciones: genera los avisos de hechos reales (stock por
+// local, fianzas, Food Cost…) de cada empresa activa en su contexto RLS,
+// sin depender de consultar la pantalla. Intervalo configurable
+// (BRANDIUM_NOTIFICATIONS_INTERVAL_MS, defecto 5 min, 0 = apagado); una
+// configuración inválida impide arrancar. El dedupe evita duplicados entre
+// pasadas e instancias; cada pasada deja un log estructurado sin secretos.
+let notificationsIntervalMs;
+try {
+  notificationsIntervalMs = notificationsIntervalFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+const notificationsWorker = new NotificationsWorker({
+  intervalMs: notificationsIntervalMs,
+  log: logEvent,
+  runPass: () => experience.syncNotificationsAllTenants((tenantId, err) => {
+    logEvent('warn', 'notifications_worker_tenant_error', {
+      tenantId, error: err instanceof Error ? err.message : 'error desconocido',
+    });
+  }),
+});
+console.log(notificationsWorker.enabled
+  ? `Notificaciones: worker en segundo plano cada ${Math.round(notificationsIntervalMs / 1000)} s.`
+  : 'Notificaciones: worker apagado (BRANDIUM_NOTIFICATIONS_INTERVAL_MS=0); nacen al consultar.');
+notificationsWorker.start();
+
 server.listen(port, host, () => {
   logEvent('info', 'server_started', { appEnv, host, port, db: data.describe });
 });
@@ -172,8 +200,13 @@ function shutdown(signal: string): void {
   logEvent('info', 'server_shutdown', { signal });
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
+  clearInterval(reportsTimer);
   server.close(() => {
-    data.close().finally(() => process.exit(0));
+    // Parada limpia del worker: espera su pasada en curso antes de cerrar la BD.
+    notificationsWorker.stop()
+      .catch(() => undefined)
+      .then(() => data.close())
+      .finally(() => process.exit(0));
   });
 }
 process.on('SIGINT', () => shutdown('SIGINT'));

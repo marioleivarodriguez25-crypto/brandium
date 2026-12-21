@@ -1,5 +1,5 @@
-import { Decimal } from './engine/decimal.js';
-import { areCompatible, isUnitCode } from './engine/units.js';
+import { Decimal } from "./engine/decimal.js";
+import { areCompatible, isUnitCode } from "./engine/units.js";
 /**
  * Validación de entradas. Compartida por servidor (autoritativa) y navegador (feedback inmediato).
  * Devuelve valores normalizados (decimales como texto con punto, textos recortados).
