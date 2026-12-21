@@ -524,6 +524,10 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     for (const n of this.s.notifications) if (!n.readAt) { n.readAt = readAt; count++; }
     return count;
   }
+  async listActiveTenantIds() {
+    // En la demo el worker no corre (no hay servidor); equivalente en memoria.
+    return this.g.tenants.filter((t) => t.status === 'active').map((t) => t.id);
+  }
   async getSettings() { return { ...this.s.settings }; }
   async setSettings(values: Record<string, string>) { Object.assign(this.s.settings, values); }
   async addAudit(e: Omit<AuditEntry, 'id'>) { this.s.audit.push({ ...e, tenantId: currentTenantId(), id: ++this.s.auditSeq }); }

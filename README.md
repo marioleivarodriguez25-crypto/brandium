@@ -168,10 +168,15 @@ Onboarding en 6 pasos pausable y reanudable con progreso persistente por empresa
 financiero con periodos y solo datos reales del tenant (estados vacíos honestos), centro de
 cuenta (perfil, miembros, facturación/portal Stripe, seguridad, sesiones y cierre de empresa
 solo propietario), ayuda con guías/FAQ sin canales de soporte inventados y notificaciones
-persistentes leído/no leído aisladas por empresa que solo nacen de hechos reales (stock, Food
-Cost, precios, finanzas, suscripción, invitaciones). Migración PostgreSQL `0005_experience.sql`
-con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
-`tests/experience-s5.test.ts` y `tests/experience.postgres.test.ts`.
+persistentes leído/no leído aisladas por empresa que solo nacen de hechos reales (stock por
+local, fianzas por vencer/vencidas, Food Cost, precios, finanzas, suscripción, invitaciones),
+generadas también por un **worker en segundo plano** en el proceso del servidor (intervalo
+`BRANDIUM_NOTIFICATIONS_INTERVAL_MS`, defecto 5 min, `0` lo apaga; cada empresa activa en su
+contexto RLS, sin duplicados entre pasadas ni instancias gracias al dedupe en base de datos).
+Migraciones PostgreSQL `0005_experience.sql` y `0017_notificaciones_worker.sql` (función
+estrecha solo-ids) con RLS + FORCE; SQLite v7. Detalle en `docs/EXPERIENCE.md`. Pruebas en
+`tests/experience-s5.test.ts`, `tests/experience.postgres.test.ts`,
+`tests/notifications-worker.test.ts` y `tests/notifications-worker.postgres.test.ts`.
 
 ## Privacidad y RGPD (S6 · centro de privacidad, borradores legales)
 

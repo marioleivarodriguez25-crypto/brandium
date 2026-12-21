@@ -1558,6 +1558,12 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     const r = this.db.prepare('UPDATE notifications SET read_at = ? WHERE tenant_id = ? AND read_at IS NULL').run(readAt, this.tid());
     return Number(r.changes);
   }
+  async listActiveTenantIds(): Promise<string[]> {
+    // Solo ids de empresas activas para el worker; sin datos de ninguna.
+    return (this.db.prepare(
+      "SELECT id FROM tenants WHERE status = 'active' ORDER BY created_at, id",
+    ).all() as Row[]).map((r) => r.id as string);
+  }
 
   // ───── Privacidad y cumplimiento legal (S6) ─────
   async recordLegalAcceptance(a: LegalAcceptanceRecord): Promise<boolean> {

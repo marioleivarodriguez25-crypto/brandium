@@ -1023,6 +1023,11 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
         WHERE tenant_id = brandium_current_tenant() AND read_at IS NULL RETURNING id::text AS id`, [readAt]);
     return r.length;
   }
+  async listActiveTenantIds(): Promise<string[]> {
+    // Función estrecha de 0017: solo ids de empresas activas, sin datos.
+    const r = await this.qg('SELECT brandium_active_tenants()::text AS id');
+    return r.map((x) => s(x.id));
+  }
 
   // ───── Privacidad y cumplimiento legal (S6) ─────
   async recordLegalAcceptance(a: LegalAcceptanceRecord): Promise<boolean> {
