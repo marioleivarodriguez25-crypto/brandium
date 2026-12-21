@@ -243,7 +243,7 @@ test('aislamiento: onboarding y notificaciones de una empresa no se ven en otra'
   const otherNotes = await inTenant(
     () => experience.listNotifications(ownerCtx(other)), other);
   assert.equal(otherNotes.notifications.length, 0);
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 16);
   repo.close();
 });
 

@@ -44,7 +44,7 @@ const repo = data.repo;
 const service = new KitchenService({ repo });
 const purchasing = new PurchasingService({ repo, locations: data.locations });
 const finance = new FinanceService({ repo, locations: data.locations });
-const reports = new ReportsService({ kitchen: service, purchasing, finance });
+const reports = new ReportsService({ kitchen: service, purchasing, finance, locations: data.locations });
 const advisor = new AdvisorService({ repo, kitchen: service, purchasing, finance });
 // Correo transaccional (S3): proveedor por entorno; una configuración inválida
 // (p. ej. MAIL_PROVIDER=dev en producción o falta la clave) impide arrancar.
@@ -103,7 +103,7 @@ const salesService = new SalesService({ sales: data.sales, locations: data.locat
 // Informes programados: correo solo si hay proveedor real (mailerFromEnv);
 // sin él, los informes quedan en el historial para descargar.
 const scheduledReports = new ScheduledReportsService({
-  store: data.scheduledReports, reports, mailer: mail.mailer,
+  store: data.scheduledReports, reports, locations: data.locations, mailer: mail.mailer,
 });
 const admin = {
   auth,

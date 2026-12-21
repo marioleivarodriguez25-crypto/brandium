@@ -325,7 +325,7 @@ test('migración SQLite v14→v15: existencias y mínimo históricos al principa
     raw.exec('DROP TABLE ingredient_location_stock; PRAGMA user_version = 14;');
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 15);
+    assert.equal(upgraded.schemaVersion(), 16);
     await inTenant(async () => {
       const primary = (await upgraded.listLocations()).find((l) => l.isPrimary)!;
       const row = await upgraded.getLocationStock(ingredientId, null);

@@ -55,7 +55,7 @@ function setup() {
 }
 
 test('entitlement: multilocal y comparativa disponibles solo en Grupo; Grupo no comprable por defecto', () => {
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 16);
   for (const key of ['multiLocation', 'locationComparison'] as const) {
     assert.deepEqual(
       [PLANS.esencial, PLANS.profesional, PLANS.grupo].map((p) => [p.entitlements[key].included, p.entitlements[key].available]),
@@ -396,7 +396,7 @@ test('migración SQLite v13→v14: histórico asignado al principal, datos intac
       DROP TABLE locations; PRAGMA user_version = 13;`);
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 15);
+    assert.equal(upgraded.schemaVersion(), 16);
     await inTenant(async () => {
       const locations = await upgraded.listLocations();
       assert.equal(locations.length, 1);

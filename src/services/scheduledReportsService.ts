@@ -8,7 +8,9 @@ import { hasPermission, type TenantContext } from '../shared/tenancy.ts';
 import { runWithTenant } from '../tenancy/context.ts';
 import { isRecord } from '../shared/validation.ts';
 import type { FieldErrors } from '../shared/types.ts';
-import { REPORT_CATALOG, REPORT_IDS, type ReportId, type ReportParams, type ReportsService } from './reportsService.ts';
+import { REPORT_CATALOG, REPORT_IDS, reportFilename, type ReportId, type ReportParams, type ReportsService } from './reportsService.ts';
+import type { LocationsStore } from '../locations/store.ts';
+import { resolveLocationFilter } from '../locations/resolve.ts';
 import { reportToCsv } from './reportCsv.ts';
 import { reportToPdf } from './reportPdf.ts';
 import type { MailProvider } from './mailer.ts';
@@ -28,6 +30,10 @@ import { fail, ok, type ServiceResult } from './result.ts';
  * - Ejecución: al consultar la pantalla y con el temporizador del servidor
  *   (cada minuto, por empresa). Si se perdieron varios vencimientos se genera
  *   solo el más reciente, sin ráfagas.
+ * - Local: cada programación guarda un local concreto o todos (null). La
+ *   generación usa ese filtro y el historial guarda id y nombre del local.
+ *   Si el local se desactiva después, se sigue generando su informe
+ *   histórico; un local de otra empresa no se puede programar (400).
  * - Permisos: propietario/admin gestionan; el resto de miembros solo consulta
  *   y descarga. Entitlement: Profesional y Grupo (ver src/shared/billing.ts);
  *   sin bloqueo duro, como el resto de módulos.
@@ -36,6 +42,8 @@ import { fail, ok, type ServiceResult } from './result.ts';
 export interface ScheduledReportsDeps {
   store: ScheduledReportsStore;
   reports: ReportsService;
+  /** Para validar el local programado; si falta, se autodetecta del store. */
+  locations?: LocationsStore;
   mailer?: MailProvider | undefined;
   now?: () => Date;
   newId?: () => string;
@@ -98,14 +106,15 @@ const ymd = (y: number, m: number, d: number) =>
   `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 
 function reportParams(schedule: ReportScheduleRecord, scheduledFor: Date): ReportParams {
+  const loc = schedule.locationId ? { locationId: schedule.locationId } : {};
   const p = localParts(scheduledFor, schedule.timezone);
   const prevMonth = new Date(Date.UTC(p.year, p.month - 2, 1));
   const prevMonthStr = `${prevMonth.getUTCFullYear()}-${String(prevMonth.getUTCMonth() + 1).padStart(2, '0')}`;
-  if (schedule.reportId === 'result') return { month: prevMonthStr, months: 6 };
-  if (schedule.reportId !== 'purchases' && schedule.reportId !== 'movements') return {};
+  if (schedule.reportId === 'result') return { month: prevMonthStr, months: 6, ...loc };
+  if (schedule.reportId !== 'purchases' && schedule.reportId !== 'movements') return { ...loc };
   if (schedule.frequency === 'monthly') {
     const last = new Date(Date.UTC(prevMonth.getUTCFullYear(), prevMonth.getUTCMonth() + 1, 0)).getUTCDate();
-    return { from: `${prevMonthStr}-01`, to: `${prevMonthStr}-${String(last).padStart(2, '0')}` };
+    return { from: `${prevMonthStr}-01`, to: `${prevMonthStr}-${String(last).padStart(2, '0')}`, ...loc };
   }
   const days = schedule.frequency === 'weekly' ? 7 : 1;
   const to = new Date(Date.UTC(p.year, p.month - 1, p.day - 1));
@@ -113,16 +122,22 @@ function reportParams(schedule: ReportScheduleRecord, scheduledFor: Date): Repor
   return {
     from: ymd(from.getUTCFullYear(), from.getUTCMonth() + 1, from.getUTCDate()),
     to: ymd(to.getUTCFullYear(), to.getUTCMonth() + 1, to.getUTCDate()),
+    ...loc,
   };
 }
 
 export class ScheduledReportsService {
   private readonly d: ScheduledReportsDeps;
+  private readonly locations: LocationsStore | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
 
   constructor(deps: ScheduledReportsDeps) {
     this.d = deps;
+    this.locations = deps.locations
+      ?? (typeof (deps.store as Partial<LocationsStore>).listLocations === 'function'
+        ? deps.store as unknown as LocationsStore
+        : undefined);
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
   }
@@ -137,17 +152,25 @@ export class ScheduledReportsService {
 
   async overview(ctx: TenantContext) {
     await this.runDue();
-    const [schedules, runs] = await Promise.all([this.d.store.listSchedules(), this.d.store.listRuns(50)]);
+    const [schedules, runs, locations] = await Promise.all([
+      this.d.store.listSchedules(), this.d.store.listRuns(50),
+      this.locations ? this.locations.listLocations() : Promise.resolve([]),
+    ]);
+    const names = new Map(locations.map((l) => [l.id, l.name]));
     return {
       catalog: REPORT_CATALOG,
-      schedules,
+      schedules: schedules.map((sc) => ({
+        ...sc,
+        locationName: sc.locationId ? names.get(sc.locationId) ?? null : null,
+      })),
       runs: runs.map(({ report: _report, ...rest }) => rest),
+      locations: locations.map((l) => ({ id: l.id, name: l.name, isPrimary: l.isPrimary, active: l.active })),
       canManage: this.canManage(ctx),
       emailConfigured: this.mailAvailable(),
     };
   }
 
-  private validate(input: Record<string, unknown>, base?: ReportScheduleRecord) {
+  private async validate(input: Record<string, unknown>, base?: ReportScheduleRecord) {
     const errors: FieldErrors = {};
     const reportId = (input.reportId ?? base?.reportId) as ReportId;
     if (!REPORT_IDS.includes(reportId)) errors.reportId = 'Elige uno de los 5 informes';
@@ -183,19 +206,26 @@ export class ScheduledReportsService {
       else if (recipients.some((r) => !EMAIL.test(r))) errors.recipients = 'Revisa los correos de los destinatarios';
     }
     const active = input.active === undefined ? (base?.active ?? true) : input.active === true;
-    return { errors, reportId, format, frequency, dayOfWeek, dayOfMonth, timeOfDay, timezone, recipients, active };
+    // Local: ausente = conservar (o todos al crear); null/'' = todos los
+    // locales; un id debe existir en esta empresa (desactivado vale:
+    // informe histórico). Nunca el local de otra empresa.
+    const rawLocation = 'locationId' in input ? input.locationId : (base?.locationId ?? null);
+    const loc = await resolveLocationFilter(this.locations, rawLocation);
+    if (!loc.ok) errors.locationId = loc.errors?.locationId ?? 'El local no existe en esta empresa';
+    const locationId = loc.ok ? loc.value?.id ?? null : null;
+    return { errors, reportId, format, frequency, dayOfWeek, dayOfMonth, timeOfDay, timezone, recipients, active, locationId };
   }
 
   async create(ctx: TenantContext, input: unknown): Promise<ServiceResult<ReportScheduleRecord>> {
     if (!this.canManage(ctx)) return fail(403, 'Solo el propietario o un administrador programa informes', { code: 'forbidden' });
     if (!isRecord(input)) return fail(400, 'Datos no válidos');
-    const v = this.validate(input);
+    const v = await this.validate(input);
     if (Object.keys(v.errors).length) return fail(400, 'Revisa los datos', { errors: v.errors });
     const now = this.now();
     const record: ReportScheduleRecord = {
       id: this.newId(), tenantId: ctx.tenantId, reportId: v.reportId, format: v.format,
       frequency: v.frequency, dayOfWeek: v.dayOfWeek, dayOfMonth: v.dayOfMonth,
-      timeOfDay: v.timeOfDay, timezone: v.timezone, recipients: v.recipients, active: v.active,
+      timeOfDay: v.timeOfDay, timezone: v.timezone, recipients: v.recipients, locationId: v.locationId, active: v.active,
       lastRunAt: null, nextRunAt: v.active ? nextRunAfter(v, now).toISOString() : null,
       createdBy: ctx.userId, createdAt: now.toISOString(), updatedAt: now.toISOString(),
     };
@@ -208,13 +238,13 @@ export class ScheduledReportsService {
     if (!isRecord(input)) return fail(400, 'Datos no válidos');
     const current = await this.d.store.getSchedule(id);
     if (!current) return fail(404, 'La programación no existe');
-    const v = this.validate(input, current);
+    const v = await this.validate(input, current);
     if (Object.keys(v.errors).length) return fail(400, 'Revisa los datos', { errors: v.errors });
     const now = this.now();
     const updated: ReportScheduleRecord = {
       ...current, reportId: v.reportId, format: v.format, frequency: v.frequency,
       dayOfWeek: v.dayOfWeek, dayOfMonth: v.dayOfMonth, timeOfDay: v.timeOfDay,
-      timezone: v.timezone, recipients: v.recipients, active: v.active,
+      timezone: v.timezone, recipients: v.recipients, locationId: v.locationId, active: v.active,
       nextRunAt: v.active ? nextRunAfter(v, now).toISOString() : null,
       updatedAt: now.toISOString(),
     };
@@ -279,10 +309,14 @@ export class ScheduledReportsService {
 
   private async execute(schedule: ReportScheduleRecord, scheduledFor: Date): Promise<ReportRunRecord> {
     const now = this.now();
+    const locName = schedule.locationId && this.locations
+      ? (await this.locations.getLocation(schedule.locationId))?.name ?? null
+      : null;
     const base: ReportRunRecord = {
       id: this.newId(), tenantId: schedule.tenantId, scheduleId: schedule.id,
       reportId: schedule.reportId, format: schedule.format, status: 'generated',
       deliveryStatus: 'not_requested', recipients: schedule.recipients,
+      locationId: schedule.locationId, locationName: locName,
       scheduledFor: scheduledFor.toISOString(), generatedAt: now.toISOString(),
       report: null, errorMessage: null, createdAt: now.toISOString(),
     };
@@ -292,7 +326,7 @@ export class ScheduledReportsService {
       await this.d.store.createRun(failed);
       return failed;
     }
-    const run: ReportRunRecord = { ...base, report: built.value };
+    const run: ReportRunRecord = { ...base, report: built.value, locationName: built.value.locationName ?? locName };
     if (schedule.recipients.length > 0) {
       if (!this.mailAvailable()) {
         run.status = 'email_unavailable';
@@ -329,12 +363,16 @@ export class ScheduledReportsService {
 
   fileFor(run: ReportRunRecord): { filename: string; contentType: string; data: Buffer } {
     if (!run.report) throw new Error('La ejecución no tiene informe generado');
-    const date = run.generatedAt.slice(0, 10);
+    // Snapshot antiguo sin local en el informe: manda el del historial.
+    const report = run.report.locationName || !run.locationName
+      ? run.report
+      : { ...run.report, locationId: run.locationId, locationName: run.locationName };
+    const filename = reportFilename(report, run.format);
     if (run.format === 'pdf') {
-      return { filename: `brandium-${run.reportId}-${date}.pdf`, contentType: 'application/pdf', data: reportToPdf(run.report) };
+      return { filename, contentType: 'application/pdf', data: reportToPdf(run.report) };
     }
     return {
-      filename: `brandium-${run.reportId}-${date}.csv`,
+      filename,
       contentType: 'text/csv; charset=utf-8',
       data: Buffer.from(reportToCsv(run.report), 'utf8'),
     };

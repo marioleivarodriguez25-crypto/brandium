@@ -10,7 +10,8 @@ import { validateFinanceEntryInput } from '../shared/validationFinance.ts';
 import { isValidDate } from '../shared/validationPurchasing.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
 import type { LocationsStore } from '../locations/store.ts';
-import { resolveLocationId } from '../locations/resolve.ts';
+import { matchesLocationFilter, resolveLocationId } from '../locations/resolve.ts';
+import type { LocationRecord } from '../locations/store.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import { isRecord } from '../shared/validation.ts';
 
@@ -123,7 +124,11 @@ export class FinanceService {
 
   constructor(deps: FinanceDeps) {
     this.repo = deps.repo;
-    this.locations = deps.locations;
+    // Como PurchasingService: el repositorio real también es LocationsStore.
+    this.locations = deps.locations
+      ?? (typeof (deps.repo as Partial<LocationsStore>).listLocations === 'function'
+        ? deps.repo as unknown as LocationsStore
+        : undefined);
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? randomUUID;
     this.timeZone = deps.timeZone ?? 'Europe/Madrid';
@@ -134,12 +139,21 @@ export class FinanceService {
     return new Intl.DateTimeFormat('en-CA', { timeZone: this.timeZone, year: 'numeric', month: '2-digit' }).format(this.now()).slice(0, 7);
   }
 
+  /** Locales para el filtro: un apunte sin local cuenta en el principal. */
+  private async filterLocations(locationId?: string): Promise<LocationRecord[]> {
+    if (!locationId || !this.locations) return [];
+    return this.locations.listLocations();
+  }
+
   async listEntries(filter: FinanceFilter = {}): Promise<ServiceResult<{ entries: FinanceEntryView[]; totals: { count: number; income: string; expenses: string; balance: string } }>> {
     if ((filter.from && !isValidDate(filter.from)) || (filter.to && !isValidDate(filter.to))) return fail(400, 'Las fechas del filtro no son válidas');
     if (filter.kind && filter.kind !== 'income' && filter.kind !== 'expense') return fail(400, 'El tipo no es válido');
     const q = filter.q?.trim().toLowerCase();
+    const locs = await this.filterLocations(filter.locationId);
     const entries = (await this.repo.listFinanceEntries())
-      .filter((e) => !filter.locationId || e.locationId === filter.locationId)
+      .filter((e) => !filter.locationId || (locs.length
+        ? matchesLocationFilter(e.locationId, filter.locationId, locs)
+        : e.locationId === filter.locationId))
       .filter((e) => !filter.kind || e.kind === filter.kind)
       .filter((e) => !filter.category || e.category === filter.category)
       .filter((e) => !filter.from || e.date >= filter.from)
@@ -188,9 +202,14 @@ export class FinanceService {
     const count = opts.months ?? 6;
     if (!Number.isInteger(count) || count < 2 || count > 24) return fail(400, 'El número de meses debe estar entre 2 y 24');
 
-    const [allEntries, allPurchases, suppliers] = await Promise.all([this.repo.listFinanceEntries(), this.repo.listPurchases(), this.repo.listSuppliers()]);
-    const entries = opts.locationId ? allEntries.filter((e) => e.locationId === opts.locationId) : allEntries;
-    const purchases = opts.locationId ? allPurchases.filter((p) => p.locationId === opts.locationId) : allPurchases;
+    const [allEntries, allPurchases, suppliers, locs] = await Promise.all([
+      this.repo.listFinanceEntries(), this.repo.listPurchases(), this.repo.listSuppliers(),
+      this.filterLocations(opts.locationId),
+    ]);
+    const inLoc = (id: string | null | undefined) => !opts.locationId
+      || (locs.length ? matchesLocationFilter(id, opts.locationId, locs) : id === opts.locationId);
+    const entries = allEntries.filter((e) => inLoc(e.locationId));
+    const purchases = allPurchases.filter((p) => inLoc(p.locationId));
     const received = purchases.filter((p) => p.status === 'received').map((p) => ({ p, date: p.date, net: purchaseNet(p) }));
     const amountEntries = entries.map((e) => ({ kind: e.kind, date: e.date, net: Decimal.parse(e.net).round(2) }));
     const months = monthRange(month, count);

@@ -6,8 +6,9 @@ import type { KitchenService } from '../services/kitchenService.ts';
 import type { PurchasingService } from '../services/purchasingService.ts';
 import type { FinanceService } from '../services/financeService.ts';
 import type { AdvisorService } from '../services/advisorService.ts';
-import { REPORT_IDS, type ReportsService } from '../services/reportsService.ts';
+import { REPORT_IDS, reportFilename, type ReportsService } from '../services/reportsService.ts';
 import { reportToCsv } from '../services/reportCsv.ts';
+import { reportToPdf } from '../services/reportPdf.ts';
 import type { ServiceResult } from '../services/result.ts';
 import type { AuthContext, AuthService } from '../services/authService.ts';
 import type { AuditService } from '../services/auditService.ts';
@@ -853,22 +854,28 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       add('GET', `/api/reports/${rid}`, async (c) => {
         const q = c.query;
         const format = q.get('format');
-        if (format && format !== 'json' && format !== 'csv') throw new HttpError(400, 'Formato no válido (json o csv)');
+        if (format && format !== 'json' && format !== 'csv' && format !== 'pdf') throw new HttpError(400, 'Formato no válido (json, csv o pdf)');
         const months = q.get('months');
         const result = await reports.build(rid, {
           ...(q.get('from') ? { from: q.get('from') as string } : {}),
           ...(q.get('to') ? { to: q.get('to') as string } : {}),
           ...(q.get('month') ? { month: q.get('month') as string } : {}),
           ...(months ? { months: Number(months) } : {}),
+          // Sin locationId (o vacío) = todos los locales; con él, solo ese
+          // (el servicio valida que exista en la empresa: 400 si no).
+          ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}),
         });
-        if (!result.ok || format !== 'csv') return sendResult(c.res, result);
+        if (!result.ok || (format !== 'csv' && format !== 'pdf')) return sendResult(c.res, result);
+        const isPdf = format === 'pdf';
+        const data = isPdf ? reportToPdf(result.value) : reportToCsv(result.value);
         c.res.writeHead(200, {
           ...SECURITY_HEADERS,
-          'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="brandium-${rid}-${result.value.generatedAt.slice(0, 10)}.csv"`,
+          'Content-Type': isPdf ? 'application/pdf' : 'text/csv; charset=utf-8',
+          ...(isPdf ? { 'Content-Length': String((data as Buffer).length) } : {}),
+          'Content-Disposition': `attachment; filename="${reportFilename(result.value, isPdf ? 'pdf' : 'csv')}"`,
           'Cache-Control': 'no-store',
         });
-        c.res.end(reportToCsv(result.value));
+        c.res.end(data);
       });
     }
   }

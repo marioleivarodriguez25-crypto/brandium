@@ -2,10 +2,12 @@ import type { Report, ReportId } from '../services/reportsService.ts';
 
 /**
  * Persistencia de informes programados.
- * Implementaciones: PostgreSQL (migración 0010, RLS + FORCE), SQLite (v12,
- * aislamiento por tenant_id en consultas) y memoria (demo). Todas las
- * operaciones usan la empresa activa del contexto validado, nunca un tenant
- * elegido por el cliente.
+ * Implementaciones: PostgreSQL (migraciones 0010 + 0014 local, RLS + FORCE),
+ * SQLite (v12 + v16 local, aislamiento por tenant_id en consultas) y
+ * memoria (demo). Todas las operaciones usan la empresa activa del contexto
+ * validado, nunca un tenant elegido por el cliente. `locationId` null =
+ * todos los locales; con local, FK compuesta (tenant_id, location_id) en
+ * PostgreSQL: nunca el local de otra empresa.
  */
 
 export const SCHEDULE_FREQUENCIES = ['daily', 'weekly', 'monthly'] as const;
@@ -29,6 +31,8 @@ export interface ReportScheduleRecord {
   timeOfDay: string;
   timezone: string;
   recipients: string[];
+  /** Local del informe; null = todos los locales. */
+  locationId: string | null;
   active: boolean;
   lastRunAt: string | null;
   nextRunAt: string | null;
@@ -46,6 +50,10 @@ export interface ReportRunRecord {
   status: RunStatus;
   deliveryStatus: DeliveryStatus;
   recipients: string[];
+  /** Local con el que se generó; null = todos los locales. */
+  locationId: string | null;
+  /** Nombre del local al generar (foto: sobrevive a renombres/desactivación). */
+  locationName: string | null;
   /** Vencimiento que originó la ejecución (idempotencia: un run por vencimiento). */
   scheduledFor: string;
   generatedAt: string;
