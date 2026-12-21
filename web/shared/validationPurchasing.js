@@ -123,7 +123,8 @@ export function validatePurchaseInput(input, ctx = {}) {
     }
     if (Object.keys(errors).length > 0)
         return { ok: false, errors };
-    return { ok: true, value: { supplierId, date, documentNumber, notes, lines } };
+    const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+    return { ok: true, value: { locationId, supplierId, date, documentNumber, notes, lines } };
 }
 /** Clave de idempotencia y opción de recibir al guardar, que acompañan a una compra nueva. */
 export function readPurchaseExtras(input) {
@@ -182,7 +183,8 @@ export function validateMovementInput(input, inventoryUnit) {
     const key = idempotencyKey(input, errors);
     if (Object.keys(errors).length > 0 || !movementUnit)
         return { ok: false, errors };
-    return { ok: true, value: { type: t, quantity, unit: movementUnit, direction, reason, allowNegative, negativeReason, idempotencyKey: key } };
+    const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+    return { ok: true, value: { locationId, type: t, quantity, unit: movementUnit, direction, reason, allowNegative, negativeReason, idempotencyKey: key } };
 }
 export function validateMinStockInput(input, inventoryUnit) {
     const errors = {};

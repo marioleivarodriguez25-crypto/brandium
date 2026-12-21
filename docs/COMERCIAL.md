@@ -13,7 +13,7 @@
 
 - Precios: Esencial **49 €**, Profesional **79 €**, Grupo **99 €/mes sin
   IVA**. Anual = mensual × 12 (588 / 948 / 1.188 €/año sin IVA). Grupo en
-  **lista de espera** hasta que exista multilocal: no se vende hoy.
+  **lista de espera** hasta su activación: no se vende hoy (multilocal ya está implementado).
 - **No se prometen ahorros, aumento de margen ni resultados.** Brandium
   muestra costes y resultados a partir de los datos que introduce el
   establecimiento; decidir precios o carta es del propietario.
@@ -25,8 +25,9 @@
   alertas, Finanzas, dashboard, onboarding, usuarios con roles,
   notificaciones (Profesional/Grupo), 5 informes CSV/PDF y Brandium AI por
   reglas (Profesional/Grupo), centro de cuenta y ayuda.
-- **No disponible, no vender ni prometer con fecha**: importación
-  CSV de ventas, multilocal, OCR de albaranes e informes programados.
+- **No vender ni prometer con fecha**: multilocal/Grupo (implementado,
+  en lista de espera hasta su activación), OCR de albaranes e
+  importación CSV de ventas e informes programados.
   Tampoco integraciones no demostradas (TPV, contabilidad, bancos).
 - No se publican canal de soporte, horario, duración de prueba ni
   condiciones de contratación hasta que existan y estén aprobados
@@ -106,8 +107,8 @@ establecimientos reales. Sin cifras de ahorro.)*
 | Brandium AI | Análisis por reglas sobre tus datos: detecciones y sugerencias de revisión | Profesional y Grupo |
 | Centro de cuenta y ayuda | Cuenta, empresa, facturación, seguridad y guías por módulo | Todos |
 
-No incluidos hoy (no anunciar como disponibles): importación CSV
-de ventas, multilocal, OCR de albaranes, informes programados e
+No anunciar como contratables hoy: multilocal/Grupo (lista de espera),
+importación CSV de ventas, OCR de albaranes, informes programados e
 integraciones con TPV/contabilidad/bancos.
 
 ### 7.4 Beneficios (formulados sin promesas de resultado)
@@ -141,7 +142,7 @@ presentar datos de ejemplo como si fueran de un cliente real.
 | 14–16 | Brandium AI | Una detección por reglas sobre los datos mostrados. «No es un chat: son reglas que revisan tus números y te señalan qué mirar.» |
 | 16–20 | Cierre | Resumen con sus palabras, plan que encaja y siguiente paso: beta/onboarding acompañado o lista de espera si es multilocal. Preguntar qué le falta para decidir. |
 
-Si pide algo no disponible (multilocal, OCR, CSV de ventas,
+Si pide algo no contratable hoy (multilocal/Grupo, OCR, CSV de ventas,
 informes programados, integración TPV): «Hoy no lo hace. Lo apunto como
 petición, pero no te lo prometo ni te doy fecha.» Y se registra como
 feedback (`BETA.md` §5).
@@ -160,10 +161,10 @@ Precios **sin IVA**. Anual = mensual × 12, sin descuento por pago anual.
 | Notificaciones | No | Sí | Sí |
 | 5 informes CSV/PDF | No | Sí | Sí |
 | Brandium AI (por reglas) | No | Sí | Sí |
-| Disponibilidad | [al lanzar] | [al lanzar] | Lista de espera hasta multilocal |
+| Disponibilidad | [al lanzar] | [al lanzar] | Lista de espera hasta su activación |
 
 Notas obligatorias junto a la tabla al publicarla: IVA no incluido; Grupo
-no contratable hasta que exista multilocal; canal y horario de soporte
+no contratable hasta su activación; canal y horario de soporte
 solo cuando existan; duración de la prueba gratuita solo cuando esté
 fijada y operativa.
 
@@ -188,8 +189,8 @@ hace tu contabilidad oficial ni se integra hoy con TPV, contabilidad o
 bancos.
 
 **Tengo varios locales, ¿puedo usarlo?**
-El plan Grupo (hasta 3 locales) está en lista de espera hasta que el
-multilocal exista. Hoy Brandium es para un local por empresa.
+El plan Grupo (hasta 3 locales, con comparativa entre locales) está en
+lista de espera hasta su activación. Hoy no se vende todavía.
 
 **¿Qué es Brandium AI?**
 Un análisis por reglas sobre tus datos: detecta platos sobre objetivo,
@@ -439,8 +440,8 @@ entra y con qué permisos. Los datos de tu negocio están separados de los de
 cualquier otro.»
 
 **«Tengo dos locales.»**
-«El plan Grupo para varios locales está en lista de espera hasta que el
-multilocal exista. Hoy no te lo puedo vender; si quieres, te apunto y te
+«El plan Grupo para varios locales está en lista de espera hasta su
+activación. Hoy no te lo puedo vender; si quieres, te apunto y te
 aviso.»
 
 **«¿La IA decide por mí?»**

@@ -24,6 +24,7 @@ import { SalesService } from '../src/services/salesService.ts';
 import { SmartImportService } from '../src/services/smartImportService.ts';
 import { ScheduledReportsService } from '../src/services/scheduledReportsService.ts';
 import { DepositsService } from '../src/services/depositsService.ts';
+import { LocationsService } from '../src/services/locationsService.ts';
 import { UnconfiguredMailer } from '../src/services/mailer.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
@@ -53,8 +54,8 @@ export const DEMO_ACCOUNTS = [
 
 const repo = new MemoryRepository();
 const kitchen = new KitchenService({ repo });
-const purchasing = new PurchasingService({ repo });
-const finance = new FinanceService({ repo });
+const purchasing = new PurchasingService({ repo, locations: repo });
+const finance = new FinanceService({ repo, locations: repo });
 const reports = new ReportsService({ kitchen, purchasing, finance });
 const advisor = new AdvisorService({ repo, kitchen, purchasing, finance });
 // Demo: hash trivial (scrypt no existe en el navegador). Las contraseñas de la demo son públicas.
@@ -75,20 +76,24 @@ const billing = new BillingService({
 });
 const settings = new SettingsService(repo);
 const audit = new AuditService(repo);
-const deposits = new DepositsService({ store: repo });
+const deposits = new DepositsService({ store: repo, locations: repo });
+const locations = new LocationsService({
+  store: repo, sales: repo, repo, deposits: repo,
+  assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
+});
 const experience = new ExperienceService({ store: repo, settings, kitchen, purchasing, finance, audit, billing, deposits });
 const privacy = new PrivacyService({
-  store: repo, privacy: repo, repo, settings, billing: repo,
+  store: repo, privacy: repo, repo, settings, billing: repo, locations: repo,
   confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
-const sales = new SalesService({ sales: repo, repo, kitchen });
+const sales = new SalesService({ sales: repo, locations: repo, repo, kitchen });
 const smartImport = new SmartImportService({
   repo, store: repo, salesStore: repo, sales, kitchen, purchasing, settings,
 });
 // Demo: sin proveedor de correo real; los informes programados quedan para descargar.
 const scheduledReports = new ScheduledReportsService({ store: repo, reports, mailer: new UnconfiguredMailer({ log: () => {} }) });
-const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports, deposits };
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports, deposits, locations };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };

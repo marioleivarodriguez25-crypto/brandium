@@ -147,9 +147,11 @@ Esquema v3 (migración automática, con copia previa `*.pre-v3-*.bak`). Desde es
 
 Planes aprobados el 15 dic 2026, sin IVA: **Esencial 49 €/mes** (1 local, 2 usuarios), **Profesional 79 €/mes**
 (el plan a empujar; 1 local, 5 usuarios, informes y Brandium AI) y **Grupo 99 €/mes** (hasta 3 locales,
-usuarios ilimitados; en lista de espera hasta que exista multilocal). Multilocal
-y OCR están preparados como entitlements «próximamente», no se anuncian como
-disponibles (las notificaciones existen desde S5 y las fianzas ya están disponibles). Fuente única de precios/límites: `src/shared/billing.ts`.
+usuarios ilimitados; en lista de espera hasta su activación). Multilocal y la
+comparativa entre locales están implementados (ver `docs/MULTILOCAL.md`), pero
+Grupo no se vende hasta activar `BILLING_GRUPO_PURCHASABLE=1`; OCR sigue como
+entitlement «próximamente» (las notificaciones existen desde S5 y las fianzas
+ya están disponibles). Fuente única de precios/límites: `src/shared/billing.ts`.
 
 Stripe Billing con el SDK oficial, **solo modo test** y solo por variables de entorno
 (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_*`): sin claves no se cobra nada y el panel

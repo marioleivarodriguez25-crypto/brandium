@@ -39,5 +39,6 @@ export function validateFinanceEntryInput(input: unknown): Validation<FinanceEnt
   const notes = text(input, 'notes', 'Las observaciones', PURCHASE_LIMITS.notesMax, errors, false);
 
   if (Object.keys(errors).length > 0 || !kind) return { ok: false, errors };
-  return { ok: true, value: { kind, date, category, description, net: Decimal.parse(net).round(2).toString(), vatPct, paymentMethod, notes } };
+  const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+  return { ok: true, value: { locationId, kind, date, category, description, net: Decimal.parse(net).round(2).toString(), vatPct, paymentMethod, notes } };
 }

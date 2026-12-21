@@ -9,6 +9,7 @@ import type { SalesStore } from '../sales/store.ts';
 import type { SmartImportStore } from '../imports/store.ts';
 import type { ScheduledReportsStore } from '../reports/store.ts';
 import type { DepositsStore } from '../deposits/store.ts';
+import type { LocationsStore } from '../locations/store.ts';
 import { SqliteRepository } from './sqlite.ts';
 import { applyPendingRestore } from './restore.ts';
 import { BackupService, ManagedBackupService, type BackupPort } from '../services/backupService.ts';
@@ -39,6 +40,8 @@ export interface DataLayer {
   scheduledReports: ScheduledReportsStore;
   /** Persistencia de fianzas: depósitos por empresa. */
   deposits: DepositsStore;
+  /** Persistencia de locales (multilocal). */
+  locations: LocationsStore;
   backup: BackupPort;
   /** Descripción sin credenciales, para el arranque. */
   describe: string;
@@ -70,7 +73,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     const restoredFrom = applyPendingRestore(dbPath);
     const repo = new SqliteRepository(dbPath);
     return {
-      driver, repo, store: repo, billing: repo, privacy: repo, beta: repo, sales: repo, smartImport: repo, scheduledReports: repo, deposits: repo, backup: new BackupService({ store: repo, dbPath }), describe: `SQLite ${dbPath}`,
+      driver, repo, store: repo, billing: repo, privacy: repo, beta: repo, sales: repo, smartImport: repo, scheduledReports: repo, deposits: repo, locations: repo, backup: new BackupService({ store: repo, dbPath }), describe: `SQLite ${dbPath}`,
       notice: restoredFrom ? `Copia de seguridad restaurada. La base anterior se guardó en ${restoredFrom}` : undefined,
       close: async () => { repo.close(); },
       ping: async () => (await repo.countUsers()) >= 0,
@@ -99,7 +102,7 @@ export async function openDataLayer(env: Record<string, string | undefined>, def
     const repo = new PostgresRepository(pool);
     repo.setSchemaVersion(st.current);
     return {
-      driver, repo, store: repo, billing: repo, privacy: repo, beta: repo, sales: repo, smartImport: repo, scheduledReports: repo, deposits: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
+      driver, repo, store: repo, billing: repo, privacy: repo, beta: repo, sales: repo, smartImport: repo, scheduledReports: repo, deposits: repo, locations: repo, backup: new ManagedBackupService(repo), describe: `PostgreSQL ${redactConnection(cfg)}`,
       ...(notice ? { notice } : {}), close: () => repo.close(),
       ping: async () => (await repo.countUsers()) >= 0,
     };

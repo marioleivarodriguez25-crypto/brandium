@@ -6,7 +6,7 @@
 
 ## 1. Contexto y alcance
 
-Brandium es un SaaS financiero para hostelería (Kitchen/Food Cost, proveedores, compras, inventario, finanzas, informes y Brandium AI basada en reglas). Planes aprobados: Esencial 49 €/mes, Profesional 79 €/mes y Grupo 99 €/mes, sin IVA; anual = mensual × 12 (588/948/1.188 €/año sin IVA); Grupo en lista de espera porque multilocal aún no existe.
+Brandium es un SaaS financiero para hostelería (Kitchen/Food Cost, proveedores, compras, inventario, finanzas, informes y Brandium AI basada en reglas). Planes aprobados: Esencial 49 €/mes, Profesional 79 €/mes y Grupo 99 €/mes, sin IVA; anual = mensual × 12 (588/948/1.188 €/año sin IVA); Grupo en lista de espera hasta su activación (multilocal implementado, ver MULTILOCAL.md).
 
 Estado técnico relevante:
 

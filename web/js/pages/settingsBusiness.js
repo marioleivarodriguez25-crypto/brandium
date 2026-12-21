@@ -29,7 +29,7 @@ export function mount(container) {
       currency: field({ label: 'Moneda', control: select(withCurrent(CURRENCIES, s.currency), s.currency || 'EUR') }),
       timezone: field({ label: 'Zona horaria', hint: 'Para fechas y cierres de mes correctos.', control: select(withCurrent(TIMEZONES, s.timezone), s.timezone || 'Europe/Madrid') }),
       employeesCount: field({ label: 'Número de empleados', hint: 'Aproximado; ayuda a interpretar los costes de personal.', control: textInput(s.employeesCount ?? '', { inputmode: 'numeric' }) }),
-      locationsCount: field({ label: 'Número de establecimientos', hint: 'Informativo por ahora: Brandium trabaja con la empresa activa que elijas.', control: textInput(s.locationsCount ?? '1', { inputmode: 'numeric' }) }),
+      locationsCount: field({ label: 'Número de establecimientos', hint: 'Informativo: los locales reales se gestionan en Configuración → Locales.', control: textInput(s.locationsCount ?? '1', { inputmode: 'numeric' }) }),
       serviceType: field({ label: 'Tipo de servicio principal', control: select(SERVICE_TYPES, s.serviceType ?? '') }),
       fiscalRegime: field({ label: 'Régimen fiscal', control: select(FISCAL_REGIMES, s.fiscalRegime ?? '') }),
       costPreferences: field({ label: 'Indicador prioritario', hint: 'Lo que quieres vigilar sobre todo; el resto sigue en Dashboard e Informes.', control: select(COST_PREFERENCES, s.costPreferences ?? '') }),

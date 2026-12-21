@@ -2,9 +2,11 @@ import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Repository } from '../../src/data/repository.ts';
 import type { AccountsStore } from '../../src/data/accountsStore.ts';
+import type { LocationsStore } from '../../src/locations/store.ts';
+import { DEFAULT_TENANT_ID } from '../../src/shared/tenancy.ts';
 import * as f from './fixtures.ts';
 
-export type Store = Repository & AccountsStore;
+export type Store = Repository & AccountsStore & LocationsStore;
 export interface Harness {
   repo: Store;
   /** Cierra y vuelve a abrir contra los mismos datos. Solo si el almacenamiento es duradero. */
@@ -35,6 +37,11 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
     let r: Store;
     before(async () => { h = await open(); r = h.repo; });
     after(async () => { await h.cleanup(); });
+    const primaryId = async (): Promise<string> => {
+      const primary = (await r.listLocations()).find((l) => l.isPrimary);
+      assert.ok(primary, 'toda empresa tiene local principal');
+      return primary.id;
+    };
 
     test('ingredientes: CRUD, orden alfabético sin distinguir mayúsculas y ausentes', async () => {
       const a = f.ingredient({ name: 'zanahoria x1' });
@@ -131,7 +138,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       assert.equal(await r.setIngredientStock(i.id, '1000', '2026-03-02T00:00:00.000Z'), true);
       assert.equal((await r.getIngredient(i.id))!.stockBase, '1000');
       assert.equal(await r.setIngredientStock(f.uuid(), '1', '2026-03-02T00:00:00.000Z'), false);
-      const m1 = f.movement(i.id, { idempotencyKey: 'k-contract-1', createdAt: '2026-03-02T10:00:00.000Z' });
+      const m1 = f.movement(i.id, { idempotencyKey: 'k-contract-1', locationId: await primaryId(), createdAt: '2026-03-02T10:00:00.000Z' });
       const m2 = f.movement(i.id, { type: 'waste', quantityBase: '-200', quantity: '200', unit: 'g', stockBeforeBase: '1000', stockAfterBase: '800',
         reason: 'caducado', actor: 'ana', createdAt: '2026-03-02T10:00:00.000Z' });
       await r.addMovement(m1); await r.addMovement(m2);
@@ -149,7 +156,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
     test('compras: líneas, estados, claves únicas y documento duplicado (ignora anuladas)', async () => {
       const s = f.supplier(); const i = f.ingredient();
       await r.createSupplier(s); await r.createIngredient(i);
-      const p = f.purchase(s.id, i.id, { documentNumber: 'FAC-001', idempotencyKey: 'pk-1' });
+      const p = f.purchase(s.id, i.id, { documentNumber: 'FAC-001', idempotencyKey: 'pk-1', locationId: await primaryId() });
       await r.createPurchase(p);
       assert.deepEqual(await r.getPurchase(p.id), p);
       assert.equal((await r.findPurchaseByKey('pk-1'))!.id, p.id);
@@ -189,7 +196,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
     });
 
     test('finanzas: CRUD, orden por fecha descendente y restricciones', async () => {
-      const a = f.finance({ date: '2024-05-01' }); const b = f.finance({ date: '2024-06-01', kind: 'income', paymentMethod: null, net: '0.01' });
+      const a = f.finance({ date: '2024-05-01' }); const b = f.finance({ date: '2024-06-01', kind: 'income', paymentMethod: null, net: '0.01', locationId: await primaryId() });
       await r.createFinanceEntry(a); await r.createFinanceEntry(b);
       assert.deepEqual(await r.getFinanceEntry(b.id), b);
       const ids = (await r.listFinanceEntries()).map((x) => x.id).filter((id) => id === a.id || id === b.id);
@@ -202,6 +209,22 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       if (caps.dbChecks) await rejects(r.createFinanceEntry(f.finance({ vatPct: '7' })), /CHECK|constraint/i);
       assert.equal(await r.deleteFinanceEntry(a.id), true);
       assert.equal(await r.deleteFinanceEntry(a.id), false);
+    });
+
+    test('locales: principal automático, alta, edición y único principal', async () => {
+      const primary = (await r.listLocations()).find((l) => l.isPrimary)!;
+      assert.equal(primary.active, true);
+      const second = {
+        id: f.uuid(), tenantId: DEFAULT_TENANT_ID, name: `Local ${f.uuid().slice(0, 6)}`,
+        address: null, isPrimary: false, active: true,
+        createdAt: '2026-03-01T10:00:00.000Z', updatedAt: '2026-03-01T10:00:00.000Z',
+      };
+      await r.createLocation(second);
+      assert.deepEqual(await r.getLocation(second.id), second);
+      assert.equal(await r.updateLocation({ ...second, name: 'Renombrado' }), true);
+      assert.equal((await r.getLocation(second.id))!.name, 'Renombrado');
+      await rejects(r.createLocation({ ...second, id: f.uuid(), isPrimary: true }), /UNIQUE|unique|constraint/i);
+      assert.equal(await r.getLocation(f.uuid()), null);
     });
 
     test('datos de demostración: detectar y borrar conservando lo que tiene historia', async () => {

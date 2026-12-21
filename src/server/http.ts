@@ -21,6 +21,7 @@ import type { SalesService } from '../services/salesService.ts';
 import type { SmartImportService } from '../services/smartImportService.ts';
 import type { ScheduledReportsService } from '../services/scheduledReportsService.ts';
 import type { DepositsService } from '../services/depositsService.ts';
+import type { LocationsService } from '../services/locationsService.ts';
 import { isSmartImportKind } from '../imports/definitions.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
@@ -52,6 +53,8 @@ export interface AdminServices {
   scheduledReports?: ScheduledReportsService;
   /** Fianzas: depósitos inmovilizados por empresa. */
   deposits?: DepositsService;
+  /** Locales (multilocal): CRUD y comparativa por periodo. */
+  locations?: LocationsService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -535,6 +538,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         ...(c.query.get('from') ? { from: c.query.get('from') as string } : {}),
         ...(c.query.get('to') ? { to: c.query.get('to') as string } : {}),
         ...(c.query.get('groupBy') ? { groupBy: c.query.get('groupBy') as string } : {}),
+        ...(c.query.get('locationId') ? { locationId: c.query.get('locationId') as string } : {}),
       });
       add('GET', '/api/sales', async (c) => {
         const q = c.query;
@@ -548,6 +552,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
           ...(q.get('to') ? { to: q.get('to') as string } : {}),
           ...(q.get('recipeId') ? { recipeId: q.get('recipeId') as string } : {}),
           ...(q.get('pending') === 'true' || q.get('pending') === '1' ? { pending: true } : {}),
+          ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}),
           ...(q.get('kind') ? { kind: q.get('kind') as string } : {}),
           ...(q.get('source') ? { source: q.get('source') as string } : {}),
           ...(q.get('q') ? { q: q.get('q') as string } : {}),
@@ -710,7 +715,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     if (admin.deposits) {
       const deposits = admin.deposits;
       const dctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
-      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview()));
+      add('GET', '/api/deposits', async (c) => json(c, 200, await deposits.overview(c.query.get('locationId') ?? undefined)));
       add('POST', '/api/deposits', async (c) =>
         sendResult(c.res, await deposits.create(dctx(c), await readJson(c.req)), 201));
       add('PUT', '/api/deposits/:id', async (c) =>
@@ -721,6 +726,24 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         sendResult(c.res, await deposits.reopen(dctx(c), c.id)));
       add('DELETE', '/api/deposits/:id', async (c) =>
         sendResult(c.res, await deposits.remove(dctx(c), c.id), 204));
+    }
+
+    // Locales (multilocal): lista, alta/edición (owner/admin) y comparativa.
+    if (admin.locations) {
+      const locations = admin.locations;
+      const lctx = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/locations', async (c) => sendResult(c.res, await locations.list(lctx(c))));
+      add('POST', '/api/locations', async (c) =>
+        sendResult(c.res, await locations.create(lctx(c), await readJson(c.req)), 201));
+      add('GET', '/api/locations/comparison', async (c) =>
+        sendResult(c.res, await locations.comparison(lctx(c), {
+          ...(c.query.get('from') ? { from: c.query.get('from') as string } : {}),
+          ...(c.query.get('to') ? { to: c.query.get('to') as string } : {}),
+        })));
+      add('PATCH', '/api/locations/:id', async (c) =>
+        sendResult(c.res, await locations.update(lctx(c), c.id, await readJson(c.req))));
+      add('PUT', '/api/locations/:id', async (c) =>
+        sendResult(c.res, await locations.update(lctx(c), c.id, await readJson(c.req))));
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;
@@ -794,7 +817,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     add('GET', '/api/finance/summary', async (c) => {
       const q = c.query;
       const months = q.get('months');
-      sendResult(c.res, await finance.summary({ ...(q.get('month') ? { month: q.get('month') as string } : {}), ...(months ? { months: Number(months) } : {}) }));
+      sendResult(c.res, await finance.summary({ ...(q.get('month') ? { month: q.get('month') as string } : {}), ...(months ? { months: Number(months) } : {}), ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}) }));
     });
     add('GET', '/api/finance/entries', async (c) => {
       const q = c.query;
@@ -803,6 +826,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       sendResult(
         c.res,
         await finance.listEntries({
+          ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}),
           ...(kind ? { kind: kind as 'income' | 'expense' } : {}),
           ...(q.get('category') ? { category: q.get('category') as string } : {}),
           ...(q.get('from') ? { from: q.get('from') as string } : {}),
@@ -850,8 +874,8 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
   }
 
   add('GET', '/api/inventory', async (c) => json(c, 200, await purchasing.inventory()));
-  add('GET', '/api/inventory/movements', async (c) => json(c, 200, await purchasing.recentMovements()));
-  add('GET', '/api/ingredients/:id/movements', async (c) => sendResult(c.res, await purchasing.listMovements(c.id)));
+  add('GET', '/api/inventory/movements', async (c) => json(c, 200, await purchasing.recentMovements(50, c.query.get('locationId') ?? undefined)));
+  add('GET', '/api/ingredients/:id/movements', async (c) => sendResult(c.res, await purchasing.listMovements(c.id, 200, c.query.get('locationId') ?? undefined)));
   add('POST', '/api/ingredients/:id/movements', async (c) => {
     const result = await purchasing.registerMovement(c.id, await readJson(c.req));
     sendResult(c.res, result, result.ok && result.value.duplicate ? 200 : 201);
@@ -875,6 +899,7 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
     sendResult(
       c.res,
       await purchasing.listPurchases({
+        ...(q.get('locationId') ? { locationId: q.get('locationId') as string } : {}),
         ...(supplierId ? { supplierId } : {}),
         ...(status ? { status: status as 'pending' | 'received' | 'voided' } : {}),
         ...(q.get('from') ? { from: q.get('from') as string } : {}),

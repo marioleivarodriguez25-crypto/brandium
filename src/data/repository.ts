@@ -52,7 +52,7 @@ export interface Repository {
   // ───── Movimientos de inventario (libro inmutable: solo se añaden) ─────
   addMovement(movement: InventoryMovement): Promise<void>;
   /** Más recientes primero. */
-  listMovements(filter?: { ingredientId?: string; purchaseId?: string; limit?: number }): Promise<InventoryMovement[]>;
+  listMovements(filter?: { ingredientId?: string; purchaseId?: string; locationId?: string; limit?: number }): Promise<InventoryMovement[]>;
   findMovementByKey(key: string): Promise<InventoryMovement | null>;
 
   // ───── Compras ─────

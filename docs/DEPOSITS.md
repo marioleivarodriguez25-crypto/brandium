@@ -50,7 +50,7 @@ duplicados (`dedupeKey` por fianza y fecha de vencimiento). Enlazan a
 ## Persistencia
 
 - PostgreSQL: migración `0011_deposits.sql` (`tenant_id` + RLS + FORCE).
-- SQLite: esquema v13 (aislamiento por `tenant_id` en consultas).
+- SQLite: esquema v14 (aislamiento por `tenant_id` en consultas; v14 añade multilocal).
 - Demo: memoria por empresa, datos solo en la pestaña.
 
 API: `GET/POST /api/deposits`, `PUT/DELETE /api/deposits/:id`,

@@ -135,7 +135,8 @@ export function validatePurchaseInput(input: unknown, ctx: PurchaseValidationCon
   }
 
   if (Object.keys(errors).length > 0) return { ok: false, errors };
-  return { ok: true, value: { supplierId, date, documentNumber, notes, lines } };
+  const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+  return { ok: true, value: { locationId, supplierId, date, documentNumber, notes, lines } };
 }
 
 /** Clave de idempotencia y opción de recibir al guardar, que acompañan a una compra nueva. */
@@ -151,6 +152,7 @@ export function readPurchaseExtras(input: unknown): Validation<{ idempotencyKey:
 // ───────────────────────── Movimientos ─────────────────────────
 
 export interface MovementRequest {
+  locationId?: string | null;
   type: MovementInputType;
   /** Siempre positiva. En `correction` es el recuento real. */
   quantity: string;
@@ -207,7 +209,8 @@ export function validateMovementInput(input: unknown, inventoryUnit?: UnitCode):
   const key = idempotencyKey(input, errors);
 
   if (Object.keys(errors).length > 0 || !movementUnit) return { ok: false, errors };
-  return { ok: true, value: { type: t, quantity, unit: movementUnit, direction, reason, allowNegative, negativeReason, idempotencyKey: key } };
+  const locationId = typeof input.locationId === 'string' && input.locationId !== '' ? input.locationId : null;
+  return { ok: true, value: { locationId, type: t, quantity, unit: movementUnit, direction, reason, allowNegative, negativeReason, idempotencyKey: key } };
 }
 
 export function validateMinStockInput(input: unknown, inventoryUnit?: UnitCode): Validation<{ minStock: string; unit: UnitCode }> {

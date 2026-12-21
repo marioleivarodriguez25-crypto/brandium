@@ -237,7 +237,7 @@ export function mount(container) {
       h('div', { class: 'plan-grid' }, ov.plans.map((p) => planCard(ov, p))),
       h('p', { class: 'muted small' },
         'Precios sin IVA. Las funcionalidades marcadas «Próximamente» están incluidas en el plan pero aún no están disponibles; '
-        + 'el plan Grupo está en lista de espera hasta que exista multilocal.'),
+        + 'el plan Grupo (multilocal, hasta 3 locales) está en lista de espera hasta su activación.'),
       h('section', { class: 'card-pad stack' },
         h('h3', null, 'Facturas'),
         invoices.length

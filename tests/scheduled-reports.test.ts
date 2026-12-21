@@ -35,7 +35,7 @@ function setup(mailer?: MailProvider) {
 }
 
 test('entitlement: informes programados disponibles en Profesional y Grupo, no en Esencial', () => {
-  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(SCHEMA_VERSION, 14);
   assert.deepEqual(
     [PLANS.esencial.entitlements.scheduledReports, PLANS.profesional.entitlements.scheduledReports, PLANS.grupo.entitlements.scheduledReports]
       .map((e) => [e.included, e.available]),

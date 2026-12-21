@@ -9,11 +9,10 @@
  * servidor (ver src/billing/config.ts y docs/BILLING.md). El frontend solo envía el
  * identificador del plan; el importe que se cobra lo fija Stripe con su Price.
  *
- * Funcionalidades que aún no existen (multilocal, OCR,
- * comparativa entre locales) figuran
- * como entitlements con `available: false`: la UI las marca «Próximamente» y nunca
- * las anuncia como disponibles hoy. Grupo queda en lista de espera (no comprable)
- * hasta que exista multilocal; se activa con BILLING_GRUPO_PURCHASABLE=1.
+ * Multilocal y comparativa entre locales ya existen (incluidos solo en
+ * Grupo). OCR sigue sin existir: figura con `available: false` y la UI lo
+ * marca «Próximamente». Grupo sigue no comprable por defecto (lista de
+ * espera): activarlo es decisión de Mario con BILLING_GRUPO_PURCHASABLE=1.
  *
  * Añadir un plan futuro = añadir una entrada aquí + sus Price IDs por entorno.
  * Ningún otro sitio debe hardcodear precios ni límites.
@@ -38,8 +37,8 @@ export const ENTITLEMENT_KEYS = [
     'deposits', // fianzas: depósitos inmovilizados con avisos de vencimiento (Profesional y Grupo)
     'salesCsvImport', // Brandium Sales: ventas e importación CSV/Excel
     'smartImport', // Importación Inteligente: Excel/CSV por tipo y asistente inicial
-    'multiLocation', // varios locales (aún no existe)
-    'locationComparison', // comparativa entre locales (aún no existe)
+    'multiLocation', // varios locales por empresa (solo Grupo)
+    'locationComparison', // comparativa entre locales (solo Grupo)
     'ocr', // OCR de albaranes/facturas (aún no existe)
     'scheduledReports', // informes programados CSV/PDF con historial (Profesional y Grupo)
     'prioritySupport', // soporte prioritario
@@ -67,8 +66,8 @@ export const PLANS = {
             deposits: ent('Fianzas', false, true),
             salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', false, true),
             smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
-            multiLocation: ent('Varios locales', false, false),
-            locationComparison: ent('Comparativa entre locales', false, false),
+            multiLocation: ent('Varios locales', false, true),
+            locationComparison: ent('Comparativa entre locales', false, true),
             ocr: ent('OCR de albaranes y facturas', false, false),
             scheduledReports: ent('Informes programados', false, true),
             prioritySupport: ent('Soporte prioritario', false),
@@ -95,8 +94,8 @@ export const PLANS = {
             deposits: ent('Fianzas', true, true),
             salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
             smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
-            multiLocation: ent('Varios locales', false, false),
-            locationComparison: ent('Comparativa entre locales', false, false),
+            multiLocation: ent('Varios locales', false, true),
+            locationComparison: ent('Comparativa entre locales', false, true),
             ocr: ent('OCR de albaranes y facturas', false, false),
             scheduledReports: ent('Informes programados', true, true),
             prioritySupport: ent('Soporte prioritario', false),
@@ -109,7 +108,8 @@ export const PLANS = {
         monthlyPriceCents: 9900,
         currency: 'eur',
         highlighted: false,
-        // Multilocal aún no existe: Grupo se anuncia como lista de espera, no se vende.
+        // Multilocal ya existe, pero Grupo no se vende por defecto: activarlo
+        // (BILLING_GRUPO_PURCHASABLE=1) es decisión de Mario.
         purchasable: false,
         limits: { maxLocations: 3, maxUsers: null },
         support: 'Soporte prioritario',
@@ -124,8 +124,8 @@ export const PLANS = {
             deposits: ent('Fianzas', true, true),
             salesCsvImport: ent('Brandium Sales: ventas e importación CSV/Excel', true, true),
             smartImport: ent('Importación Inteligente desde Excel/CSV', true, true),
-            multiLocation: ent('Hasta 3 locales', true, false),
-            locationComparison: ent('Comparativa entre locales', true, false),
+            multiLocation: ent('Hasta 3 locales', true, true),
+            locationComparison: ent('Comparativa entre locales', true, true),
             ocr: ent('OCR de albaranes y facturas', true, false),
             scheduledReports: ent('Informes programados', true, true),
             prioritySupport: ent('Soporte prioritario', true),

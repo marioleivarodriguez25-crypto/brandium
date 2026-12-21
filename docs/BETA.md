@@ -610,7 +610,7 @@ Playbook mínimo:
 | Registro comercial y de feedback | Preparado (este documento) | Falta crear el sitio privado y usarlo (§2.3) |
 | Material comercial y guiones | Preparado | [`COMERCIAL.md`](COMERCIAL.md); prohibido enviar hasta autorización |
 | Contacto con locales | **No autorizado aún** | Instrucción de Mario: no contactar hasta app terminada |
-| Grupo / multilocal | Lista de espera | No vender hasta que exista multilocal |
+| Grupo / multilocal | Lista de espera | Multilocal implementado; no vender hasta activar BILLING_GRUPO_PURCHASABLE=1 (decisión de Mario) |
 | Fianzas, CSV de ventas, OCR, informes programados | No disponibles | No vender ni prometer con fecha |
 
 ### 11.2 Orden mínimo para desbloquear la beta
