@@ -8,7 +8,7 @@ import type {
 import type { UnitCode } from '../shared/engine/units.ts';
 import type { Repository } from './repository.ts';
 import type { AccountsStore } from './accountsStore.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, SessionRecord, UserRecord, Role } from '../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, SessionRecord, TwoFactorRecord, UserRecord, Role } from '../shared/accounts.ts';
 import { DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, type Invitation, type Membership, type MembershipView, type Tenant, type TenantRole } from '../shared/tenancy.ts';
 import { currentTenantId } from '../tenancy/context.ts';
 import type {
@@ -38,7 +38,7 @@ import { Decimal } from '../shared/engine/decimal.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -751,6 +751,33 @@ CREATE TABLE IF NOT EXISTS ingredient_location_stock (
 CREATE INDEX IF NOT EXISTS idx_ingredient_location_stock_tenant_location
   ON ingredient_location_stock(tenant_id, location_id);
 `;
+
+/** Migración v18 (2FA TOTP): verificación en dos pasos por usuario.
+ *  Identidad global (sin tenant_id), como users/sessions/auth_tokens: el login
+ *  ocurre antes de elegir empresa. El secreto solo vive CIFRADO
+ *  (AES-256-GCM, clave en el entorno; src/services/totp.ts) y los códigos de
+ *  recuperación solo hasheados (SHA-256). En PostgreSQL manda 0016. */
+const MIGRATION_V18_TABLES = `
+CREATE TABLE IF NOT EXISTS user_two_factor (
+  user_id           TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  secret_ciphertext TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('pending','enabled')),
+  last_used_counter INTEGER,
+  pending_expires_at TEXT,
+  created_at        TEXT NOT NULL,
+  confirmed_at      TEXT,
+  updated_at        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_recovery_codes (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash  TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  used_at    TEXT,
+  UNIQUE (user_id, code_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON user_recovery_codes(user_id);
+`;
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -1044,6 +1071,18 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       try {
         this.migrateV17();
         this.db.exec('PRAGMA user_version = 17');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (version < 18) {
+      if (version >= 1) this.backupBeforeMigration(path, 18);
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(MIGRATION_V18_TABLES);
+        this.db.exec('PRAGMA user_version = 18');
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -1408,6 +1447,87 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async clearAuthEvents(keyHash: string): Promise<void> {
     this.db.prepare('DELETE FROM auth_events WHERE key = ?').run(keyHash);
+  }
+
+  // ───── Verificación en dos pasos TOTP (identidad global; secreto cifrado,
+  // códigos de recuperación hasheados: aquí nunca llega nada en claro) ─────
+  async getTwoFactor(userId: string): Promise<TwoFactorRecord | null> {
+    const r = this.db.prepare('SELECT * FROM user_two_factor WHERE user_id = ?').get(userId) as Row | undefined;
+    return r ? {
+      userId: r.user_id as string, secretCiphertext: r.secret_ciphertext as string,
+      status: r.status as TwoFactorRecord['status'],
+      lastUsedCounter: (r.last_used_counter as number | null) ?? null,
+      pendingExpiresAt: (r.pending_expires_at as string | null) ?? null,
+      createdAt: r.created_at as string,
+      confirmedAt: (r.confirmed_at as string | null) ?? null,
+      updatedAt: r.updated_at as string,
+    } : null;
+  }
+  private upsertTwoFactor(r: TwoFactorRecord): void {
+    this.db.prepare(
+      `INSERT INTO user_two_factor (user_id, secret_ciphertext, status, last_used_counter, pending_expires_at, created_at, confirmed_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(user_id) DO UPDATE SET secret_ciphertext=excluded.secret_ciphertext, status=excluded.status,
+         last_used_counter=excluded.last_used_counter, pending_expires_at=excluded.pending_expires_at,
+         created_at=excluded.created_at, confirmed_at=excluded.confirmed_at, updated_at=excluded.updated_at`,
+    ).run(r.userId, r.secretCiphertext, r.status, r.lastUsedCounter, r.pendingExpiresAt, r.createdAt, r.confirmedAt, r.updatedAt);
+  }
+  private insertRecoveryCodes(codes: RecoveryCodeRecord[]): void {
+    const stmt = this.db.prepare('INSERT INTO user_recovery_codes (id, user_id, code_hash, created_at, used_at) VALUES (?,?,?,?,?)');
+    for (const c of codes) stmt.run(c.id, c.userId, c.codeHash, c.createdAt, c.usedAt);
+  }
+  async savePendingTwoFactor(record: TwoFactorRecord): Promise<void> {
+    this.upsertTwoFactor(record);
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.upsertTwoFactor(record);
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(record.userId);
+      this.insertRecoveryCodes(recoveryCodes);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async disableTwoFactor(userId: string): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM user_two_factor WHERE user_id = ?').run(userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
+      this.insertRecoveryCodes(recoveryCodes);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string): Promise<boolean> {
+    return Number(this.db.prepare(
+      'UPDATE user_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL',
+    ).run(usedAt, userId, codeHash).changes) > 0;
+  }
+  async countUnusedRecoveryCodes(userId: string): Promise<number> {
+    return Number((this.db.prepare(
+      'SELECT COUNT(*) AS n FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL',
+    ).get(userId) as Row).n);
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string): Promise<boolean> {
+    return Number(this.db.prepare(
+      `UPDATE user_two_factor SET last_used_counter = ?, updated_at = ?
+        WHERE user_id = ? AND status = 'enabled' AND (last_used_counter IS NULL OR last_used_counter < ?)`,
+    ).run(counter, updatedAt, userId, counter).changes) > 0;
   }
 
   // ───── Notificaciones persistentes (S5) ─────

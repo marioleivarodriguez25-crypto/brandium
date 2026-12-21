@@ -95,6 +95,162 @@ export function mount(container) {
     }
   });
 
+
+  // ───── Verificación en dos pasos (2FA TOTP) ─────
+  // El secreto y los códigos de recuperación se muestran una sola vez y no se
+  // guardan en el navegador: viven en el DOM hasta confirmar o cancelar.
+  const twoFactorBox = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Cargando verificación en dos pasos…'));
+  const codeInput = () => textInput('', { autocomplete: 'one-time-code', maxlength: '32' });
+  const showRecoveryCodes = (codes, doneLabel) => {
+    const done = h('button', { class: 'btn btn-primary', type: 'button' }, doneLabel);
+    done.addEventListener('click', loadTwoFactor);
+    twoFactorBox.replaceChildren(
+      h('div', { class: 'notice warn' },
+        h('strong', null, 'Guarda estos códigos de recuperación ahora.'),
+        ' Se muestran una sola vez. Cada uno vale para entrar una vez si pierdes tu aplicación de autenticación. '
+        + 'Guárdalos en un sitio seguro, fuera de Brandium.'),
+      h('div', { class: 'notice', style: 'font-family:monospace; font-size:15px; line-height:1.9' },
+        ...codes.map((c) => h('div', null, c))),
+      h('div', null, done));
+  };
+  async function loadTwoFactor() {
+    let st;
+    try {
+      st = await api.twoFactorStatus();
+    } catch {
+      twoFactorBox.replaceChildren(h('p', { class: 'muted' }, 'No se pudo cargar el estado de la verificación en dos pasos.'));
+      return;
+    }
+    if (!st.configured && !st.enabled) {
+      twoFactorBox.replaceChildren(h('p', { class: 'muted' },
+        'La verificación en dos pasos no está configurada en este servidor todavía. '
+        + 'Quien lo administra debe definir la clave de cifrado (BRANDIUM_2FA_ENCRYPTION_KEY) para poder activarla.'));
+      return;
+    }
+    if (!st.enabled) {
+      const f2 = { currentPassword: field({ label: 'Contraseña actual', control: pw('current-password') }) };
+      const btn2 = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Activar verificación en dos pasos');
+      const form2 = h('form', { novalidate: true, class: 'stack', style: 'max-width:460px' },
+        h('p', { class: 'muted' },
+          'Además de tu contraseña, al entrar se pedirá un código de tu aplicación de autenticación '
+          + '(Google Authenticator, 1Password, etc.). Es voluntario y solo afecta a tu cuenta.'),
+        st.pending ? h('div', { class: 'notice warn' },
+          'Tienes una activación empezada sin confirmar. Al empezar de nuevo, la clave anterior dejará de valer.') : null,
+        f2.currentPassword.el, h('div', null, btn2));
+      form2.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        btn2.disabled = true;
+        try {
+          const setup = await api.twoFactorSetup({ currentPassword: f2.currentPassword.control.value });
+          showTwoFactorConfirm(setup);
+        } catch (err) {
+          if (!(err instanceof ApiError)) throw err;
+          if (!applyErrors(f2, err.fields)) toast(err.message, 'error');
+          btn2.disabled = false;
+        }
+      });
+      twoFactorBox.replaceChildren(form2);
+      return;
+    }
+    // Activado: estado, regenerar códigos y desactivar (contraseña + código).
+    const regenF = {
+      currentPassword: field({ label: 'Contraseña actual', control: pw('current-password') }),
+      code: field({ label: 'Código de verificación o de recuperación', control: codeInput() }),
+    };
+    const regenBtn = h('button', { class: 'btn', type: 'submit' }, 'Generar códigos de recuperación nuevos');
+    const regenForm = h('form', { novalidate: true, class: 'stack', style: 'max-width:460px' },
+      h('p', { class: 'muted' },
+        `Verificación en dos pasos activada${st.confirmedAt ? ` desde el ${fmtDate(st.confirmedAt)}` : ''}. `
+        + `Te quedan ${st.recoveryCodesRemaining} código${st.recoveryCodesRemaining === 1 ? '' : 's'} de recuperación sin usar. `
+        + 'Generar unos nuevos invalida todos los anteriores.'),
+      regenF.currentPassword.el, regenF.code.el, h('div', null, regenBtn));
+    regenForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      regenBtn.disabled = true;
+      try {
+        const res = await api.twoFactorRecoveryCodes({
+          currentPassword: regenF.currentPassword.control.value, code: regenF.code.control.value.trim(),
+        });
+        showRecoveryCodes(res.recoveryCodes, 'He guardado los códigos');
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        if (!applyErrors(regenF, err.fields)) toast(err.message, 'error');
+        regenBtn.disabled = false;
+      }
+    });
+    const disableF = {
+      currentPassword: field({ label: 'Contraseña actual', control: pw('current-password') }),
+      code: field({ label: 'Código de verificación o de recuperación', control: codeInput() }),
+    };
+    const disableBtn = h('button', { class: 'btn btn-danger', type: 'submit' }, 'Desactivar verificación en dos pasos');
+    const disableForm = h('form', { novalidate: true, class: 'stack', style: 'max-width:460px' },
+      disableF.currentPassword.el, disableF.code.el, h('div', null, disableBtn));
+    disableForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!(await confirmDialog({
+        title: 'Desactivar verificación en dos pasos',
+        message: 'Tu cuenta quedará protegida solo con la contraseña y los códigos de recuperación dejarán de valer. '
+          + 'Se cerrarán tus sesiones en otros dispositivos.',
+        confirmLabel: 'Sí, desactivar',
+        danger: true,
+      }))) return;
+      disableBtn.disabled = true;
+      try {
+        await api.twoFactorDisable({
+          currentPassword: disableF.currentPassword.control.value, code: disableF.code.control.value.trim(),
+        });
+        toast('Verificación en dos pasos desactivada');
+        loadSessions();
+        loadTwoFactor();
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        if (!applyErrors(disableF, err.fields)) toast(err.message, 'error');
+        disableBtn.disabled = false;
+      }
+    });
+    twoFactorBox.replaceChildren(regenForm, disableForm);
+  }
+  function showTwoFactorConfirm(setup) {
+    const f3 = {
+      code: field({
+        label: 'Código de 6 dígitos de tu aplicación',
+        hint: 'Para confirmar que la aplicación quedó bien configurada. Este código no valdrá para entrar: espera al siguiente.',
+        control: codeInput(),
+      }),
+    };
+    const btn3 = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Confirmar y activar');
+    const cancel = h('button', { class: 'btn btn-ghost', type: 'button' }, 'Cancelar');
+    cancel.addEventListener('click', loadTwoFactor);
+    const form3 = h('form', { novalidate: true, class: 'stack', style: 'max-width:560px' },
+      h('div', { class: 'notice warn' },
+        h('strong', null, 'Esta clave se muestra una sola vez.'),
+        ' Añádela ahora a tu aplicación de autenticación. Si cierras esta pantalla sin confirmar, '
+        + 'tendrás que empezar de nuevo y esta clave dejará de valer.'),
+      h('p', { class: 'muted' },
+        'En el móvil, abre este enlace con tu aplicación de autenticación: ',
+        h('a', { href: setup.otpauthUri }, 'Añadir Brandium a mi aplicación')),
+      h('p', { class: 'muted' }, 'O escribe esta clave a mano en la aplicación (cuenta: tu correo, emisor: Brandium):'),
+      h('div', { class: 'notice', style: 'font-family:monospace; font-size:16px; letter-spacing:1px' }, setup.manualKey),
+      f3.code.el,
+      h('div', { style: 'display:flex; gap:8px' }, btn3, cancel));
+    form3.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      btn3.disabled = true;
+      try {
+        const res = await api.twoFactorConfirm({ code: f3.code.control.value.trim() });
+        toast('Verificación en dos pasos activada. Se han cerrado tus sesiones en otros dispositivos.');
+        loadSessions();
+        showRecoveryCodes(res.recoveryCodes, 'He guardado los códigos');
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        if (!applyErrors(f3, err.fields)) toast(err.message, 'error');
+        btn3.disabled = false;
+      }
+    });
+    twoFactorBox.replaceChildren(form3);
+    f3.code.control.focus();
+  }
+
   // ───── Sesiones ─────
   const sessionsBox = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Cargando sesiones…'));
   async function loadSessions() {
@@ -210,10 +366,13 @@ export function mount(container) {
       linkCard('#/help', 'Ayuda', 'Guías por módulo e indicadores explicados.')),
     h('h2', { class: 'section-title' }, 'Contraseña'),
     form,
+    h('h2', { class: 'section-title' }, 'Verificación en dos pasos (2FA)'),
+    twoFactorBox,
     h('h2', { class: 'section-title' }, 'Seguridad'),
     sessionsBox,
     h('div', null, logoutAllBtn),
     closeCompanyPanel()));
   loadSessions();
   loadBilling();
+  loadTwoFactor();
 }

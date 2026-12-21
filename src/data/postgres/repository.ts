@@ -5,7 +5,7 @@ import type {
   Recipe, RecipeLine, Supplier,
 } from '../../shared/types.ts';
 import type { UnitCode } from '../../shared/engine/units.ts';
-import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, Role, SessionRecord, UserRecord } from '../../shared/accounts.ts';
+import type { AuditEntry, AuthTokenPurpose, AuthTokenRecord, NotificationRecord, RecoveryCodeRecord, Role, SessionRecord, TwoFactorRecord, UserRecord } from '../../shared/accounts.ts';
 import type { Invitation, Membership, MembershipView, Tenant, TenantRole } from '../../shared/tenancy.ts';
 import { tenantContext } from '../../tenancy/context.ts';
 import type { Repository } from '../repository.ts';
@@ -896,6 +896,94 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async clearAuthEvents(keyHash: string): Promise<void> {
     await this.qg('DELETE FROM auth_events WHERE key = $1', [keyHash]);
+  }
+
+  // ───── Verificación en dos pasos TOTP (identidad global sin RLS, como auth_tokens;
+  // el secreto llega cifrado y los códigos de recuperación hasheados) ─────
+  async getTwoFactor(userId: string): Promise<TwoFactorRecord | null> {
+    if (!isUuid(userId)) return null;
+    const r = await this.qg(
+      `SELECT user_id::text AS user_id, secret_ciphertext, status,
+              last_used_counter::text AS last_used_counter,
+              ${TS('pending_expires_at')} AS pending_expires_at,
+              ${TS('created_at')} AS created_at, ${TS('confirmed_at')} AS confirmed_at,
+              ${TS('updated_at')} AS updated_at
+         FROM user_two_factor WHERE user_id = $1::uuid`, [userId]);
+    const x = r[0];
+    return x ? {
+      userId: s(x.user_id), secretCiphertext: s(x.secret_ciphertext),
+      status: s(x.status) as TwoFactorRecord['status'],
+      lastUsedCounter: sn(x.last_used_counter) === null ? null : Number(sn(x.last_used_counter)),
+      pendingExpiresAt: sn(x.pending_expires_at), createdAt: s(x.created_at),
+      confirmedAt: sn(x.confirmed_at), updatedAt: s(x.updated_at),
+    } : null;
+  }
+  private async upsertTwoFactor(r: TwoFactorRecord): Promise<void> {
+    await this.qg(
+      `INSERT INTO user_two_factor (user_id, secret_ciphertext, status, last_used_counter, pending_expires_at, created_at, confirmed_at, updated_at)
+       VALUES ($1::uuid,$2,$3,$4::bigint,$5::timestamptz,$6::timestamptz,$7::timestamptz,$8::timestamptz)
+       ON CONFLICT (user_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, status=EXCLUDED.status,
+         last_used_counter=EXCLUDED.last_used_counter, pending_expires_at=EXCLUDED.pending_expires_at,
+         created_at=EXCLUDED.created_at, confirmed_at=EXCLUDED.confirmed_at, updated_at=EXCLUDED.updated_at`,
+      [r.userId, r.secretCiphertext, r.status, r.lastUsedCounter, r.pendingExpiresAt, r.createdAt, r.confirmedAt, r.updatedAt],
+    );
+  }
+  private async insertRecoveryCodes(codes: RecoveryCodeRecord[]): Promise<void> {
+    for (const c of codes) {
+      await this.qg(
+        `INSERT INTO user_recovery_codes (id, user_id, code_hash, created_at, used_at)
+         VALUES ($1::uuid,$2::uuid,$3,$4::timestamptz,$5::timestamptz)`,
+        [c.id, c.userId, c.codeHash, c.createdAt, c.usedAt],
+      );
+    }
+  }
+  async savePendingTwoFactor(record: TwoFactorRecord): Promise<void> {
+    await this.upsertTwoFactor(record);
+  }
+  async activateTwoFactor(record: TwoFactorRecord, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    // Una transacción: activación y códigos nuevos entran juntos o no entra nada.
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.upsertTwoFactor(record);
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [record.userId]);
+      await this.insertRecoveryCodes(recoveryCodes);
+    });
+  }
+  async disableTwoFactor(userId: string): Promise<void> {
+    if (!isUuid(userId)) return;
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [userId]);
+      await this.qg('DELETE FROM user_two_factor WHERE user_id = $1::uuid', [userId]);
+    });
+  }
+  async replaceRecoveryCodes(userId: string, recoveryCodes: RecoveryCodeRecord[]): Promise<void> {
+    await this.withPgContext({ tenantId: null }, async () => {
+      await this.qg('DELETE FROM user_recovery_codes WHERE user_id = $1::uuid', [userId]);
+      await this.insertRecoveryCodes(recoveryCodes);
+    });
+  }
+  async consumeRecoveryCode(userId: string, codeHash: string, usedAt: string): Promise<boolean> {
+    if (!isUuid(userId)) return false;
+    const r = await this.qg(
+      `UPDATE user_recovery_codes SET used_at = $3::timestamptz
+        WHERE user_id = $1::uuid AND code_hash = $2 AND used_at IS NULL RETURNING id`,
+      [userId, codeHash, usedAt]);
+    return r.length > 0;
+  }
+  async countUnusedRecoveryCodes(userId: string): Promise<number> {
+    if (!isUuid(userId)) return 0;
+    return n((await this.qg(
+      'SELECT count(*)::int AS n FROM user_recovery_codes WHERE user_id = $1::uuid AND used_at IS NULL',
+      [userId]))[0]!.n);
+  }
+  async markTotpCounterUsed(userId: string, counter: number, updatedAt: string): Promise<boolean> {
+    if (!isUuid(userId)) return false;
+    const r = await this.qg(
+      `UPDATE user_two_factor SET last_used_counter = $2::bigint, updated_at = $3::timestamptz
+        WHERE user_id = $1::uuid AND status = 'enabled'
+          AND (last_used_counter IS NULL OR last_used_counter < $2::bigint)
+        RETURNING user_id`,
+      [userId, counter, updatedAt]);
+    return r.length > 0;
   }
 
   // ───── Notificaciones persistentes (S5) ─────

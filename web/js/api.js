@@ -253,6 +253,12 @@ export const api = {
   sessions: () => request('GET', '/api/auth/sessions'),
   revokeSession: (id) => request('DELETE', `/api/auth/sessions/${id}`),
   changePassword: (body) => request('POST', '/api/auth/password', body),
+  // Verificación en dos pasos (2FA TOTP) de la propia cuenta
+  twoFactorStatus: () => request('GET', '/api/auth/two-factor'),
+  twoFactorSetup: (body) => request('POST', '/api/auth/two-factor/setup', body),
+  twoFactorConfirm: (body) => request('POST', '/api/auth/two-factor/confirm', body),
+  twoFactorDisable: (body) => request('POST', '/api/auth/two-factor/disable', body),
+  twoFactorRecoveryCodes: (body) => request('POST', '/api/auth/two-factor/recovery-codes', body),
   settings: () => request('GET', '/api/settings'),
   saveSettings: (body) => request('PUT', '/api/settings', body),
   users: () => request('GET', '/api/users'),

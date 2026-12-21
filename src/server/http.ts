@@ -371,6 +371,28 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
       if (!result.ok) return sendResult(c.res, result);
       sendJson(c.res, 200, { ok: true }, { 'Set-Cookie': [clearCookie(c.req), clearCsrfCookie(c.req)] });
     });
+    // Verificación en dos pasos (2FA TOTP): cualquier usuario autenticado sobre
+    // su propia cuenta (permiso 'authenticated' de /api/auth/*). La auditoría
+    // registra solo la acción: ni el secreto ni los códigos van al registro.
+    add('GET', '/api/auth/two-factor', async (c) =>
+      json(c, 200, await auth.twoFactorStatus(c.auth as AuthContext)));
+    add('POST', '/api/auth/two-factor/setup', async (c) =>
+      sendResult(c.res, await auth.beginTwoFactorSetup(c.auth as AuthContext, await readJson(c.req), c.ip)));
+    add('POST', '/api/auth/two-factor/confirm', async (c) => {
+      const result = await auth.confirmTwoFactorSetup(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Activar verificación en dos pasos (2FA)' });
+      return sendResult(c.res, result);
+    });
+    add('POST', '/api/auth/two-factor/disable', async (c) => {
+      const result = await auth.disableTwoFactor(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Desactivar verificación en dos pasos (2FA)' });
+      return sendResult(c.res, result);
+    });
+    add('POST', '/api/auth/two-factor/recovery-codes', async (c) => {
+      const result = await auth.regenerateRecoveryCodes(c.auth as AuthContext, await readJson(c.req), c.ip);
+      if (result.ok) await audit.record({ user: who(c), action: 'Regenerar códigos de recuperación 2FA' });
+      return sendResult(c.res, result);
+    });
     add('GET', '/api/auth/sessions', async (c) => json(c, 200, await auth.listSessions(c.auth as AuthContext)));
     add('DELETE', '/api/auth/sessions/:id', async (c) => sendResult(c.res, await auth.revokeSession(c.auth as AuthContext, c.id)));
     add('POST', '/api/auth/password', async (c) => {
