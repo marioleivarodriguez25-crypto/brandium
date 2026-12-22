@@ -6,6 +6,7 @@ import {
   SPANISH_PROVINCES, SUPPLIER_DIRECTORY_CATEGORIES,
   SUPPLIER_DIRECTORY_CATEGORY_LABELS, DELIVERY_DAY_LABELS,
   SUPPLIER_SUGGESTION_STATUS_LABELS, provinceName,
+  visibleDirectoryBlocks, markSupplierDirectoryEntryAdded,
 } from '/shared/supplierDirectory.js';
 import { canTenant } from '../session.js';
 import { UNITS } from '/shared/engine/index.js';
@@ -222,8 +223,10 @@ function mountDiscover(container) {
     if (btn) btn.disabled = true;
     try {
       const r = await api.addSupplierFromDirectory(entry.id);
-      entry.alreadyAdded = true;
-      entry.addedSupplierId = r.supplier?.id ?? entry.addedSupplierId;
+      // Desde la ficha de detalle, `entry` es otro objeto que el de la
+      // tarjeta de la lista: hay que marcar también la copia listada para
+      // que al repintar se vea «Añadido ✓».
+      markSupplierDirectoryEntryAdded(entries, entry, r.supplier?.id ?? entry.addedSupplierId);
       toast(r.created
         ? `«${entry.name}» añadido a Mis proveedores`
         : `«${entry.name}» ya estaba en Mis proveedores`);
@@ -432,7 +435,9 @@ function mountDiscover(container) {
       results.append(h('div', { class: 'directory-grid' }, entries.map(entryCard)));
     }
 
-    root.append(
+    // visibleDirectoryBlocks: Element.append(null) pinta el texto «null»;
+    // los bloques condicionales vacíos se descartan antes de añadirlos.
+    root.append(...visibleDirectoryBlocks([
       h('p', { class: 'muted' },
         'Proveedores verificados que reparten en tu provincia. Añade uno en un toque y quedará en Mis proveedores, listo para precios, ingredientes y compras.'),
       canWrite ? null : h('div', { class: 'notice' },
@@ -456,7 +461,7 @@ function mountDiscover(container) {
         h('strong', null, '¿Eres proveedor? '),
         'Si repartes a hostelería y quieres aparecer en Descubrir, contacta con el equipo de Brandium. '
         + 'La ficha solo se publica tras confirmar tus datos y con tu permiso; no prometemos clientes ni visitas.'),
-    );
+    ]));
   }
 
   load();

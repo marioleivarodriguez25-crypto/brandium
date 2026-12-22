@@ -119,3 +119,35 @@ export const SUPPLIER_SUGGESTION_STATUS_LABELS: Record<SupplierSuggestionStatus,
   accepted: 'Aceptada',
   rejected: 'Descartada',
 };
+
+/**
+ * Bloques visibles de la vista Descubrir: descarta los huecos condicionales
+ * (null/undefined/false) antes de pasarlos a `Element.append()`, que a
+ * diferencia del helper `h()` convierte un null en el texto «null» visible.
+ */
+export const visibleDirectoryBlocks = <T>(
+  blocks: readonly (T | null | undefined | false)[],
+): T[] => blocks.filter((b): b is T => b !== null && b !== undefined && b !== false);
+
+/** Estado «ya añadido» de una ficha tal como lo pinta la tarjeta de Descubrir. */
+export interface SupplierDirectoryAddedState {
+  id: string;
+  alreadyAdded?: boolean;
+  addedSupplierId?: string | null;
+}
+
+/**
+ * Marca una ficha como añadida en la ficha de detalle Y en su copia de la
+ * lista: el detalle llega como objeto distinto al de la tarjeta, así que
+ * marcar solo el detalle dejaba la tarjeta sin el «Añadido ✓» al repintar.
+ */
+export function markSupplierDirectoryEntryAdded<T extends SupplierDirectoryAddedState>(
+  entries: readonly T[],
+  entry: T,
+  supplierId?: string | null,
+): void {
+  for (const target of [entry, ...entries.filter((e) => e.id === entry.id)]) {
+    target.alreadyAdded = true;
+    if (supplierId) target.addedSupplierId = supplierId;
+  }
+}
