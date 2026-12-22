@@ -7,6 +7,7 @@ import type { LocationsStore } from '../locations/store.ts';
 import type { SalesStore } from '../sales/store.ts';
 import type { ScheduledReportsStore } from '../reports/store.ts';
 import type { DepositsStore } from '../deposits/store.ts';
+import type { SupplierDirectoryStore } from '../supplier-directory/store.ts';
 import type { SmartImportStore } from '../imports/store.ts';
 import { SMART_IMPORT_KINDS } from '../imports/definitions.ts';
 import type { BetaStore } from '../beta/store.ts';
@@ -43,6 +44,7 @@ export interface PrivacyDeps {
   sales?: SalesStore | undefined;
   scheduledReports?: ScheduledReportsStore | undefined;
   deposits?: DepositsStore | undefined;
+  supplierDirectory?: SupplierDirectoryStore | undefined;
   smartImport?: SmartImportStore | undefined;
   beta?: BetaStore | undefined;
   /** Verifica la contraseña del usuario para acciones sensibles (eliminación). */
@@ -57,7 +59,7 @@ const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim
 export const DATA_INVENTORY = [
   { category: 'Cuenta', data: 'Nombre, correo, hash Argon2id, verificación, sesiones hasheadas', purpose: 'Acceso y seguridad', retention: 'Mientras dure la cuenta; sesiones caducan (12 h inactividad / 7 días máximo)' },
   { category: 'Empresa y equipo', data: 'Empresa, membresías, roles, invitaciones, ajustes (razón social, NIF, dirección)', purpose: 'Prestar el servicio multi-empresa', retention: 'Mientras dure la relación contractual' },
-  { category: 'Datos del negocio', data: 'Locales, proveedores/contactos, ingredientes e histórico de precios, recetas, compras, inventario y stock por local, finanzas, ventas e historial, fianzas', purpose: 'Gestión financiera del restaurante (encargado)', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
+  { category: 'Datos del negocio', data: 'Locales (con provincia), proveedores/contactos y propuestas para el directorio, ingredientes e histórico de precios, recetas, compras, inventario y stock por local, finanzas, ventas e historial, fianzas', purpose: 'Gestión financiera del restaurante (encargado)', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
   { category: 'Informes e importaciones', data: 'Programaciones e historial de informes (metadatos y destinatarios), trabajos de importación con su trazabilidad, catálogo de productos, mapeos de columnas y borradores de factura (sin la imagen, que no se persiste)', purpose: 'Informes periódicos e importación de datos del negocio', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
   { category: 'Feedback beta', data: 'Comentarios de la beta privada con autor, módulo, severidad y resolución', purpose: 'Mejorar el producto durante la beta', retention: 'Mientras dure la relación; exportación y eliminación a solicitud' },
   { category: 'Facturación', data: 'Cliente/suscripción/facturas sincronizados de Stripe', purpose: 'Cobro y obligaciones contables/fiscales', retention: 'Plazos legales contables y fiscales aplicables' },
@@ -81,6 +83,7 @@ export const EXPORT_DATA_SECTIONS = [
   'users', 'invitations', 'locations', 'ingredients', 'ingredientPriceHistory',
   'recipes', 'suppliers', 'locationStock', 'inventoryMovements', 'purchases',
   'financeEntries', 'sales', 'saleProductMappings', 'saleHistory', 'deposits',
+  'supplierDirectorySuggestions',
   'reportSchedules', 'reportRuns', 'importJobs', 'importJobItems',
   'productCatalog', 'importColumnMappings', 'invoiceDrafts', 'betaFeedback',
   'notifications', 'legalAcceptances', 'privacyRequests', 'privacyRequestEvents',
@@ -97,6 +100,7 @@ export const EXPORT_EXCLUSIONS = [
   'Imagen de las facturas importadas: no se persiste en Brandium; se exportan los metadatos y la extracción del borrador.',
   'Configuración interna de la empresa (tenants.config): clave/valor interno sin uso de negocio hoy; los ajustes del negocio sí se exportan en settings.',
   'Datos de otras empresas y cuentas de usuarios que no son miembros de esta empresa.',
+  'Fichas del directorio global de proveedores: son datos publicados con permiso del proveedor, no datos de esta empresa; sí se exportan las propuestas que hizo esta empresa y el origen (directoryEntryId) de sus proveedores copiados.',
   'Copias de seguridad e infraestructura: no forman parte de la exportación de la empresa.',
 ] as const;
 
@@ -424,6 +428,8 @@ export class PrivacyService {
     const deposits = await optional('deposits', !!this.d.deposits,
       async () => (await this.d.deposits!.listDeposits())
         .map((d) => ({ ...d, supplierId: d.supplierId ?? null })), []);
+    const supplierDirectorySuggestions = await optional('supplierDirectory', !!this.d.supplierDirectory,
+      () => this.d.supplierDirectory!.listDirectorySuggestions(), []);
     const imports = await optional('smartImport', !!this.d.smartImport, async () => {
       const importJobs = await this.d.smartImport!.listImportJobs(LIMIT);
       const [importJobItems, productCatalog, invoiceDrafts, mappings] = await Promise.all([
@@ -472,7 +478,7 @@ export class PrivacyService {
       locations, ingredients, ingredientPriceHistory: priceHistory, recipes, suppliers,
       locationStock, inventoryMovements: movements, purchases, financeEntries: finance,
       sales: sales.sales, saleProductMappings: sales.saleProductMappings, saleHistory: sales.saleHistory,
-      deposits,
+      deposits, supplierDirectorySuggestions,
       reportSchedules: scheduled.reportSchedules, reportRuns: scheduled.reportRuns,
       importJobs: imports.importJobs, importJobItems: imports.importJobItems,
       productCatalog: imports.productCatalog, importColumnMappings: imports.importColumnMappings,
@@ -621,7 +627,8 @@ export const EXPORT_CSV_SECTIONS: Record<string, string> = {
   recipes: 'recipes', suppliers: 'suppliers', 'location-stock': 'locationStock',
   inventory: 'inventoryMovements', purchases: 'purchases', finance: 'financeEntries',
   sales: 'sales', 'sale-mappings': 'saleProductMappings', 'sale-history': 'saleHistory',
-  deposits: 'deposits', 'report-schedules': 'reportSchedules', 'report-runs': 'reportRuns',
+  deposits: 'deposits', 'supplier-directory-suggestions': 'supplierDirectorySuggestions',
+  'report-schedules': 'reportSchedules', 'report-runs': 'reportRuns',
   imports: 'importJobs', 'import-items': 'importJobItems', products: 'productCatalog',
   'import-mappings': 'importColumnMappings', 'invoice-drafts': 'invoiceDrafts',
   feedback: 'betaFeedback', notifications: 'notifications',

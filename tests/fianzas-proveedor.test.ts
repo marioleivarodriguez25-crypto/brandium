@@ -184,8 +184,8 @@ test('migración SQLite v16→v17: fianzas existentes quedan en texto libre', as
     raw.close();
 
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 18);
-    assert.equal(SCHEMA_VERSION, 18);
+    assert.equal(upgraded.schemaVersion(), 19);
+    assert.equal(SCHEMA_VERSION, 19);
     await asOwner(async () => {
       const deposits = new DepositsService({
         store: upgraded, locations: upgraded, suppliers: upgraded, now: () => NOW,

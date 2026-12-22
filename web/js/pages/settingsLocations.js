@@ -4,7 +4,8 @@
 // de la barra lateral filtra los listados y asigna los registros nuevos.
 import { api, ApiError, selectedLocationId, setSelectedLocationId } from '../api.js';
 import { h, clear, icon, money, pct, todayYmd } from '../dom.js';
-import { field, textInput, applyErrors } from '../forms.js';
+import { field, textInput, select, applyErrors } from '../forms.js';
+import { SPANISH_PROVINCES, provinceName } from '/shared/supplierDirectory.js';
 import { canTenant } from '../session.js';
 import { confirmDialog, emptyState, errorState, loadingState, openDialog, toast } from '../ui.js';
 
@@ -48,11 +49,12 @@ export function mount(container) {
       root.append(
         h('h2', null, 'Locales'),
         h('div', { class: 'table-wrap' }, h('table', null,
-          h('thead', null, h('tr', null, ['Local', 'Dirección', 'Estado', ''].map((x) => h('th', null, x)))),
+          h('thead', null, h('tr', null, ['Local', 'Dirección', 'Provincia', 'Estado', ''].map((x) => h('th', null, x)))),
           h('tbody', null, locations.map((l) => h('tr', null,
             h('td', null, h('strong', null, l.name),
               l.isPrimary ? h('span', { class: 'badge good' }, 'Principal') : null),
             h('td', null, l.address || h('span', { class: 'muted' }, '—')),
+            h('td', null, l.provinceCode ? provinceName(l.provinceCode) : h('span', { class: 'muted' }, 'Sin elegir')),
             h('td', null, h('span', { class: `badge ${l.active ? 'good' : 'warn'}` }, l.active ? 'Activo' : 'Desactivado')),
             h('td', null, canManage ? h('div', { class: 'row-actions' },
               h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onClick: () => openForm(l) }, 'Editar'),
@@ -133,10 +135,18 @@ export function mount(container) {
   }
 
   function openForm(existing) {
-    const v = existing ?? { name: '', address: '' };
+    const v = existing ?? { name: '', address: '', provinceCode: '' };
     const f = {
       name: field({ label: 'Nombre del local', control: textInput(v.name, { maxlength: 120, placeholder: 'Centro, Playa…' }) }),
       address: field({ label: 'Dirección (opcional)', control: textInput(v.address ?? '', { maxlength: 240 }), span2: true }),
+      provinceCode: field({
+        label: 'Provincia del local',
+        hint: 'La usa Descubrir para mostrar proveedores que reparten en tu provincia.',
+        control: select(
+          [{ value: '', label: 'Sin elegir' },
+            ...SPANISH_PROVINCES.map((p) => ({ value: p.code, label: p.name }))],
+          v.provinceCode ?? ''),
+      }),
     };
     const form = h('form', { id: 'loc-form', novalidate: true }, h('div', { class: 'form-grid' }, Object.values(f).map((x) => x.el)));
     const save = h('button', { class: 'btn btn-primary', type: 'submit', form: 'loc-form' },
@@ -148,7 +158,7 @@ export function mount(container) {
     f.name.control.focus();
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const data = { name: f.name.control.value, address: f.address.control.value || null };
+      const data = { name: f.name.control.value, address: f.address.control.value || null, provinceCode: f.provinceCode.control.value || null };
       applyErrors(f, {});
       save.disabled = true;
       try {

@@ -10,6 +10,7 @@ import { computeSaleAmounts } from '../shared/sales.ts';
 import { hasPermission, type TenantContext } from '../shared/tenancy.ts';
 import type { FieldErrors } from '../shared/types.ts';
 import { isRecord } from '../shared/validation.ts';
+import { isProvinceCode, type ProvinceCode } from '../shared/supplierDirectory.ts';
 import { isValidDate } from '../shared/validationPurchasing.ts';
 import { fail, ok, type ServiceResult } from './result.ts';
 
@@ -102,10 +103,10 @@ export class LocationsService {
       : fail(403, 'Solo el propietario o un administrador puede gestionar los locales');
   }
 
-  private parseFields(raw: unknown, partial: boolean): ServiceResult<{ name?: string; address?: string | null; active?: boolean; isPrimary?: boolean }> {
+  private parseFields(raw: unknown, partial: boolean): ServiceResult<{ name?: string; address?: string | null; provinceCode?: ProvinceCode | null; active?: boolean; isPrimary?: boolean }> {
     if (!isRecord(raw)) return fail(400, 'Datos no válidos');
     const errors: FieldErrors = {};
-    const out: { name?: string; address?: string | null; active?: boolean; isPrimary?: boolean } = {};
+    const out: { name?: string; address?: string | null; provinceCode?: ProvinceCode | null; active?: boolean; isPrimary?: boolean } = {};
     if (!partial || raw.name !== undefined) {
       const name = typeof raw.name === 'string' ? raw.name.trim() : '';
       if (!name) errors.name = 'Escribe el nombre del local';
@@ -117,6 +118,11 @@ export class LocationsService {
       else if (typeof raw.address !== 'string' || raw.address.trim().length > ADDRESS_MAX) {
         errors.address = `La dirección no puede pasar de ${ADDRESS_MAX} caracteres`;
       } else out.address = raw.address.trim();
+    }
+    if (raw.provinceCode !== undefined) {
+      if (raw.provinceCode === null || raw.provinceCode === '') out.provinceCode = null;
+      else if (isProvinceCode(raw.provinceCode)) out.provinceCode = raw.provinceCode;
+      else errors.provinceCode = 'La provincia no es válida';
     }
     if (raw.active !== undefined) {
       if (typeof raw.active !== 'boolean') errors.active = 'El estado no es válido';
@@ -151,7 +157,8 @@ export class LocationsService {
     const stamp = this.now().toISOString();
     const record: LocationRecord = {
       id: this.newId(), tenantId: ctx.tenantId, name: v.value.name as string,
-      address: v.value.address ?? null, isPrimary: false, active,
+      address: v.value.address ?? null, provinceCode: v.value.provinceCode ?? null,
+      isPrimary: false, active,
       createdAt: stamp, updatedAt: stamp,
     };
     await this.d.store.createLocation(record);
@@ -176,6 +183,7 @@ export class LocationsService {
       ...existing,
       ...(v.value.name !== undefined ? { name: v.value.name } : {}),
       ...(v.value.address !== undefined ? { address: v.value.address } : {}),
+      ...(v.value.provinceCode !== undefined ? { provinceCode: v.value.provinceCode } : {}),
       ...(v.value.active !== undefined ? { active: v.value.active } : {}),
       updatedAt: this.now().toISOString(),
     };

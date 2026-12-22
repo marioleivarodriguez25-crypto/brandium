@@ -85,6 +85,12 @@ export function requiredPermission(method: string, pathname: string): Requiremen
   if (path === '/api/locations' || path.startsWith('/api/locations/')) {
     return method === 'GET' || method === 'HEAD' ? 'business:read' : 'settings:write';
   }
+  // Directorio de proveedores (Descubrir): descubrir y ver fichas y las
+  // propuestas propias es lectura; añadir a Mis proveedores y proponer
+  // es escritura de negocio (employee lee, no añade ni propone).
+  if (path === '/api/supplier-directory' || path.startsWith('/api/supplier-directory/')) {
+    return method === 'GET' || method === 'HEAD' ? 'business:read' : 'business:write';
+  }
   if (method === 'GET' || method === 'HEAD') return 'business:read';
   if (method === 'POST' && READ_ONLY_POSTS.has(path)) return 'business:read';
   return 'business:write';

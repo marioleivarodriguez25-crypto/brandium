@@ -76,6 +76,12 @@ export interface SupplierInput {
 
 export interface Supplier extends SupplierInput {
   id: string;
+  /**
+   * Ficha del directorio (Descubrir) de la que se copió este proveedor, si
+   * vino de ahí. Null en proveedores creados a mano. Una empresa no puede
+   * añadir dos veces la misma ficha (índice único parcial por empresa).
+   */
+  directoryEntryId?: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -22,7 +22,8 @@
     "ci": "npm run typecheck && npm run check:generated && npm test && npm run scan:secrets",
     "db:import-sqlite": "node --no-warnings=ExperimentalWarning src/cli/db.ts import-sqlite",
     "load:test": "node scripts/load-test.mjs",
-    "db:backup": "bash scripts/backup-postgres.sh"
+    "db:backup": "bash scripts/backup-postgres.sh",
+    "directory:admin": "node --no-warnings=ExperimentalWarning src/cli/supplierDirectory.ts"
   },
   "dependencies": {
     "argon2": "^0.41.1",

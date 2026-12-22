@@ -421,7 +421,7 @@ export class PurchasingService {
       return fail(409, 'Ya existe un proveedor con ese nombre', { errors: { name: 'Ya existe un proveedor con ese nombre' } });
     }
     const stamp = this.now().toISOString();
-    const supplier: Supplier = { ...v.value, id: this.newId(), createdAt: stamp, updatedAt: stamp };
+    const supplier: Supplier = { ...v.value, id: this.newId(), directoryEntryId: null, createdAt: stamp, updatedAt: stamp };
     await this.repo.createSupplier(supplier);
     return ok(supplier);
   }
@@ -435,7 +435,7 @@ export class PurchasingService {
     if (dup && dup.id !== id) return fail(409, 'Ya existe un proveedor con ese nombre', { errors: { name: 'Ya existe un proveedor con ese nombre' } });
     return this.repo.transaction(async () => {
       const stamp = this.now().toISOString();
-      const supplier: Supplier = { ...v.value, id, createdAt: existing.createdAt, updatedAt: stamp };
+      const supplier: Supplier = { ...v.value, id, directoryEntryId: existing.directoryEntryId ?? null, createdAt: existing.createdAt, updatedAt: stamp };
       await this.repo.updateSupplier(supplier);
       if (existing.name !== supplier.name) {
         // El nombre en cada ingrediente enlazado sigue al del proveedor (el enlace real es supplierId).
