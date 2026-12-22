@@ -192,7 +192,7 @@ async function setup() {
   const privacy = new PrivacyService({
     store: repo, privacy: repo, repo, settings: new SettingsService(repo),
     billing: repo, locations: repo, sales: repo, scheduledReports: repo,
-    deposits: repo, smartImport: repo, beta: repo,
+    deposits: repo, smartImport: repo, beta: repo, supplierDirectory: repo,
   });
   // Privacidad propia: aceptación, solicitud, cookies e incidente.
   await inTenant(async () => {

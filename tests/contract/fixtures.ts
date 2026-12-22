@@ -13,7 +13,7 @@ export const ingredient = (o: Partial<Ingredient> = {}): Ingredient => ({
 
 export const supplier = (o: Partial<Supplier> = {}): Supplier => ({
   id: uuid(), name: `Proveedor ${uuid().slice(0, 6)}`, taxId: null, contactName: null, phone: null, email: null, address: null,
-  notes: '', active: true, createdAt: T0, updatedAt: T0, ...o,
+  notes: '', active: true, directoryEntryId: null, createdAt: T0, updatedAt: T0, ...o,
 });
 
 export const recipe = (lines: Recipe['lines'] = [], o: Partial<Recipe> = {}): Recipe => ({

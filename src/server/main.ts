@@ -23,6 +23,7 @@ import { ScheduledReportsService } from '../services/scheduledReportsService.ts'
 import { NotificationsWorker, notificationsIntervalFromEnv } from '../services/notificationsWorker.ts';
 import { DepositsService } from '../services/depositsService.ts';
 import { LocationsService } from '../services/locationsService.ts';
+import { SupplierDirectoryService } from '../services/supplierDirectoryService.ts';
 import { billingConfigFromEnv } from '../billing/config.ts';
 import { twoFactorKeyFromEnv } from '../services/totp.ts';
 import { stripeClientFromConfig } from '../billing/stripeClient.ts';
@@ -114,6 +115,7 @@ const locations = new LocationsService({
   store: data.locations, sales: data.sales, repo, deposits: data.deposits,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
 });
+const supplierDirectory = new SupplierDirectoryService({ store: data.supplierDirectory, suppliers: repo });
 const experience = new ExperienceService({ store: data.store, settings, kitchen: service, purchasing, finance, audit, billing, deposits });
 const salesService = new SalesService({ sales: data.sales, locations: data.locations, repo, kitchen: service });
 // Informes programados: correo solo si hay proveedor real (mailerFromEnv);
@@ -135,6 +137,7 @@ const admin = {
   scheduledReports,
   deposits,
   locations,
+  supplierDirectory,
   // Sin proveedor OCR configurado: el estado es honesto («OCR no configurado»).
   smartImport: new SmartImportService({
     repo, locations: data.locations, store: data.smartImport, salesStore: data.sales,
@@ -143,7 +146,7 @@ const admin = {
   }),
   privacy: new PrivacyService({
     store: data.store, privacy: data.privacy, repo, settings, billing: data.billing, locations: data.locations,
-    sales: data.sales, scheduledReports: data.scheduledReports, deposits: data.deposits,
+    sales: data.sales, scheduledReports: data.scheduledReports, deposits: data.deposits, supplierDirectory: data.supplierDirectory,
     smartImport: data.smartImport, beta: data.beta,
     confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
   }),

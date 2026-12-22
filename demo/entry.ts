@@ -25,6 +25,7 @@ import { SmartImportService } from '../src/services/smartImportService.ts';
 import { ScheduledReportsService } from '../src/services/scheduledReportsService.ts';
 import { DepositsService } from '../src/services/depositsService.ts';
 import { LocationsService } from '../src/services/locationsService.ts';
+import { SupplierDirectoryService } from '../src/services/supplierDirectoryService.ts';
 import { UnconfiguredMailer } from '../src/services/mailer.ts';
 import { demoBillingConfig } from '../src/billing/config.ts';
 import { UnconfiguredStripeClient } from '../src/billing/stripeClient.ts';
@@ -84,10 +85,11 @@ const locations = new LocationsService({
   store: repo, sales: repo, repo, deposits: repo,
   assertCanAddLocation: (tenantId, activeCount) => billing.assertCanAddLocation(tenantId, activeCount),
 });
+const supplierDirectory = new SupplierDirectoryService({ store: repo, suppliers: repo });
 const experience = new ExperienceService({ store: repo, settings, kitchen, purchasing, finance, audit, billing, deposits });
 const privacy = new PrivacyService({
   store: repo, privacy: repo, repo, settings, billing: repo, locations: repo,
-  sales: repo, scheduledReports: repo, deposits: repo, smartImport: repo, beta: repo,
+  sales: repo, scheduledReports: repo, deposits: repo, supplierDirectory: repo, smartImport: repo, beta: repo,
   confirmPassword: (userId, password) => auth.confirmPassword(userId, password),
 });
 const beta = new BetaService({ beta: repo, store: repo, repo, experience, billing });
@@ -97,7 +99,7 @@ const smartImport = new SmartImportService({
 });
 // Demo: sin proveedor de correo real; los informes programados quedan para descargar.
 const scheduledReports = new ScheduledReportsService({ store: repo, reports, locations: repo, mailer: new UnconfiguredMailer({ log: () => {} }) });
-const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports, deposits, locations };
+const admin = { auth, settings, audit, backup: new BackupService(), billing, experience, privacy, beta, sales, smartImport, scheduledReports, deposits, locations, supplierDirectory };
 const app = createApp(kitchen, '/', purchasing, finance, reports, advisor, admin as never) as unknown as {
   __handler: (req: unknown, res: unknown) => Promise<void>;
 };
@@ -168,6 +170,11 @@ async function seed(): Promise<void> {
     phone: '+34 910 000 000', email: 'hola@casalola.example', defaultVatPct: '10', defaultTargetFoodCostPct: '30', monthlyIncomeTarget: '14000',
   });
   await call('owner', 'POST', '/api/demo');
+  // Provincia del local (Madrid) para que Descubrir arranque filtrado;
+  // las fichas de la demo son ficticias (isExample) y viven solo en memoria.
+  const locs = await call('owner', 'GET', '/api/locations') as { locations: { id: string; isPrimary: boolean }[] };
+  const primaryLoc = locs.locations.find((l) => l.isPrimary) ?? locs.locations[0];
+  if (primaryLoc) await call('owner', 'PATCH', `/api/locations/${primaryLoc.id}`, { provinceCode: '28' });
   const ing = await call('manager', 'GET', '/api/ingredients') as { id: string; name: string; purchaseUnit: string; purchaseQuantity: string; category: string; consumptionUnit: string; wastePct: string }[];
   const I = (n: string) => ing.find((i) => i.name.startsWith(n))!;
 

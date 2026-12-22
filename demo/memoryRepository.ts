@@ -23,6 +23,11 @@ import type { SmartImportKind } from '../src/imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../src/reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../src/deposits/store.ts';
 import type { LocationRecord, LocationsStore } from '../src/locations/store.ts';
+import type {
+  SupplierDirectoryAdminStore, SupplierDirectoryEntryRecord,
+  SupplierDirectoryStore, SupplierDirectorySuggestionRecord,
+} from '../src/supplier-directory/store.ts';
+import type { SupplierSuggestionStatus } from '../src/shared/supplierDirectory.ts';
 import { Decimal } from '../src/shared/engine/decimal.ts';
 
 /**
@@ -63,6 +68,7 @@ interface State {
   reportSchedules: ReportScheduleRecord[];
   reportRuns: ReportRunRecord[];
   deposits: DepositRecord[];
+  directorySuggestions: SupplierDirectorySuggestionRecord[];
   locations: LocationRecord[];
   locationStock: IngredientLocationStock[];
 }
@@ -78,6 +84,7 @@ interface Global {
   tenants: Tenant[];
   memberships: Membership[];
   invitations: Invitation[];
+  directoryEntries: SupplierDirectoryEntryRecord[];
   billingCustomers: BillingCustomerRecord[];
   subscriptions: SubscriptionRecord[];
   paymentRecords: PaymentRecord[];
@@ -88,8 +95,83 @@ interface Global {
 const empty = (): State => ({
   ingredients: [], recipes: [], history: [], suppliers: [], movements: [], purchases: [], finance: [],
   settings: {}, audit: [], auditSeq: 0, notifications: [],
-  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [], locations: [], locationStock: [],
+  legalAcceptances: [], privacyRequests: [], privacyRequestEvents: [], cookieConsents: [], securityIncidents: [], betaFeedback: [], salesRecords: [], salesMappings: [], salesHistory: [], importJobs: [], importJobItems: [], productCatalog: [], importColumnMappings: [], invoiceDrafts: [], reportSchedules: [], reportRuns: [], deposits: [], directorySuggestions: [], locations: [], locationStock: [],
 });
+
+
+/**
+ * Fichas FICTICIAS del directorio para la demo (isExample: true, contactos
+ * .example y teléfonos 600 000 0xx). Solo existen en memoria, en la
+ * pestaña: en producción el directorio nace vacío y PostgreSQL/SQLite
+ * rechazan is_example. Una queda pending a propósito: no debe listarse.
+ */
+function demoDirectoryEntries(): SupplierDirectoryEntryRecord[] {
+  const stamp = new Date().toISOString();
+  const day = (offset: number): string => {
+    const d = new Date();
+    d.setDate(d.getDate() + offset);
+    return d.toISOString().slice(0, 10);
+  };
+  const base = {
+    description: '', contactName: null, phone: null, email: null, website: null,
+    taxId: null, minOrderAmount: null, minOrderNote: null, deliveryDays: [],
+    deliveryWindow: null, status: 'verified' as const,
+    consentAt: stamp, consentNote: 'Ejemplo ficticio de la demo; no es un proveedor real ni dio permiso alguno.',
+    verifiedAt: stamp, verifiedBy: null, featuredFrom: null, featuredUntil: null,
+    isExample: true, createdAt: stamp, updatedAt: stamp,
+  };
+  return [
+    { ...base, id: '00000000-0000-4000-8000-000000000101', slug: 'carnicas-guadalquivir-ejemplo',
+      name: 'Cárnicas Guadalquivir (ejemplo)',
+      description: 'Ejemplo ficticio: carne fresca y congelada para hostelería.',
+      contactName: 'Equipo de ejemplo', phone: '600 000 101',
+      email: 'pedidos@carnicas-guadalquivir.example',
+      minOrderAmount: '120', deliveryDays: ['mon', 'wed', 'fri'],
+      deliveryWindow: '06:00–10:00', categories: ['carne', 'congelados'],
+      provinces: ['14', '23'], featuredFrom: day(-7), featuredUntil: day(30) },
+    { ...base, id: '00000000-0000-4000-8000-000000000102', slug: 'huerta-del-valle-ejemplo',
+      name: 'Huerta del Valle (ejemplo)',
+      description: 'Ejemplo ficticio: fruta y verdura de temporada.',
+      phone: '600 000 102', email: 'pedidos@huerta-del-valle.example',
+      minOrderNote: 'Sin mínimo', deliveryDays: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat'],
+      deliveryWindow: '05:30–09:00', categories: ['fruta_verdura'], provinces: ['14', '41'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000103', slug: 'bebidas-del-centro-ejemplo',
+      name: 'Bebidas del Centro (ejemplo)',
+      description: 'Ejemplo ficticio: bebidas, refrescos y cerveza de barril.',
+      phone: '600 000 103', email: 'pedidos@bebidas-del-centro.example',
+      minOrderAmount: '90', deliveryDays: ['tue', 'thu'],
+      deliveryWindow: '08:00–13:00', categories: ['bebidas'], provinces: ['28', '19'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000104', slug: 'carnes-de-la-sierra-ejemplo',
+      name: 'Carnes de la Sierra (ejemplo)',
+      description: 'Ejemplo ficticio: carne de vacuno y cerdo ibérico.',
+      phone: '600 000 104', email: 'pedidos@carnes-de-la-sierra.example',
+      minOrderNote: '1 caja', deliveryDays: ['mon', 'thu'],
+      deliveryWindow: '07:00–11:00', categories: ['carne'], provinces: ['28', '40'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000105', slug: 'lonja-atlantica-ejemplo',
+      name: 'Lonja Atlántica (ejemplo)',
+      description: 'Ejemplo ficticio: pescado y marisco fresco de lonja.',
+      phone: '600 000 105', email: 'pedidos@lonja-atlantica.example',
+      minOrderAmount: '150', deliveryDays: ['tue', 'fri'],
+      deliveryWindow: '04:00–08:00', categories: ['pescado'], provinces: ['11', '21'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000106', slug: 'limpieza-profesional-sur-ejemplo',
+      name: 'Limpieza Profesional Sur (ejemplo)',
+      description: 'Ejemplo ficticio: productos y material de limpieza profesional.',
+      phone: '600 000 106', email: 'pedidos@limpieza-sur.example',
+      minOrderNote: 'Sin mínimo', deliveryDays: ['wed'],
+      deliveryWindow: '09:00–14:00', categories: ['limpieza'], provinces: ['41', '14'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000107', slug: 'congelados-del-norte-ejemplo',
+      name: 'Congelados del Norte (ejemplo)',
+      description: 'Ejemplo ficticio: congelados y precocinados.',
+      phone: '600 000 107', email: 'pedidos@congelados-norte.example',
+      minOrderAmount: '200', deliveryDays: ['mon', 'fri'],
+      deliveryWindow: '06:00–12:00', categories: ['congelados'], provinces: ['48', '20'] },
+    { ...base, id: '00000000-0000-4000-8000-000000000108', slug: 'pendiente-ejemplo',
+      name: 'Proveedor Pendiente (ejemplo)',
+      description: 'Ejemplo ficticio en pending: no debe aparecer en Descubrir.',
+      status: 'pending' as const, consentAt: null, consentNote: null, verifiedAt: null,
+      categories: ['carne'], provinces: ['14', '28'] },
+  ] as SupplierDirectoryEntryRecord[];
+}
 
 const emptyGlobal = (): Global => ({
   users: [], sessions: [], authTokens: [], authEvents: [], twoFactor: [], recoveryCodes: [],
@@ -98,10 +180,11 @@ const emptyGlobal = (): Global => ({
     createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
   }],
   memberships: [], invitations: [],
+  directoryEntries: demoDirectoryEntries(),
   billingCustomers: [], subscriptions: [], paymentRecords: [], billingEvents: [], billingTrials: [],
 });
 
-export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
+export class MemoryRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore, SupplierDirectoryStore, SupplierDirectoryAdminStore {
   private tenants = new Map<string, State>();
   private g: Global = emptyGlobal();
   private depth = 0;
@@ -122,7 +205,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
       const stamp = new Date().toISOString();
       loc = {
         id: globalThis.crypto.randomUUID(), tenantId: currentTenantId(),
-        name: tenant?.name || 'Local principal', address: null,
+        name: tenant?.name || 'Local principal', address: null, provinceCode: null,
         isPrimary: true, active: true, createdAt: stamp, updatedAt: stamp,
       };
       this.s.locations.push(loc);
@@ -140,7 +223,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   // ───── Locales (multilocal) ─────
   async createLocation(r: LocationRecord) {
     if (r.isPrimary && this.s.locations.some((l) => l.isPrimary)) throw new Error('UNIQUE constraint failed: locations primary');
-    this.s.locations.push({ ...clone(r), tenantId: currentTenantId() });
+    this.s.locations.push({ ...clone(r), provinceCode: r.provinceCode ?? null, tenantId: currentTenantId() });
   }
   async listLocations() {
     this.primaryLocation();
@@ -157,7 +240,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     if (r.isPrimary && this.s.locations.some((l) => l.id !== r.id && l.isPrimary)) {
       throw new Error('UNIQUE constraint failed: locations primary');
     }
-    this.s.locations[i] = { ...clone(r), tenantId: currentTenantId() };
+    this.s.locations[i] = { ...clone(r), provinceCode: r.provinceCode ?? null, tenantId: currentTenantId() };
     return true;
   }
 
@@ -298,13 +381,19 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   async findSupplierByName(name: string) { const s = this.s.suppliers.find((x) => x.name.toLowerCase() === name.toLowerCase()); return s ? clone(s) : null; }
   async createSupplier(s: Supplier) {
     if (this.s.suppliers.some((x) => x.name.toLowerCase() === s.name.toLowerCase())) throw new Error('UNIQUE constraint failed: suppliers.name');
-    this.s.suppliers.push(clone(s));
+    if (s.directoryEntryId && this.s.suppliers.some((x) => x.directoryEntryId === s.directoryEntryId)) {
+      throw new Error('UNIQUE constraint failed: suppliers.directory_entry_id');
+    }
+    this.s.suppliers.push({ ...clone(s), directoryEntryId: s.directoryEntryId ?? null });
   }
   async updateSupplier(s: Supplier) {
     const idx = this.s.suppliers.findIndex((x) => x.id === s.id);
     if (idx < 0) return false;
     if (this.s.suppliers.some((x) => x.id !== s.id && x.name.toLowerCase() === s.name.toLowerCase())) throw new Error('UNIQUE constraint failed: suppliers.name');
-    this.s.suppliers[idx] = clone(s);
+    if (s.directoryEntryId && this.s.suppliers.some((x) => x.id !== s.id && x.directoryEntryId === s.directoryEntryId)) {
+      throw new Error('UNIQUE constraint failed: suppliers.directory_entry_id');
+    }
+    this.s.suppliers[idx] = { ...clone(s), directoryEntryId: s.directoryEntryId ?? null };
     return true;
   }
   async deleteSupplier(id: string) {
@@ -552,7 +641,7 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     if (!state.locations.some((l) => l.isPrimary)) {
       state.locations.push({
         id: globalThis.crypto.randomUUID(), tenantId: tenant.id,
-        name: tenant.name || 'Local principal', address: null,
+        name: tenant.name || 'Local principal', address: null, provinceCode: null,
         isPrimary: true, active: true, createdAt: tenant.createdAt, updatedAt: tenant.updatedAt,
       });
     }
@@ -841,6 +930,63 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
     return this.s.deposits.length < n;
   }
 
+  // ───── Directorio de proveedores: fichas globales de ejemplo (demo) y
+  // propuestas por empresa, sin mezcla entre tenants ─────
+  async listVerifiedDirectoryEntries() {
+    return clone(this.g.directoryEntries
+      .filter((e) => e.status === 'verified')
+      .sort((a, b) => nocase(a.name, b.name)));
+  }
+  async getVerifiedDirectoryEntry(id: string) {
+    const x = this.g.directoryEntries.find((e) => e.id === id && e.status === 'verified');
+    return x ? clone(x) : null;
+  }
+  async createDirectorySuggestion(r: SupplierDirectorySuggestionRecord) {
+    this.s.directorySuggestions.push({ ...clone(r), tenantId: currentTenantId() });
+  }
+  async listDirectorySuggestions() {
+    return clone([...this.s.directorySuggestions]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async listDirectoryEntriesAdmin() {
+    return clone([...this.g.directoryEntries].sort((a, b) => nocase(a.name, b.name)));
+  }
+  async getDirectoryEntryAdmin(id: string) {
+    const x = this.g.directoryEntries.find((e) => e.id === id);
+    return x ? clone(x) : null;
+  }
+  async createDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord) {
+    if (this.g.directoryEntries.some((e) => e.slug === r.slug)) {
+      throw new Error('UNIQUE constraint failed: supplier_directory_entries.slug');
+    }
+    if (r.status === 'verified' && (!r.consentAt || !r.consentNote)) {
+      throw new Error('CHECK constraint failed: verified exige consentimiento');
+    }
+    this.g.directoryEntries.push(clone(r));
+  }
+  async updateDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord): Promise<boolean> {
+    const i = this.g.directoryEntries.findIndex((e) => e.id === r.id);
+    if (i < 0) return false;
+    if (r.status === 'verified' && (!r.consentAt || !r.consentNote)) {
+      throw new Error('CHECK constraint failed: verified exige consentimiento');
+    }
+    this.g.directoryEntries[i] = clone(r);
+    return true;
+  }
+  async listDirectorySuggestionsAdmin() {
+    const all = [...this.tenants.values()].flatMap((st) => st.directorySuggestions);
+    return clone(all.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }
+  async updateDirectorySuggestionStatusAdmin(
+    id: string, status: SupplierSuggestionStatus, updatedAt: string,
+  ): Promise<boolean> {
+    for (const st of this.tenants.values()) {
+      const x = st.directorySuggestions.find((r) => r.id === id);
+      if (x) { x.status = status; x.updatedAt = updatedAt; return true; }
+    }
+    return false;
+  }
+
   // ───── Brandium Sales: estado por empresa, sin mezcla entre tenants ─────
   async createSale(r: SaleRecord) {
     if (r.recipeId && !this.s.recipes.some((x) => x.id === r.recipeId)) throw new Error('FOREIGN KEY constraint failed');
@@ -989,6 +1135,6 @@ export class MemoryRepository implements Repository, AccountsStore, BillingStore
   }
 
   async backupTo(): Promise<void> { throw new Error('No disponible en la demo'); }
-  schemaVersion(): number { return 18; }
+  schemaVersion(): number { return 19; }
   close(): void { /* nada que cerrar */ }
 }

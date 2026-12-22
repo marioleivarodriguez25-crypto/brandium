@@ -50,6 +50,7 @@ export const ENTITLEMENT_KEYS = [
   'locationComparison', // comparativa entre locales (solo Grupo)
   'ocr', // OCR de albaranes/facturas (aún no existe)
   'scheduledReports', // informes programados CSV/PDF con historial (Profesional y Grupo)
+  'supplierDirectory', // directorio de proveedores Descubrir (incluido en los tres planes)
   'prioritySupport', // soporte prioritario
 ] as const;
 export type EntitlementKey = (typeof ENTITLEMENT_KEYS)[number];
@@ -110,6 +111,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       locationComparison: ent('Comparativa entre locales', false, true),
       ocr: ent('OCR de albaranes y facturas', false, false),
       scheduledReports: ent('Informes programados', false, true),
+      supplierDirectory: ent('Directorio de proveedores (Descubrir)', true, true),
       prioritySupport: ent('Soporte prioritario', false),
     },
   },
@@ -138,6 +140,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       locationComparison: ent('Comparativa entre locales', false, true),
       ocr: ent('OCR de albaranes y facturas', false, false),
       scheduledReports: ent('Informes programados', true, true),
+      supplierDirectory: ent('Directorio de proveedores (Descubrir)', true, true),
       prioritySupport: ent('Soporte prioritario', false),
     },
   },
@@ -168,6 +171,7 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
       locationComparison: ent('Comparativa entre locales', true, true),
       ocr: ent('OCR de albaranes y facturas', true, false),
       scheduledReports: ent('Informes programados', true, true),
+      supplierDirectory: ent('Directorio de proveedores (Descubrir)', true, true),
       prioritySupport: ent('Soporte prioritario', true),
     },
   },

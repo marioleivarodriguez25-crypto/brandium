@@ -84,7 +84,7 @@ async function makeRecipe(
 }
 
 test('esquema SQLite v11 y entitlement Sales disponible en Profesional/Grupo', () => {
-  assert.equal(SCHEMA_VERSION, 18);
+  assert.equal(SCHEMA_VERSION, 19);
   assert.equal(PLANS.profesional.entitlements.salesCsvImport.available, true);
   assert.equal(PLANS.profesional.entitlements.salesCsvImport.included, true);
   assert.equal(PLANS.grupo.entitlements.salesCsvImport.available, true);
@@ -112,7 +112,7 @@ test('migración SQLite v9→v10 con copia previa y datos intactos', async () =>
     raw.exec('DROP TABLE sales_history; DROP TABLE sales_product_mappings; DROP TABLE sales_records; PRAGMA user_version = 9;');
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 18);
+    assert.equal(upgraded.schemaVersion(), 19);
     assert.ok(readdirSync(dir).some((f) => f.includes('.pre-v10-') && f.endsWith('.bak')),
       'copia de seguridad previa a la migración v10');
     await inTenant(async () => {
@@ -676,7 +676,7 @@ test('memoria demo: ventas aisladas por empresa', async () => {
     assert.equal((await repo.listSales()).length, 0);
     assert.equal(await repo.getSale(record.id), null);
   }, TENANT_B);
-  assert.equal(repo.schemaVersion(), 18);
+  assert.equal(repo.schemaVersion(), 19);
 });
 
 test('HTTP Sales: CRUD, resumen, plantillas, informe e importación; empleado solo lee', async () => {

@@ -514,8 +514,8 @@ test('SQLite v18: una base v17 migra creando las tablas 2FA sin perder usuarios'
     raw.exec('DROP TABLE user_recovery_codes; DROP TABLE user_two_factor; PRAGMA user_version = 17;');
     raw.close();
     const upgraded = new SqliteRepository(path);
-    assert.equal(upgraded.schemaVersion(), 18);
-    assert.equal(SCHEMA_VERSION, 18);
+    assert.equal(upgraded.schemaVersion(), 19);
+    assert.equal(SCHEMA_VERSION, 19);
     const auth2 = new AuthService({
       store: upgraded, hash: fastHash, verify: fastVerify, twoFactorEncryptionKey: KEY,
     });

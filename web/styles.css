@@ -440,6 +440,14 @@ tr.row-total td { border-top: 1px solid var(--border); font-weight: 600; }
 .chip { border: 1px solid var(--border-strong); background: transparent; color: var(--text); border-radius: 99px; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
 .chip:hover { border-color: var(--green); color: var(--green); }
 .chip:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.chip[aria-pressed="true"] { border-color: var(--green); color: var(--green); background: var(--green-soft); }
+.directory-chips { margin: 0 0 16px; }
+.directory-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 16px; }
+.directory-card { display: flex; flex-direction: column; gap: 10px; }
+.directory-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.directory-card-head h3 { margin: 0; font-size: 16px; }
+.directory-card .detail-grid { margin: 0; }
+.directory-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; }
 .ai-question { align-self: flex-end; max-width: min(560px, 90%); background: var(--panel-3); border-radius: 14px 14px 4px 14px; padding: 10px 14px; font-size: 14px; }
 @media (max-width: 560px) { .ai-ask { flex-direction: column; } }
 .ai-answer .btn { justify-self: start; }

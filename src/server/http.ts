@@ -23,6 +23,7 @@ import type { SmartImportService } from '../services/smartImportService.ts';
 import type { ScheduledReportsService } from '../services/scheduledReportsService.ts';
 import type { DepositsService } from '../services/depositsService.ts';
 import type { LocationsService } from '../services/locationsService.ts';
+import type { SupplierDirectoryService } from '../services/supplierDirectoryService.ts';
 import { isSmartImportKind } from '../imports/definitions.ts';
 import { StripeApiError } from '../billing/stripeClient.ts';
 import { MAX_RESTORE_BYTES } from '../services/backupService.ts';
@@ -56,6 +57,8 @@ export interface AdminServices {
   deposits?: DepositsService;
   /** Locales (multilocal): CRUD y comparativa por periodo. */
   locations?: LocationsService;
+  /** Directorio de proveedores (Descubrir): fichas verificadas y propuestas. */
+  supplierDirectory?: SupplierDirectoryService;
   /** S7: readiness (BD disponible) y token de métricas. Sin token, /api/metrics responde 404. */
   readiness?: () => Promise<boolean>;
   metricsToken?: string;
@@ -768,6 +771,31 @@ function buildRoutes({ kitchen, purchasing, finance, reports, advisor, admin }: 
         sendResult(c.res, await locations.update(lctx(c), c.id, await readJson(c.req))));
       add('PUT', '/api/locations/:id', async (c) =>
         sendResult(c.res, await locations.update(lctx(c), c.id, await readJson(c.req))));
+    }
+
+    // Directorio de proveedores (Descubrir): fichas verificadas por
+    // provincia/categoría, añadir en un toque (idempotente) y propuestas.
+    // Las rutas fijas (suggestions) van antes que :id. Sin escritura
+    // global por API: el alta de fichas es solo del CLI interno.
+    if (admin.supplierDirectory) {
+      const directory = admin.supplierDirectory;
+      const sctx2 = (c: Ctx) => ({ tenantId: c.auth!.tenant.id, userId: c.auth!.user.id, role: c.auth!.tenantRole });
+      add('GET', '/api/supplier-directory', async (c) =>
+        sendResult(c.res, await directory.list(sctx2(c), {
+          ...(c.query.get('province') ? { province: c.query.get('province') as string } : {}),
+          ...(c.query.get('category') ? { category: c.query.get('category') as string } : {}),
+          ...(c.query.get('q') ? { q: c.query.get('q') as string } : {}),
+        })));
+      add('GET', '/api/supplier-directory/suggestions', async (c) =>
+        sendResult(c.res, await directory.listSuggestions(sctx2(c))));
+      add('POST', '/api/supplier-directory/suggestions', async (c) =>
+        sendResult(c.res, await directory.createSuggestion(sctx2(c), await readJson(c.req)), 201));
+      add('GET', '/api/supplier-directory/:id', async (c) =>
+        sendResult(c.res, await directory.detail(sctx2(c), c.id)));
+      add('POST', '/api/supplier-directory/:id/add', async (c) => {
+        const result = await directory.add(sctx2(c), c.id);
+        sendResult(c.res, result, result.ok && result.value.created ? 201 : 200);
+      });
     }
 
     // Centro de privacidad (S6). Documentos en borrador pendiente de revisión jurídica;

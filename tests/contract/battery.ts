@@ -244,7 +244,7 @@ export function defineContract(label: string, open: () => Promise<Harness>, opts
       assert.equal(primary.active, true);
       const second = {
         id: f.uuid(), tenantId: DEFAULT_TENANT_ID, name: `Local ${f.uuid().slice(0, 6)}`,
-        address: null, isPrimary: false, active: true,
+        address: null, provinceCode: null, isPrimary: false, active: true,
         createdAt: '2026-03-01T10:00:00.000Z', updatedAt: '2026-03-01T10:00:00.000Z',
       };
       await r.createLocation(second);

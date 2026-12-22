@@ -1,13 +1,21 @@
-// Proveedores: listado, alta/edición, borrado protegido y ficha con historial de compras y precios.
-import { api, ApiError } from '../api.js';
+// Proveedores: «Mis proveedores» (listado, alta/edición, borrado protegido
+// y ficha con historial) y «Descubrir» (directorio de proveedores
+// verificados por provincia y categoría, añadir en un toque y proponer).
+import { api, ApiError, selectedLocationId } from '../api.js';
+import {
+  SPANISH_PROVINCES, SUPPLIER_DIRECTORY_CATEGORIES,
+  SUPPLIER_DIRECTORY_CATEGORY_LABELS, DELIVERY_DAY_LABELS,
+  SUPPLIER_SUGGESTION_STATUS_LABELS, provinceName,
+} from '/shared/supplierDirectory.js';
+import { canTenant } from '../session.js';
 import { UNITS } from '/shared/engine/index.js';
 import { validateSupplierInput } from '/shared/validationPurchasing.js';
 import { h, clear, icon, money, moneyUnit, qty, dateOnly } from '../dom.js';
-import { field, textInput, applyErrors } from '../forms.js';
+import { field, textInput, select, applyErrors } from '../forms.js';
 import { confirmDialog, emptyState, errorState, kpi, loadingState, openDialog, toast } from '../ui.js';
 import { purchaseBadge } from './purchasesTab.js';
 
-export function mount(container) {
+function mountMine(container) {
   const root = h('div', { class: 'stack' }, loadingState());
   container.append(root);
   let all = [];
@@ -134,4 +142,349 @@ export function mountDetail(container, { id }) {
       clear(root).append(e instanceof ApiError && e.status === 404 ? h('div', { class: 'empty' }, h('h2', null, 'Proveedor no encontrado'), h('a', { class: 'btn btn-primary', href: '#/purchases/suppliers' }, 'Volver a proveedores')) : errorState(e));
     }
   })();
+}
+
+// ───────── Descubrir: directorio de proveedores verificados ─────────
+
+function mountDiscover(container) {
+  const root = h('div', { class: 'stack' }, loadingState());
+  container.append(root);
+  const canWrite = canTenant('manager'); // employee lee, no añade ni propone
+  const canManage = canTenant('admin'); // guardar la provincia del local: settings:write
+  let province = '';
+  let category = '';
+  let query = '';
+  let entries = [];
+  let suggestions = [];
+  let location = null; // local activo/principal y su provincia guardada
+  let loadError = null;
+  let searchTimer = null;
+
+  const provinceLabel = (code) => (code ? provinceName(code) : 'todas las provincias');
+  const minOrderText = (e) => (e.minOrderAmount ? `${money(e.minOrderAmount)}` : e.minOrderNote);
+  const deliveryText = (e) => [
+    e.deliveryDays?.length ? e.deliveryDays.map((d) => DELIVERY_DAY_LABELS[d]).join(', ') : null,
+    e.deliveryWindow,
+  ].filter(Boolean).join(' · ');
+
+  async function fetchEntries() {
+    const data = await api.supplierDirectory({ province, category, q: query });
+    entries = data.entries ?? [];
+  }
+
+  async function load() {
+    clear(root).append(loadingState());
+    try {
+      const [locs, sugg] = await Promise.all([
+        api.locations().catch(() => ({ locations: [] })),
+        api.supplierDirectorySuggestions().catch(() => ({ suggestions: [] })),
+      ]);
+      const list = locs.locations ?? [];
+      location = list.find((l) => l.id === selectedLocationId())
+        ?? list.find((l) => l.isPrimary) ?? list[0] ?? null;
+      province = location?.provinceCode ?? '';
+      suggestions = sugg.suggestions ?? [];
+      await fetchEntries();
+      loadError = null;
+      draw();
+    } catch (e) {
+      loadError = e;
+      clear(root).append(errorState(e, () => load()));
+    }
+  }
+
+  async function refresh() {
+    const host = root.querySelector('.directory-results');
+    if (host) clear(host).append(loadingState(2));
+    try {
+      await fetchEntries();
+      loadError = null;
+      draw();
+    } catch (e) {
+      if (host) clear(host).append(errorState(e, () => refresh()));
+      else toast(e.message, 'error');
+    }
+  }
+
+  async function saveProvince() {
+    if (!location || !province) return;
+    try {
+      const updated = await api.updateLocation(location.id, { provinceCode: province });
+      location = { ...location, provinceCode: updated.provinceCode ?? province };
+      toast(`Provincia de «${location.name}» guardada: ${provinceLabel(province)}`);
+      draw();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  async function addEntry(entry, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await api.addSupplierFromDirectory(entry.id);
+      entry.alreadyAdded = true;
+      entry.addedSupplierId = r.supplier?.id ?? entry.addedSupplierId;
+      toast(r.created
+        ? `«${entry.name}» añadido a Mis proveedores`
+        : `«${entry.name}» ya estaba en Mis proveedores`);
+      draw();
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      // 409: ya hay un proveedor manual con ese nombre; no se fusiona nada.
+      toast(e.message, 'error');
+    }
+  }
+
+  function addButton(entry) {
+    if (entry.alreadyAdded) {
+      return h('button', { class: 'btn btn-sm', type: 'button', disabled: true }, 'Añadido ✓');
+    }
+    const btn = h('button', {
+      class: 'btn btn-sm btn-primary', type: 'button', disabled: !canWrite,
+      title: canWrite ? null : 'Tu rol es de solo lectura',
+      onClick: () => addEntry(entry, btn),
+    }, 'Añadir a mis proveedores');
+    return btn;
+  }
+
+  function entryCard(entry) {
+    const meta = [
+      ['Reparte en', entry.provinces.map((p) => provinceName(p)).join(', ')],
+      ['Pedido mínimo', minOrderText(entry)],
+      ['Entrega', deliveryText(entry)],
+      ['Contacto', [entry.contactName, entry.phone, entry.email].filter(Boolean).join(' · ')],
+    ].filter(([, v]) => v);
+    return h('article', { class: 'panel directory-card' },
+      h('div', { class: 'directory-card-head' },
+        h('h3', null, entry.name),
+        h('div', { class: 'status-line' },
+          entry.featured ? h('span', { class: 'badge good' }, 'Destacado') : null,
+          entry.isExample ? h('span', { class: 'badge demo' }, 'Ejemplo') : null)),
+      h('div', { class: 'status-line' },
+        entry.categories.map((c) => h('span', { class: 'badge info' },
+          SUPPLIER_DIRECTORY_CATEGORY_LABELS[c]))),
+      entry.description ? h('p', { class: 'muted' }, entry.description) : null,
+      h('dl', { class: 'detail-grid' },
+        meta.flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)])),
+      h('div', { class: 'directory-card-actions' },
+        h('button', {
+          class: 'btn btn-sm', type: 'button', onClick: () => openDetail(entry),
+        }, 'Ver ficha'),
+        addButton(entry)));
+  }
+
+  async function openDetail(entry) {
+    let detail = entry;
+    try {
+      detail = await api.supplierDirectoryEntry(entry.id);
+      Object.assign(entry, detail);
+    } catch { /* se muestra la ficha ya cargada */ }
+    const rows = [
+      ['Qué vende', detail.description],
+      ['Categorías', detail.categories.map((c) => SUPPLIER_DIRECTORY_CATEGORY_LABELS[c]).join(', ')],
+      ['Zona de reparto', detail.provinces.map((p) => provinceName(p)).join(', ')],
+      ['Pedido mínimo', minOrderText(detail)],
+      ['Días y horario de entrega', deliveryText(detail)],
+      ['Persona de contacto', detail.contactName],
+      ['Teléfono', detail.phone],
+      ['Correo electrónico', detail.email],
+      ['Web', detail.website],
+    ].filter(([, v]) => v);
+    const body = h('div', { class: 'stack' },
+      h('div', { class: 'status-line' },
+        detail.featured ? h('span', { class: 'badge good' }, 'Destacado') : null,
+        detail.isExample ? h('span', { class: 'badge demo' }, 'Ejemplo ficticio de la demo') : null),
+      h('dl', { class: 'detail-grid' },
+        rows.flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)])),
+      h('p', { class: 'muted' },
+        'Sin precios de productos: Brandium no conoce los precios del proveedor hasta que registras tus compras.'));
+    const add = addButton(detail);
+    const { close } = openDialog({
+      title: detail.name, body,
+      footer: [h('button', { class: 'btn', type: 'button', onClick: () => close() }, 'Cerrar'), add],
+    });
+    add.addEventListener('click', () => { if (canWrite && !detail.alreadyAdded) close(); });
+  }
+
+  function openSuggest() {
+    const f = {
+      name: field({ label: 'Nombre del proveedor', control: textInput('', { maxlength: 160 }), span2: true }),
+      category: field({
+        label: 'Categoría',
+        control: select(SUPPLIER_DIRECTORY_CATEGORIES.map((c) => ({
+          value: c, label: SUPPLIER_DIRECTORY_CATEGORY_LABELS[c],
+        })), category || 'carne'),
+      }),
+      provinceCode: field({
+        label: 'Provincia de reparto',
+        control: select(SPANISH_PROVINCES.map((p) => ({ value: p.code, label: p.name })),
+          province || location?.provinceCode || '14'),
+      }),
+      contact: field({
+        label: 'Contacto si lo conoces (opcional)',
+        hint: 'Teléfono, correo o web. Solo se usa para revisar la propuesta; no se publica sin permiso del proveedor.',
+        control: textInput('', { maxlength: 200 }), span2: true,
+      }),
+      notes: field({ label: 'Notas (opcional)', control: textInput('', { maxlength: 500 }), span2: true }),
+    };
+    const form = h('form', { id: 'suggest-form', novalidate: true },
+      h('div', { class: 'form-grid' }, Object.values(f).map((x) => x.el)));
+    const save = h('button', { class: 'btn btn-primary', type: 'submit', form: 'suggest-form' },
+      'Enviar propuesta');
+    const { close } = openDialog({
+      title: 'Proponer un proveedor',
+      body: h('div', { class: 'stack' },
+        h('p', { class: 'muted' },
+          'La propuesta entra como pendiente y no se publica hasta verificarla con el proveedor y registrar su permiso.'),
+        form),
+      footer: [h('button', { class: 'btn', type: 'button', onClick: () => close() }, 'Cancelar'), save],
+    });
+    f.name.control.focus();
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = {
+        name: f.name.control.value, category: f.category.control.value,
+        provinceCode: f.provinceCode.control.value,
+        contact: f.contact.control.value || null, notes: f.notes.control.value,
+      };
+      save.disabled = true;
+      try {
+        const created = await api.createSupplierDirectorySuggestion(data);
+        suggestions = [created, ...suggestions];
+        close();
+        toast('Propuesta enviada: queda pendiente de verificar con el proveedor');
+        draw();
+      } catch (err) {
+        save.disabled = false;
+        if (err instanceof ApiError && err.status === 400 && Object.keys(err.fields).length) {
+          applyErrors(f, err.fields);
+          form.querySelector('.invalid')?.focus();
+        } else toast(err.message, 'error');
+      }
+    });
+  }
+
+  function provinceNotice() {
+    const saved = location?.provinceCode ?? null;
+    if (!location) return null;
+    if (!saved) {
+      return h('div', { class: 'notice' },
+        `¿En qué provincia está tu local? Elige una para ver proveedores que reparten allí. `,
+        canManage && province
+          ? h('button', { class: 'btn btn-sm', type: 'button', onClick: saveProvince },
+            `Guardar ${provinceLabel(province)} como provincia de «${location.name}»`)
+          : h('span', null, canManage
+            ? 'Al elegirla podrás guardarla en tu local.'
+            : 'Puedes buscar en cualquier provincia; guardarla en el local solo puede hacerlo el propietario o un administrador.'));
+    }
+    if (province !== saved) {
+      return h('div', { class: 'notice' },
+        `Estás buscando en ${provinceLabel(province)}; la provincia guardada de «${location.name}» es ${provinceLabel(saved)}. `,
+        canManage && province
+          ? h('button', { class: 'btn btn-sm', type: 'button', onClick: saveProvince },
+            `Guardar ${provinceLabel(province)} en «${location.name}»`)
+          : null);
+    }
+    return null;
+  }
+
+  function draw() {
+    clear(root);
+    const provinceSelect = select(
+      [{ value: '', label: 'Todas las provincias' },
+        ...SPANISH_PROVINCES.map((p) => ({ value: p.code, label: p.name }))],
+      province);
+    provinceSelect.setAttribute('aria-label', 'Provincia de reparto');
+    provinceSelect.addEventListener('change', () => { province = provinceSelect.value; refresh(); });
+    const search = h('input', {
+      class: 'input', type: 'search', placeholder: 'Buscar proveedor',
+      'aria-label': 'Buscar en el directorio', value: query,
+    });
+    search.addEventListener('input', () => {
+      query = search.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(refresh, 300);
+    });
+    const chips = [{ value: '', label: 'Todas' },
+      ...SUPPLIER_DIRECTORY_CATEGORIES.map((c) => ({
+        value: c, label: SUPPLIER_DIRECTORY_CATEGORY_LABELS[c],
+      }))].map((c) => h('button', {
+      class: 'chip', type: 'button',
+      'aria-pressed': category === c.value ? 'true' : 'false',
+      onClick: () => { category = c.value; refresh(); },
+    }, c.label));
+
+    const results = h('div', { class: 'directory-results stack' });
+    if (loadError) {
+      results.append(errorState(loadError, () => refresh()));
+    } else if (entries.length === 0) {
+      results.append(emptyState({
+        title: province
+          ? `Todavía no hay proveedores verificados en ${provinceLabel(province)}`
+          : 'Todavía no hay proveedores verificados',
+        text: 'Solo aparecen fichas confirmadas con el proveedor y con su permiso. Si falta el tuyo, propónlo y lo verificamos antes de publicarlo.',
+        actions: canWrite
+          ? [h('button', { class: 'btn btn-primary', type: 'button', onClick: openSuggest },
+            'Proponer un proveedor')]
+          : [],
+      }));
+    } else {
+      results.append(h('div', { class: 'directory-grid' }, entries.map(entryCard)));
+    }
+
+    root.append(
+      h('p', { class: 'muted' },
+        'Proveedores verificados que reparten en tu provincia. Añade uno en un toque y quedará en Mis proveedores, listo para precios, ingredientes y compras.'),
+      canWrite ? null : h('div', { class: 'notice' },
+        'Tu rol es de solo lectura: puedes descubrir y ver fichas, pero añadir o proponer proveedores debe hacerlo un gestor, administrador o el propietario.'),
+      h('div', { class: 'toolbar' },
+        h('div', { class: 'toolbar-filters' }, provinceSelect, search),
+        canWrite
+          ? h('button', { class: 'btn', type: 'button', onClick: openSuggest }, '¿Falta tu proveedor?')
+          : null),
+      h('div', { class: 'ai-chips directory-chips' }, chips),
+      provinceNotice(),
+      results,
+      suggestions.length ? h('div', { class: 'panel' },
+        h('div', { class: 'panel-title' }, 'Tus propuestas'),
+        h('div', { class: 'stack' }, suggestions.map((s) => h('div', { class: 'status-line' },
+          h('strong', null, s.name),
+          h('span', { class: 'badge info' }, SUPPLIER_DIRECTORY_CATEGORY_LABELS[s.category] ?? s.category),
+          h('span', { class: 'muted' }, provinceName(s.provinceCode)),
+          h('span', { class: 'badge' }, SUPPLIER_SUGGESTION_STATUS_LABELS[s.status] ?? s.status))))) : null,
+      h('div', { class: 'notice' },
+        h('strong', null, '¿Eres proveedor? '),
+        'Si repartes a hostelería y quieres aparecer en Descubrir, contacta con el equipo de Brandium. '
+        + 'La ficha solo se publica tras confirmar tus datos y con tu permiso; no prometemos clientes ni visitas.'),
+    );
+  }
+
+  load();
+}
+
+// ───────── Proveedores: Mis proveedores / Descubrir ─────────
+
+export function mount(container) {
+  let tab = 'mine';
+  const host = h('div');
+  const nav = h('nav', { class: 'tabs', 'aria-label': 'Secciones de Proveedores' });
+  const drawNav = () => {
+    clear(nav).append(
+      ...[['mine', 'Mis proveedores'], ['discover', 'Descubrir']].map(([id, label]) =>
+        h('a', {
+          class: 'tab', href: '#/purchases/suppliers',
+          'aria-current': tab === id ? 'page' : null,
+          onClick: (e) => {
+            e.preventDefault();
+            if (tab === id) return;
+            tab = id;
+            drawNav();
+            clear(host);
+            if (tab === 'mine') mountMine(host); else mountDiscover(host);
+          },
+        }, label)));
+  };
+  drawNav();
+  container.append(nav, host);
+  mountMine(host);
 }

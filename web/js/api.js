@@ -225,6 +225,16 @@ export const api = {
   createSupplier: (body) => request('POST', '/api/suppliers', body),
   updateSupplier: (id, body) => request('PUT', `/api/suppliers/${id}`, body),
   deleteSupplier: (id) => request('DELETE', `/api/suppliers/${id}`),
+  // Directorio de proveedores (Descubrir): fichas verificadas por
+  // provincia/categoría, añadir en un toque y propuestas propias.
+  supplierDirectory: (filters = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '' && v !== null && v !== undefined));
+    return request('GET', `/api/supplier-directory${q.size ? `?${q}` : ''}`);
+  },
+  supplierDirectoryEntry: (id) => request('GET', `/api/supplier-directory/${encodeURIComponent(id)}`),
+  addSupplierFromDirectory: (id) => request('POST', `/api/supplier-directory/${encodeURIComponent(id)}/add`, {}),
+  supplierDirectorySuggestions: () => request('GET', '/api/supplier-directory/suggestions'),
+  createSupplierDirectorySuggestion: (body) => request('POST', '/api/supplier-directory/suggestions', body),
   // Compras
   purchases: (filters = {}) => {
     const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '' && v !== null && v !== undefined));

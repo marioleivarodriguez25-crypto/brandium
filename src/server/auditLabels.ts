@@ -2,7 +2,7 @@
 const ENTITY: Record<string, string> = {
   ingredients: 'ingrediente', recipes: 'receta', suppliers: 'proveedor', purchases: 'compra', finance: 'movimiento financiero',
   demo: 'datos de demostración', settings: 'ajustes del negocio', users: 'usuario', inventory: 'inventario',
-  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada', sales: 'venta', import: 'importación inteligente', locations: 'local', deposits: 'fianza',
+  billing: 'facturación', privacy: 'privacidad', onboarding: 'configuración inicial', notifications: 'notificaciones', account: 'cuenta', beta: 'beta privada', sales: 'venta', import: 'importación inteligente', locations: 'local', deposits: 'fianza', 'supplier-directory': 'directorio de proveedores',
 };
 const TAILS: Record<string, string> = {
   receive: 'Recibir compra', void: 'Anular compra', movements: 'Registrar movimiento de inventario', 'min-stock': 'Cambiar stock mínimo',
@@ -35,6 +35,11 @@ export function describeRequest(method: string, segments: string[]): { action: s
     if (tail === 'revert') return { action: 'Revertir importación inteligente', entity };
     if (segments[2] === 'invoices') return { action: tail === 'confirm' ? 'Confirmar factura revisada' : tail === 'review' ? 'Revisar factura' : 'Subir factura', entity: 'factura' };
     return { action: 'Operación de importación inteligente', entity };
+  }
+  if (area === 'supplier-directory') {
+    if (tail === 'add') return { action: 'Añadir proveedor desde Descubrir', entity };
+    if (tail === 'suggestions') return { action: 'Proponer un proveedor para Descubrir', entity };
+    return { action: 'Operación del directorio de proveedores', entity };
   }
   if (area === 'beta') return { action: method === 'POST' ? 'Enviar comentario de la beta' : 'Gestionar comentario de la beta', entity };
   if (area === 'privacy') {

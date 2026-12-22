@@ -26,6 +26,11 @@ import { SqliteRepository } from './sqlite.ts';
 const TABLES = [
   'tenants', 'users', 'user_two_factor', 'user_recovery_codes', 'memberships', 'invitations',
   'locations',
+  // Directorio global antes que suppliers (directory_entry_id lo referencia)
+  // y propuestas tras las empresas; escribir fichas exige heredar de
+  // brandium_directory_admin (ver SET LOCAL ROLE más abajo).
+  'supplier_directory_entries', 'supplier_directory_categories',
+  'supplier_directory_provinces', 'supplier_directory_suggestions',
   'suppliers', 'ingredients', 'ingredient_location_stock', 'recipes', 'recipe_lines',
   'purchases', 'purchase_lines', 'ingredient_price_history',
   'inventory_movements', 'finance_entries', 'deposits', 'settings', 'audit_log',
@@ -82,6 +87,13 @@ export async function importSqliteToPostgres(sqlitePath: string, pool: PgPool): 
           if (cols.length === 0) throw new Error(`La tabla ${table} no tiene columnas compatibles entre SQLite y PostgreSQL`);
           const order = srcCols.includes('seq') ? ' ORDER BY seq' : srcCols.includes('id') ? ' ORDER BY id' : '';
           const rows = db.prepare(`SELECT * FROM ${ident(table)}${order}`).all() as Array<Record<string, unknown>>;
+          const isDirectoryGlobal = table.startsWith('supplier_directory_')
+            && table !== 'supplier_directory_suggestions';
+          if (isDirectoryGlobal && rows.length > 0) {
+            // La RLS del directorio solo deja escribir al rol admin: el
+            // usuario de importación debe heredar de él para esta tabla.
+            await client.query('SET LOCAL ROLE brandium_directory_admin');
+          }
 
           let inserted = 0;
           let currentTenant: string | null = null;
@@ -150,6 +162,9 @@ export async function importSqliteToPostgres(sqlitePath: string, pool: PgPool): 
               values,
             );
             if (res.rows.length > 0) inserted += 1;
+          }
+          if (isDirectoryGlobal && rows.length > 0) {
+            await client.query('RESET ROLE');
           }
           report.push({ table, read: rows.length, inserted, skipped: rows.length - inserted });
         }

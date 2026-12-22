@@ -11,6 +11,12 @@ export interface LocationRecord {
   tenantId: string;
   name: string;
   address: string | null;
+  /**
+   * Provincia del local (código INE de la lista cerrada compartida) o null
+   * si aún no se ha elegido. La usa Descubrir como provincia por defecto;
+   * nunca se adivina parseando la dirección.
+   */
+  provinceCode?: string | null;
   /** Local principal: destino por defecto de registros sin local indicado. */
   isPrimary: boolean;
   active: boolean;

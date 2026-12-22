@@ -29,6 +29,11 @@ import type { SmartImportKind } from '../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../deposits/store.ts';
 import type { LocationRecord, LocationsStore } from '../locations/store.ts';
+import type {
+  SupplierDirectoryAdminStore, SupplierDirectoryEntryRecord,
+  SupplierDirectoryStore, SupplierDirectorySuggestionRecord,
+} from '../supplier-directory/store.ts';
+import type { SupplierSuggestionStatus } from '../shared/supplierDirectory.ts';
 import { Decimal } from '../shared/engine/decimal.ts';
 
 /**
@@ -38,7 +43,7 @@ import { Decimal } from '../shared/engine/decimal.ts';
  */
 
 /** Versión del esquema (PRAGMA user_version). 0 = bases de las fases 1 y 2 (sin inventario ni compras). */
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 /** Esquema base (versión 0). Las mejoras posteriores se aplican SIEMPRE mediante migraciones. */
 const BASE_SCHEMA = `
@@ -778,6 +783,80 @@ CREATE TABLE IF NOT EXISTS user_recovery_codes (
 );
 CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON user_recovery_codes(user_id);
 `;
+
+/** Migración v19 (directorio de proveedores): fichas globales de Descubrir
+ *  (solo verified se lista; is_example rechazado: las ficticias viven solo
+ *  en la demo en memoria), categorías/provincias muchos a muchos,
+ *  propuestas por empresa, suppliers.directory_entry_id con único parcial
+ *  por empresa y locations.province_code. Sin RLS en SQLite: el servicio
+ *  filtra verified y las propuestas van por tenant_id. En PostgreSQL
+ *  manda 0018 con RLS + FORCE y escritura solo del rol admin. */
+const MIGRATION_V19_TABLES = `
+CREATE TABLE IF NOT EXISTS supplier_directory_entries (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 160),
+  description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 1000),
+  contact_name TEXT,
+  phone TEXT,
+  email TEXT,
+  website TEXT,
+  tax_id TEXT,
+  min_order_amount TEXT,
+  min_order_note TEXT,
+  delivery_days TEXT NOT NULL DEFAULT '[]',
+  delivery_window TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','verified','suspended','retired')),
+  consent_at TEXT,
+  consent_note TEXT,
+  verified_at TEXT,
+  verified_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  featured_from TEXT,
+  featured_until TEXT,
+  is_example INTEGER NOT NULL DEFAULT 0 CHECK (is_example = 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (status <> 'verified' OR (consent_at IS NOT NULL AND consent_note IS NOT NULL)),
+  CHECK ((featured_from IS NULL) = (featured_until IS NULL)),
+  CHECK (featured_from IS NULL OR featured_until >= featured_from)
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_directory_status_name
+  ON supplier_directory_entries(status, name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS supplier_directory_categories (
+  entry_id TEXT NOT NULL REFERENCES supplier_directory_entries(id) ON DELETE CASCADE,
+  category TEXT NOT NULL CHECK (category IN
+    ('carne','pescado','fruta_verdura','bebidas','congelados','limpieza')),
+  PRIMARY KEY (entry_id, category)
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_directory_categories_category
+  ON supplier_directory_categories(category, entry_id);
+CREATE TABLE IF NOT EXISTS supplier_directory_provinces (
+  entry_id TEXT NOT NULL REFERENCES supplier_directory_entries(id) ON DELETE CASCADE,
+  province_code TEXT NOT NULL CHECK (province_code IN ('01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','32','33','34','35','36','37','38','39','40','41','42','43','44','45','46','47','48','49','50','51','52')),
+  PRIMARY KEY (entry_id, province_code)
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_directory_provinces_province
+  ON supplier_directory_provinces(province_code, entry_id);
+CREATE TABLE IF NOT EXISTS supplier_directory_suggestions (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 160),
+  category TEXT NOT NULL CHECK (category IN
+    ('carne','pescado','fruta_verdura','bebidas','congelados','limpieza')),
+  province_code TEXT NOT NULL CHECK (province_code IN ('01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','32','33','34','35','36','37','38','39','40','41','42','43','44','45','46','47','48','49','50','51','52')),
+  contact TEXT,
+  notes TEXT NOT NULL DEFAULT '' CHECK (length(notes) <= 500),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','reviewing','accepted','rejected')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_directory_suggestions_tenant
+  ON supplier_directory_suggestions(tenant_id, created_at DESC);
+`;
+
 const TENANT_TABLES = [
   'suppliers', 'ingredients', 'recipes', 'recipe_lines', 'purchases', 'purchase_lines',
   'ingredient_price_history', 'inventory_movements', 'finance_entries', 'audit_log',
@@ -823,7 +902,7 @@ function toRecipe(r: Row, lines: RecipeLine[]): Recipe {
   };
 }
 
-export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
+export class SqliteRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore, SupplierDirectoryStore, SupplierDirectoryAdminStore {
   private readonly db: DatabaseSync;
 
   constructor(path: string) {
@@ -1089,6 +1168,31 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
         throw err;
       }
     }
+    if (version < 19) {
+      if (version >= 1) this.backupBeforeMigration(path, 19);
+      this.db.exec('BEGIN');
+      try {
+        this.migrateV19();
+        this.db.exec('PRAGMA user_version = 19');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+
+  /** v19 directorio de proveedores: tablas globales + propuestas por
+   *  empresa, origen en suppliers y provincia en locations. */
+  private migrateV19(): void {
+    this.db.exec(MIGRATION_V19_TABLES);
+    this.addColumn('suppliers', 'directory_entry_id',
+      'TEXT REFERENCES supplier_directory_entries(id) ON DELETE SET NULL');
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_suppliers_tenant_directory_entry
+      ON suppliers(tenant_id, directory_entry_id) WHERE directory_entry_id IS NOT NULL`);
+    this.addColumn('locations', 'province_code',
+      "TEXT CHECK (province_code IS NULL OR province_code IN ('01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','32','33','34','35','36','37','38','39','40','41','42','43','44','45','46','47','48','49','50','51','52'))");
   }
 
   /** v17 fianzas-proveedor: supplier_id opcional en deposits (NULL = solo
@@ -1874,6 +1978,162 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     return Number(res.changes) > 0;
   }
 
+  // ───── Directorio de proveedores (Descubrir, v19) ─────
+  // Global sin tenant: la app solo lee verified (el servicio recorta la
+  // vista pública); la escritura global es solo del CLI admin con acceso
+  // al fichero. Propuestas por empresa, siempre acotadas por tenant_id.
+  private directoryEntryFrom(r: Row): SupplierDirectoryEntryRecord {
+    const cats = this.db.prepare(
+      'SELECT category FROM supplier_directory_categories WHERE entry_id = ? ORDER BY category',
+    ).all(r.id as string) as Row[];
+    const provs = this.db.prepare(
+      'SELECT province_code FROM supplier_directory_provinces WHERE entry_id = ? ORDER BY province_code',
+    ).all(r.id as string) as Row[];
+    return {
+      id: r.id as string, slug: r.slug as string, name: r.name as string,
+      description: r.description as string,
+      contactName: (r.contact_name as string | null) ?? null,
+      phone: (r.phone as string | null) ?? null,
+      email: (r.email as string | null) ?? null,
+      website: (r.website as string | null) ?? null,
+      taxId: (r.tax_id as string | null) ?? null,
+      minOrderAmount: (r.min_order_amount as string | null) ?? null,
+      minOrderNote: (r.min_order_note as string | null) ?? null,
+      deliveryDays: JSON.parse(r.delivery_days as string) as SupplierDirectoryEntryRecord['deliveryDays'],
+      deliveryWindow: (r.delivery_window as string | null) ?? null,
+      categories: cats.map((c) => c.category) as SupplierDirectoryEntryRecord['categories'],
+      provinces: provs.map((c) => c.province_code) as SupplierDirectoryEntryRecord['provinces'],
+      status: r.status as SupplierDirectoryEntryRecord['status'],
+      consentAt: (r.consent_at as string | null) ?? null,
+      consentNote: (r.consent_note as string | null) ?? null,
+      verifiedAt: (r.verified_at as string | null) ?? null,
+      verifiedBy: (r.verified_by as string | null) ?? null,
+      featuredFrom: (r.featured_from as string | null) ?? null,
+      featuredUntil: (r.featured_until as string | null) ?? null,
+      isExample: r.is_example === 1,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async listVerifiedDirectoryEntries(): Promise<SupplierDirectoryEntryRecord[]> {
+    return (this.db.prepare(
+      "SELECT * FROM supplier_directory_entries WHERE status = 'verified' ORDER BY name COLLATE NOCASE",
+    ).all() as Row[]).map((r) => this.directoryEntryFrom(r));
+  }
+  async getVerifiedDirectoryEntry(id: string): Promise<SupplierDirectoryEntryRecord | null> {
+    const r = this.db.prepare(
+      "SELECT * FROM supplier_directory_entries WHERE id = ? AND status = 'verified'",
+    ).get(id) as Row | undefined;
+    return r ? this.directoryEntryFrom(r) : null;
+  }
+  private suggestionFrom(r: Row): SupplierDirectorySuggestionRecord {
+    return {
+      id: r.id as string, tenantId: r.tenant_id as string, name: r.name as string,
+      category: r.category as SupplierDirectorySuggestionRecord['category'],
+      provinceCode: r.province_code as SupplierDirectorySuggestionRecord['provinceCode'],
+      contact: (r.contact as string | null) ?? null,
+      notes: r.notes as string,
+      status: r.status as SupplierDirectorySuggestionRecord['status'],
+      createdBy: (r.created_by as string | null) ?? null,
+      createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+    };
+  }
+  async createDirectorySuggestion(r: SupplierDirectorySuggestionRecord): Promise<void> {
+    this.db.prepare(
+      `INSERT INTO supplier_directory_suggestions
+         (id, tenant_id, name, category, province_code, contact, notes, status, created_by, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(r.id, this.tid(), r.name, r.category, r.provinceCode, r.contact, r.notes,
+      r.status, r.createdBy, r.createdAt, r.updatedAt);
+  }
+  async listDirectorySuggestions(): Promise<SupplierDirectorySuggestionRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM supplier_directory_suggestions WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC',
+    ).all(this.tid()) as Row[]).map((r) => this.suggestionFrom(r));
+  }
+  // Administración interna (CLI con acceso al fichero; nunca la API).
+  async listDirectoryEntriesAdmin(): Promise<SupplierDirectoryEntryRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM supplier_directory_entries ORDER BY name COLLATE NOCASE',
+    ).all() as Row[]).map((r) => this.directoryEntryFrom(r));
+  }
+  async getDirectoryEntryAdmin(id: string): Promise<SupplierDirectoryEntryRecord | null> {
+    const r = this.db.prepare('SELECT * FROM supplier_directory_entries WHERE id = ?')
+      .get(id) as Row | undefined;
+    return r ? this.directoryEntryFrom(r) : null;
+  }
+  private writeDirectoryEntryLinks(r: SupplierDirectoryEntryRecord): void {
+    this.db.prepare('DELETE FROM supplier_directory_categories WHERE entry_id = ?').run(r.id);
+    this.db.prepare('DELETE FROM supplier_directory_provinces WHERE entry_id = ?').run(r.id);
+    const cat = this.db.prepare(
+      'INSERT INTO supplier_directory_categories (entry_id, category) VALUES (?,?)');
+    for (const c of r.categories) cat.run(r.id, c);
+    const prov = this.db.prepare(
+      'INSERT INTO supplier_directory_provinces (entry_id, province_code) VALUES (?,?)');
+    for (const p of r.provinces) prov.run(r.id, p);
+  }
+  async createDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord): Promise<void> {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare(
+        `INSERT INTO supplier_directory_entries
+           (id, slug, name, description, contact_name, phone, email, website, tax_id,
+            min_order_amount, min_order_note, delivery_days, delivery_window, status,
+            consent_at, consent_note, verified_at, verified_by, featured_from,
+            featured_until, is_example, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(r.id, r.slug, r.name, r.description, r.contactName, r.phone, r.email,
+        r.website, r.taxId, r.minOrderAmount, r.minOrderNote,
+        JSON.stringify(r.deliveryDays), r.deliveryWindow, r.status, r.consentAt,
+        r.consentNote, r.verifiedAt, r.verifiedBy, r.featuredFrom, r.featuredUntil,
+        r.isExample ? 1 : 0, r.createdAt, r.updatedAt);
+      this.writeDirectoryEntryLinks(r);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async updateDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord): Promise<boolean> {
+    this.db.exec('BEGIN');
+    try {
+      const res = this.db.prepare(
+        `UPDATE supplier_directory_entries SET slug=?, name=?, description=?,
+           contact_name=?, phone=?, email=?, website=?, tax_id=?, min_order_amount=?,
+           min_order_note=?, delivery_days=?, delivery_window=?, status=?, consent_at=?,
+           consent_note=?, verified_at=?, verified_by=?, featured_from=?,
+           featured_until=?, is_example=?, updated_at=?
+         WHERE id=?`,
+      ).run(r.slug, r.name, r.description, r.contactName, r.phone, r.email, r.website,
+        r.taxId, r.minOrderAmount, r.minOrderNote, JSON.stringify(r.deliveryDays),
+        r.deliveryWindow, r.status, r.consentAt, r.consentNote, r.verifiedAt,
+        r.verifiedBy, r.featuredFrom, r.featuredUntil, r.isExample ? 1 : 0,
+        r.updatedAt, r.id);
+      if (Number(res.changes) === 0) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.writeDirectoryEntryLinks(r);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  async listDirectorySuggestionsAdmin(): Promise<SupplierDirectorySuggestionRecord[]> {
+    return (this.db.prepare(
+      'SELECT * FROM supplier_directory_suggestions ORDER BY created_at DESC, rowid DESC',
+    ).all() as Row[]).map((r) => this.suggestionFrom(r));
+  }
+  async updateDirectorySuggestionStatusAdmin(
+    id: string, status: SupplierSuggestionStatus, updatedAt: string,
+  ): Promise<boolean> {
+    const res = this.db.prepare(
+      'UPDATE supplier_directory_suggestions SET status=?, updated_at=? WHERE id=?',
+    ).run(status, updatedAt, id);
+    return Number(res.changes) > 0;
+  }
+
   // ───── Brandium Sales: ventas, correspondencias e historial por empresa ─────
   private saleFrom(r: Row): SaleRecord {
     return {
@@ -2223,15 +2483,16 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
     return {
       id: r.id as string, tenantId: r.tenant_id as string, name: r.name as string,
       address: (r.address as string | null) ?? null,
+      provinceCode: (r.province_code as string | null) ?? null,
       isPrimary: r.is_primary === 1, active: r.active === 1,
       createdAt: r.created_at as string, updatedAt: r.updated_at as string,
     };
   }
   async createLocation(r: LocationRecord): Promise<void> {
     this.db.prepare(
-      `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?)`)
-      .run(r.id, this.tid(), r.name, r.address, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.createdAt, r.updatedAt);
+      `INSERT INTO locations (id, tenant_id, name, address, province_code, is_primary, active, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(r.id, this.tid(), r.name, r.address, r.provinceCode ?? null, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.createdAt, r.updatedAt);
   }
   async listLocations(): Promise<LocationRecord[]> {
     return (this.db.prepare('SELECT * FROM locations WHERE tenant_id = ? ORDER BY is_primary DESC, active DESC, name COLLATE NOCASE')
@@ -2243,8 +2504,8 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   }
   async updateLocation(r: LocationRecord): Promise<boolean> {
     const res = this.db.prepare(
-      `UPDATE locations SET name=?, address=?, is_primary=?, active=?, updated_at=? WHERE id=? AND tenant_id=?`)
-      .run(r.name, r.address, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.updatedAt, r.id, this.tid());
+      `UPDATE locations SET name=?, address=?, province_code=?, is_primary=?, active=?, updated_at=? WHERE id=? AND tenant_id=?`)
+      .run(r.name, r.address, r.provinceCode ?? null, r.isPrimary ? 1 : 0, r.active ? 1 : 0, r.updatedAt, r.id, this.tid());
     return Number(res.changes) > 0;
   }
   async countTenants(): Promise<number> {
@@ -2873,6 +3134,7 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
       address: (r.address as string | null) ?? null,
       notes: r.notes as string,
       active: r.active === 1,
+      directoryEntryId: (r.directory_entry_id as string | null) ?? null,
       createdAt: r.created_at as string,
       updatedAt: r.updated_at as string,
     };
@@ -2896,19 +3158,19 @@ export class SqliteRepository implements Repository, AccountsStore, BillingStore
   async createSupplier(s: Supplier): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO suppliers (tenant_id, id, name, tax_id, contact_name, phone, email, address, notes, active, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO suppliers (tenant_id, id, name, tax_id, contact_name, phone, email, address, notes, active, directory_entry_id, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .run(this.tid(), s.id, s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.createdAt, s.updatedAt);
+      .run(this.tid(), s.id, s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.directoryEntryId ?? null, s.createdAt, s.updatedAt);
   }
 
   async updateSupplier(s: Supplier): Promise<boolean> {
     const res = this.db
       .prepare(
-        `UPDATE suppliers SET name=?, tax_id=?, contact_name=?, phone=?, email=?, address=?, notes=?, active=?, updated_at=?
+        `UPDATE suppliers SET name=?, tax_id=?, contact_name=?, phone=?, email=?, address=?, notes=?, active=?, directory_entry_id=?, updated_at=?
          WHERE id=? AND tenant_id=?`,
       )
-      .run(s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.updatedAt, s.id, this.tid());
+      .run(s.name, s.taxId, s.contactName, s.phone, s.email, s.address, s.notes, s.active ? 1 : 0, s.directoryEntryId ?? null, s.updatedAt, s.id, this.tid());
     return Number(res.changes) > 0;
   }
 

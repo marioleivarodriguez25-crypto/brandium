@@ -28,6 +28,11 @@ import type { SmartImportKind } from '../../imports/definitions.ts';
 import type { ReportRunRecord, ReportScheduleRecord, ScheduledReportsStore } from '../../reports/store.ts';
 import type { DepositRecord, DepositsStore } from '../../deposits/store.ts';
 import type { LocationRecord, LocationsStore } from '../../locations/store.ts';
+import type {
+  SupplierDirectoryAdminStore, SupplierDirectoryEntryRecord,
+  SupplierDirectoryStore, SupplierDirectorySuggestionRecord,
+} from '../../supplier-directory/store.ts';
+import type { SupplierSuggestionStatus } from '../../shared/supplierDirectory.ts';
 import type { PgClient, PgErrorLike, PgPool } from './types.ts';
 
 /**
@@ -63,7 +68,7 @@ const REC_COLS = `id::text AS id, name, description, category, servings::int AS 
 const HIST_COLS = `id::text AS id, ingredient_id::text AS ingredient_id, purchase_price::text AS purchase_price,
   purchase_quantity::text AS purchase_quantity, purchase_unit, waste_pct::text AS waste_pct, consumption_unit,
   ${TS('recorded_at')} AS recorded_at, source, purchase_id::text AS purchase_id`;
-const SUP_COLS = `id::text AS id, name, tax_id, contact_name, phone, email, address, notes, active::int AS active,
+const SUP_COLS = `id::text AS id, name, tax_id, contact_name, phone, email, address, notes, active::int AS active, directory_entry_id::text AS directory_entry_id,
   ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
 const MOV_COLS = `id::text AS id, location_id::text AS location_id, ingredient_id::text AS ingredient_id, type, quantity_base::text AS quantity_base,
   quantity::text AS quantity, unit, stock_before_base::text AS stock_before_base, stock_after_base::text AS stock_after_base,
@@ -110,7 +115,7 @@ export function translateError(err: unknown): unknown {
   }
 }
 
-export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore {
+export class PostgresRepository implements Repository, AccountsStore, BillingStore, PrivacyStore, BetaStore, SalesStore, SmartImportStore, ScheduledReportsStore, DepositsStore, LocationsStore, SupplierDirectoryStore, SupplierDirectoryAdminStore {
   private readonly pool: PgPool;
   private readonly ctx = new AsyncLocalStorage<PgClient>();
   private version = 0;
@@ -518,7 +523,8 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private static toSupplier(r: Row): Supplier {
     return {
       id: s(r.id), name: s(r.name), taxId: sn(r.tax_id), contactName: sn(r.contact_name), phone: sn(r.phone), email: sn(r.email),
-      address: sn(r.address), notes: s(r.notes), active: b(r.active), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
+      address: sn(r.address), notes: s(r.notes), active: b(r.active),
+      directoryEntryId: sn(r.directory_entry_id), createdAt: s(r.created_at), updatedAt: s(r.updated_at),
     };
   }
 
@@ -536,17 +542,19 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   }
   async createSupplier(x: Supplier): Promise<void> {
     await this.q(
-      `INSERT INTO suppliers (tenant_id, id, name, tax_id, contact_name, phone, email, address, notes, active, created_at, updated_at)
-       VALUES (brandium_current_tenant(),$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9::boolean,$10::timestamptz,$11::timestamptz)`,
-      [x.id, x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.createdAt, x.updatedAt],
+      `INSERT INTO suppliers (tenant_id, id, name, tax_id, contact_name, phone, email, address, notes, active, directory_entry_id, created_at, updated_at)
+       VALUES (brandium_current_tenant(),$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9::boolean,$12::uuid,$10::timestamptz,$11::timestamptz)`,
+      [x.id, x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.createdAt, x.updatedAt,
+        isUuid(x.directoryEntryId) ? x.directoryEntryId : null],
     );
   }
   async updateSupplier(x: Supplier): Promise<boolean> {
     if (!isUuid(x.id)) return false;
     const r = await this.q(
       `UPDATE suppliers SET name=$1, tax_id=$2, contact_name=$3, phone=$4, email=$5, address=$6, notes=$7, active=$8::boolean,
-         updated_at=$9::timestamptz WHERE id=$10::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
-      [x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.updatedAt, x.id],
+         directory_entry_id=$11::uuid, updated_at=$9::timestamptz WHERE id=$10::uuid AND tenant_id = brandium_current_tenant() RETURNING id`,
+      [x.name, x.taxId, x.contactName, x.phone, x.email, x.address, x.notes, x.active, x.updatedAt, x.id,
+        isUuid(x.directoryEntryId) ? x.directoryEntryId : null],
     );
     return r.length > 0;
   }
@@ -1411,6 +1419,194 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
     return rows.length > 0;
   }
 
+  // ───── Directorio de proveedores (Descubrir, 0018) ─────
+  // Global sin tenant: la RLS solo deja leer fichas verified al rol de la
+  // app y le rechaza cualquier escritura global (sin GRANT ni política);
+  // los métodos Admin solo funcionan con un login que herede de
+  // brandium_directory_admin (CLI interno), nunca desde la API.
+  private directoryEntryCols(prefix = ''): string {
+    const p = prefix ? `${prefix}.` : '';
+    return `${p}id::text AS id, ${p}slug, ${p}name, ${p}description,
+      ${p}contact_name, ${p}phone, ${p}email, ${p}website, ${p}tax_id,
+      ${p}min_order_amount::text AS min_order_amount, ${p}min_order_note,
+      ${p}delivery_days::text AS delivery_days, ${p}delivery_window, ${p}status,
+      ${TS(`${p}consent_at`)} AS consent_at, ${p}consent_note,
+      ${TS(`${p}verified_at`)} AS verified_at, ${p}verified_by::text AS verified_by,
+      ${DT(`${p}featured_from`)} AS featured_from, ${DT(`${p}featured_until`)} AS featured_until,
+      ${p}is_example::int AS is_example,
+      ${TS(`${p}created_at`)} AS created_at, ${TS(`${p}updated_at`)} AS updated_at,
+      COALESCE((SELECT array_agg(c.category ORDER BY c.category)
+                  FROM supplier_directory_categories c WHERE c.entry_id = ${p}id),
+               ARRAY[]::text[]) AS categories,
+      COALESCE((SELECT array_agg(pr.province_code ORDER BY pr.province_code)
+                  FROM supplier_directory_provinces pr WHERE pr.entry_id = ${p}id),
+               ARRAY[]::text[]) AS provinces`;
+  }
+  private directoryEntryFrom(x: Row): SupplierDirectoryEntryRecord {
+    const arr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.map(String)
+        : typeof v === 'string' && v.startsWith('{')
+          ? v.slice(1, -1).split(',').filter(Boolean)
+          : [];
+    return {
+      id: s(x.id), slug: s(x.slug), name: s(x.name), description: s(x.description),
+      contactName: sn(x.contact_name), phone: sn(x.phone), email: sn(x.email),
+      website: sn(x.website), taxId: sn(x.tax_id),
+      minOrderAmount: sn(x.min_order_amount), minOrderNote: sn(x.min_order_note),
+      deliveryDays: (x.delivery_days ? JSON.parse(s(x.delivery_days)) : []) as SupplierDirectoryEntryRecord['deliveryDays'],
+      deliveryWindow: sn(x.delivery_window),
+      categories: arr(x.categories) as SupplierDirectoryEntryRecord['categories'],
+      provinces: arr(x.provinces) as SupplierDirectoryEntryRecord['provinces'],
+      status: s(x.status) as SupplierDirectoryEntryRecord['status'],
+      consentAt: sn(x.consent_at), consentNote: sn(x.consent_note),
+      verifiedAt: sn(x.verified_at), verifiedBy: sn(x.verified_by),
+      featuredFrom: sn(x.featured_from), featuredUntil: sn(x.featured_until),
+      isExample: b(x.is_example),
+      createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  async listVerifiedDirectoryEntries(): Promise<SupplierDirectoryEntryRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.directoryEntryCols()} FROM supplier_directory_entries
+        WHERE status = 'verified' ORDER BY lower(name), name, id`);
+    return r.map((x) => this.directoryEntryFrom(x));
+  }
+  async getVerifiedDirectoryEntry(id: string): Promise<SupplierDirectoryEntryRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.q(
+      `SELECT ${this.directoryEntryCols()} FROM supplier_directory_entries
+        WHERE id = $1::uuid AND status = 'verified'`, [id]);
+    return r[0] ? this.directoryEntryFrom(r[0]) : null;
+  }
+  private suggestionCols(): string {
+    return `id::text AS id, tenant_id::text AS tenant_id, name, category, province_code,
+      contact, notes, status, created_by::text AS created_by,
+      ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
+  }
+  private suggestionFrom(x: Row): SupplierDirectorySuggestionRecord {
+    return {
+      id: s(x.id), tenantId: s(x.tenant_id), name: s(x.name),
+      category: s(x.category) as SupplierDirectorySuggestionRecord['category'],
+      provinceCode: s(x.province_code) as SupplierDirectorySuggestionRecord['provinceCode'],
+      contact: sn(x.contact), notes: s(x.notes),
+      status: s(x.status) as SupplierDirectorySuggestionRecord['status'],
+      createdBy: sn(x.created_by), createdAt: s(x.created_at), updatedAt: s(x.updated_at),
+    };
+  }
+  async createDirectorySuggestion(r: SupplierDirectorySuggestionRecord): Promise<void> {
+    await this.q(
+      `INSERT INTO supplier_directory_suggestions
+         (id, tenant_id, name, category, province_code, contact, notes, status,
+          created_by, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4, $5, $6, $7,
+               $8::uuid, $9::timestamptz, $10::timestamptz)`,
+      [r.id, r.name, r.category, r.provinceCode, r.contact, r.notes, r.status,
+        isUuid(r.createdBy) ? r.createdBy : null, r.createdAt, r.updatedAt]);
+  }
+  async listDirectorySuggestions(): Promise<SupplierDirectorySuggestionRecord[]> {
+    const r = await this.q(
+      `SELECT ${this.suggestionCols()} FROM supplier_directory_suggestions
+        WHERE tenant_id = brandium_current_tenant() ORDER BY created_at DESC, seq DESC`);
+    return r.map((x) => this.suggestionFrom(x));
+  }
+  // Administración interna: conexión directa sin contexto de empresa; la
+  // BD exige el rol brandium_directory_admin para escribir (y para ver
+  // fichas no verified / propuestas de todas las empresas).
+  async listDirectoryEntriesAdmin(): Promise<SupplierDirectoryEntryRecord[]> {
+    const r = await this.qg(
+      `SELECT ${this.directoryEntryCols()} FROM supplier_directory_entries
+        ORDER BY lower(name), name, id`);
+    return r.map((x) => this.directoryEntryFrom(x));
+  }
+  async getDirectoryEntryAdmin(id: string): Promise<SupplierDirectoryEntryRecord | null> {
+    if (!isUuid(id)) return null;
+    const r = await this.qg(
+      `SELECT ${this.directoryEntryCols()} FROM supplier_directory_entries WHERE id = $1::uuid`,
+      [id]);
+    return r[0] ? this.directoryEntryFrom(r[0]) : null;
+  }
+  private async writeDirectoryEntryAdmin(
+    r: SupplierDirectoryEntryRecord, insert: boolean,
+  ): Promise<boolean> {
+    const client = await this.pool.connect();
+    let destroy = false;
+    try {
+      await client.query('BEGIN');
+      const params = [r.id, r.slug, r.name, r.description, r.contactName, r.phone,
+        r.email, r.website, r.taxId, r.minOrderAmount, r.minOrderNote,
+        JSON.stringify(r.deliveryDays), r.deliveryWindow, r.status, r.consentAt,
+        r.consentNote, r.verifiedAt, isUuid(r.verifiedBy) ? r.verifiedBy : null,
+        r.featuredFrom, r.featuredUntil, r.isExample, r.createdAt, r.updatedAt];
+      const rows = insert
+        ? (await client.query(
+          `INSERT INTO supplier_directory_entries
+             (id, slug, name, description, contact_name, phone, email, website, tax_id,
+              min_order_amount, min_order_note, delivery_days, delivery_window, status,
+              consent_at, consent_note, verified_at, verified_by, featured_from,
+              featured_until, is_example, created_at, updated_at)
+           VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11,$12::jsonb,$13,$14,
+                   $15::timestamptz,$16,$17::timestamptz,$18::uuid,$19::date,$20::date,
+                   $21::boolean,$22::timestamptz,$23::timestamptz)
+           RETURNING id::text AS id`, params)).rows
+        : (await client.query(
+          `UPDATE supplier_directory_entries SET slug=$2, name=$3, description=$4,
+             contact_name=$5, phone=$6, email=$7, website=$8, tax_id=$9,
+             min_order_amount=$10::numeric, min_order_note=$11,
+             delivery_days=$12::jsonb, delivery_window=$13, status=$14,
+             consent_at=$15::timestamptz, consent_note=$16,
+             verified_at=$17::timestamptz, verified_by=$18::uuid,
+             featured_from=$19::date, featured_until=$20::date,
+             is_example=$21::boolean, updated_at=$23::timestamptz
+           WHERE id=$1::uuid RETURNING id::text AS id`, params)).rows;
+      if (rows.length === 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      await client.query('DELETE FROM supplier_directory_categories WHERE entry_id = $1::uuid', [r.id]);
+      await client.query('DELETE FROM supplier_directory_provinces WHERE entry_id = $1::uuid', [r.id]);
+      for (const c of r.categories) {
+        await client.query(
+          'INSERT INTO supplier_directory_categories (entry_id, category) VALUES ($1::uuid,$2)',
+          [r.id, c]);
+      }
+      for (const p of r.provinces) {
+        await client.query(
+          'INSERT INTO supplier_directory_provinces (entry_id, province_code) VALUES ($1::uuid,$2)',
+          [r.id, p]);
+      }
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { destroy = true; }
+      throw translateError(err);
+    } finally {
+      client.release(destroy);
+    }
+  }
+  async createDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord): Promise<void> {
+    await this.writeDirectoryEntryAdmin(r, true);
+  }
+  async updateDirectoryEntryAdmin(r: SupplierDirectoryEntryRecord): Promise<boolean> {
+    if (!isUuid(r.id)) return false;
+    return this.writeDirectoryEntryAdmin(r, false);
+  }
+  async listDirectorySuggestionsAdmin(): Promise<SupplierDirectorySuggestionRecord[]> {
+    const r = await this.qg(
+      `SELECT ${this.suggestionCols()} FROM supplier_directory_suggestions
+        ORDER BY created_at DESC, seq DESC`);
+    return r.map((x) => this.suggestionFrom(x));
+  }
+  async updateDirectorySuggestionStatusAdmin(
+    id: string, status: SupplierSuggestionStatus, updatedAt: string,
+  ): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const r = await this.qg(
+      `UPDATE supplier_directory_suggestions SET status=$2, updated_at=$3::timestamptz
+        WHERE id=$1::uuid RETURNING id::text AS id`,
+      [id, status, updatedAt]);
+    return r.length > 0;
+  }
+
   // ───── Brandium Sales: ventas, correspondencias e historial (RLS + FORCE en 0008) ─────
   private saleFrom(x: Row): SaleRecord {
     return {
@@ -1844,21 +2040,22 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   private locationFrom(x: Row): LocationRecord {
     return {
       id: s(x.id), tenantId: s(x.tenant_id), name: s(x.name), address: sn(x.address),
+      provinceCode: sn(x.province_code),
       isPrimary: x.is_primary === true || Number(x.is_primary) === 1,
       active: x.active === true || Number(x.active) === 1,
       createdAt: s(x.created_at), updatedAt: s(x.updated_at),
     };
   }
   private locationCols(): string {
-    return `id::text AS id, tenant_id::text AS tenant_id, name, address,
+    return `id::text AS id, tenant_id::text AS tenant_id, name, address, province_code,
       is_primary::int AS is_primary, active::int AS active,
       ${TS('created_at')} AS created_at, ${TS('updated_at')} AS updated_at`;
   }
   async createLocation(r: LocationRecord): Promise<void> {
     await this.q(
-      `INSERT INTO locations (id, tenant_id, name, address, is_primary, active, created_at, updated_at)
-       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $4::boolean, $5::boolean, $6::timestamptz, $7::timestamptz)`,
-      [r.id, r.name, r.address, r.isPrimary, r.active, r.createdAt, r.updatedAt]);
+      `INSERT INTO locations (id, tenant_id, name, address, province_code, is_primary, active, created_at, updated_at)
+       VALUES ($1::uuid, brandium_current_tenant(), $2, $3, $8, $4::boolean, $5::boolean, $6::timestamptz, $7::timestamptz)`,
+      [r.id, r.name, r.address, r.isPrimary, r.active, r.createdAt, r.updatedAt, r.provinceCode ?? null]);
   }
   async listLocations(): Promise<LocationRecord[]> {
     const r = await this.q(
@@ -1877,9 +2074,9 @@ export class PostgresRepository implements Repository, AccountsStore, BillingSto
   async updateLocation(r: LocationRecord): Promise<boolean> {
     if (!isUuid(r.id)) return false;
     const rows = await this.q(
-      `UPDATE locations SET name=$2, address=$3, is_primary=$4::boolean, active=$5::boolean, updated_at=$6::timestamptz
+      `UPDATE locations SET name=$2, address=$3, province_code=$7, is_primary=$4::boolean, active=$5::boolean, updated_at=$6::timestamptz
         WHERE id=$1::uuid AND tenant_id = brandium_current_tenant() RETURNING id::text AS id`,
-      [r.id, r.name, r.address, r.isPrimary, r.active, r.updatedAt]);
+      [r.id, r.name, r.address, r.isPrimary, r.active, r.updatedAt, r.provinceCode ?? null]);
     return rows.length > 0;
   }
   async countTenants(): Promise<number> {
