@@ -184,9 +184,27 @@ SQLite (v6) y memoria (demo, sin Stripe).
 | `GET /api/billing/payment-methods` | billing:read | Marca y últimos 4 dígitos |
 | `POST /api/billing/webhook` | firma Stripe | Webhooks (ver arriba) |
 
-Panel: Configuración → **Facturación** (diseño Brandium, `#101820` /
-`#00D6A3` / Inter), con avisos de pago fallido, prueba por acabar y
-cancelación programada.
+Panel: pestaña principal **Planes** (`#/plans`, diseño Brandium, `#101820` /
+`#00D6A3` / Inter) con los tres planes, mensual/anual, plan actual marcado y
+Grupo en lista de espera mientras el flag esté apagado; el mismo panel sigue
+en Configuración → Facturación. Al pulsar «Seleccionar» se abre Stripe
+Checkout alojado.
+
+## Apple Pay, tarjeta y SEPA
+
+La sesión de Checkout pide `allowed_payment_method_types: ['card', 'sepa_debit']` y
+`locale: 'es'`. En iPhone con Safari, Checkout alojado ofrece **Apple Pay**
+(doble toque + Face ID) dentro de tarjeta, si el dispositivo tiene tarjeta en
+Wallet y Apple Pay está activado en la cuenta de Stripe. Según la
+documentación oficial de Stripe, con Checkout alojado Apple Pay funciona sin
+configuración adicional; el registro/verificación de dominio solo hace falta
+con Elements o Checkout integrado, que Brandium no usa. Como alternativa, el
+cliente rellena su tarjeta o su IBAN (domiciliación SEPA, disponible en
+España si se activa en el Dashboard; precios en EUR) en la página segura de
+Stripe: Brandium nunca ve ni guarda esos datos.
+
+Sin claves de Stripe (demo o servidor sin configurar) la pestaña Planes se
+ve, pero el botón dice «Pago no configurado» y no se simula ningún cobro.
 
 ## Tests
 
@@ -206,7 +224,7 @@ cancelación programada.
 1. Cuenta de Stripe (o acceso a una) y activar el **modo test**.
 2. Crear en test los productos/precios recurrentes: Esencial 49 €/mes,
    Profesional 79 €/mes y Grupo 99 €/mes, sin IVA (y los anuales si se
-   quieren vender: por defecto 490/790/990 €/año).
+   quieren vender: por defecto 588/948/1.188 €/año (mensual × 12, sin descuento)).
 3. Configurar en el servidor (nunca en el repo):
    `STRIPE_SECRET_KEY` de test, los `STRIPE_PRICE_*` con los Price IDs
    creados y `APP_BASE_URL` pública.

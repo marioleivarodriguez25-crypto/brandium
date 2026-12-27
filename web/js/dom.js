@@ -131,6 +131,7 @@ const ICONS = {
   help: 'M12 21a9 9 0 110-18 9 9 0 010 18zm-1.5-13.5A1.8 1.8 0 1112 11v1.5m0 4h.01',
   user: 'M12 12a4 4 0 100-8 4 4 0 000 8zm-7 8a7 7 0 0114 0',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  card: 'M3 7a2 2 0 012-2h14a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18M7 15h4',
 };
 
 export function icon(name, { size = 20, cls = 'nav-icon' } = {}) {

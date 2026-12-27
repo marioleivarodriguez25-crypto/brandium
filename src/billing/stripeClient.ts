@@ -306,6 +306,13 @@ export class StripeSdkClient implements StripePort {
     const session = await this.call((stripe) => stripe.checkout.sessions.create(
       {
         mode: 'subscription',
+        // Checkout ALOJADO por Stripe: Apple Pay aparece en iPhone/Safari sin
+        // registrar dominio (el registro de dominio solo hace falta con
+        // Elements o Checkout integrado, según docs de Stripe). Las carteras
+        // (Apple Pay/Google Pay) van dentro de 'card'; 'sepa_debit' ofrece
+        // domiciliación con IBAN en España si está activada en el Dashboard.
+        allowed_payment_method_types: ['card', 'sepa_debit'],
+        locale: 'es',
         customer: input.customerId,
         client_reference_id: input.clientReferenceId,
         line_items: [{ price: input.priceId, quantity: 1 }],

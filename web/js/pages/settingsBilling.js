@@ -59,7 +59,7 @@ export function mount(container) {
     } else if (!ov.canManage) {
       action = h('p', { class: 'muted small' }, 'Solo el propietario o un administrador puede contratar.');
     } else if (!ov.configured) {
-      action = h('button', { class: 'btn', type: 'button', disabled: true }, 'Pagos no configurados');
+      action = h('button', { class: 'btn', type: 'button', disabled: true }, 'Pago no configurado');
     } else if (!available) {
       action = h('button', { class: 'btn', type: 'button', disabled: true },
         interval === 'year' ? 'Anual no configurado' : 'No disponible');
@@ -80,7 +80,7 @@ export function mount(container) {
       action = btn;
     } else {
       const btn = h('button', { class: `btn ${plan.highlighted ? 'btn-primary' : ''}`, type: 'button' },
-        ov.trialDays > 0 && !ov.trial ? `Probar ${ov.trialDays} días gratis` : `Contratar ${plan.name}`);
+        ov.trialDays > 0 && !ov.trial ? `Seleccionar ${plan.name} · ${ov.trialDays} días gratis` : `Seleccionar ${plan.name}`);
       btn.addEventListener('click', act(() => api.billingCheckout({ planId: plan.id, interval })));
       action = btn;
     }
