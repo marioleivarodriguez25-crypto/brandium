@@ -266,8 +266,8 @@ export class BillingService {
       const session = await this.stripe.createCheckoutSession({
         customerId: customer.stripeCustomerId,
         priceId,
-        successUrl: `${base}/#/settings/billing?checkout=success`,
-        cancelUrl: `${base}/#/settings/billing?checkout=cancelled`,
+        successUrl: `${base}/#/plans?checkout=success`,
+        cancelUrl: `${base}/#/plans?checkout=cancelled`,
         clientReferenceId: ctx.tenantId,
         trialDays,
         metadata: { tenant_id: ctx.tenantId, plan_id: raw.planId, interval },
